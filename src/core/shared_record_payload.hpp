@@ -197,7 +197,10 @@ struct SharedRecordPayload::Batch {
     SharedRecordPayload *rows = nullptr;
     SharedRecordPayload single;
     std::atomic<std::weak_ptr<void>> queueAccounting;
-    bool selectionSensitive = false;          ///< Receive frames may include large unselected payloads and a binding.
+    enum class StorageKind : std::uint8_t { PACKED, BOUND_RECORD, RECEIVE_FRAME };
+    static_assert(sizeof(StorageKind) == sizeof(bool));
+    StorageKind storageKind =
+        StorageKind::PACKED;                  ///< Receive frames may include large unselected payloads and a binding.
     const LocalSchema *schema = nullptr;      ///< Borrowed from a pure derived owner, never a live binding plan.
     std::uint64_t sourceGeneration = 0;       ///< Immutable committed receive label.
     std::uint64_t sourceOrigin = 0;           ///< Pure epoch label; not global authentication.
@@ -238,7 +241,7 @@ inline std::size_t SharedRecordPayload::fixedOwnerBytes() const noexcept {
 }
 
 inline bool SharedRecordPayload::selectionSensitive() const noexcept {
-    return batch_->selectionSensitive;
+    return batch_->storageKind == Batch::StorageKind::RECEIVE_FRAME;
 }
 
 inline const LocalSchema *SharedRecordPayload::schema() const noexcept {

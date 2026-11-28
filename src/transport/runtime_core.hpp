@@ -4,6 +4,7 @@
 
 #include "qd/transport/tcp_runtime.hpp"
 
+#include "../protocol/source_session.hpp"
 #include "bootstrap_lease.hpp"
 #include "dns_resolver.hpp"
 #include "fixed_arena.hpp"
@@ -20,6 +21,7 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -100,6 +102,8 @@ class ByteEngine {
  * Fields and operations retain the caller-driven TCP contract. This owner is never moved after allocation.
  */
 struct RuntimeCore {
+    core::detail::RecordByteReservation adapterBacking; ///< Fixed native storage through final drain.
+    core::detail::RecordByteReservation dnsBacking;     ///< Active resolver channel until close.
     RuntimeBootstrap::State *bootstrap;                 ///< Borrowed explicit application owner.
     BootstrapLease bootstrapBorrow;                     ///< Independent borrow, released after all SDK state.
     std::thread::id owner = std::this_thread::get_id(); ///< Immutable serialized execution affinity.
@@ -161,6 +165,14 @@ struct RuntimeCore {
 
     /** Release the bootstrap borrow after every owned descriptor/handler is retired. */
     ~RuntimeCore();
+    /** Refund native storage only after the enclosing allocation has been physically freed. */
+    static void operator delete(RuntimeCore *owner, std::destroying_delete_t) noexcept;
+
+    /** Release raw storage when native member construction fails. */
+    static void operator delete(void *raw) noexcept {
+        ::operator delete(raw);
+    }
+
     /** Retire owned native completions before taking a final detached statistics cut. */
     void retire() noexcept;
     /** Inspect actual counters on the serialized owner.
@@ -287,6 +299,16 @@ struct RuntimeCore {
     create(RuntimeBootstrap::State *bootstrap, core::LocalSchema &&schema, protocol::SubscriptionWriter &&composer,
            protocol::LiveLimits sessionLimits, TcpOptions options, protocol::LiveWork &work,
            std::unique_ptr<ByteEngine> engine = {});
+    /** Prepare a plain source using a pre-admitted shared bootstrap and endpoint input/output domains. */
+    [[nodiscard]] static std::expected<std::unique_ptr<RuntimeCore>, TcpDiagnostic>
+    createForSource(RuntimeBootstrap::State *bootstrap, protocol::detail::SourceSession &source,
+                    protocol::LiveLimits limits, TcpOptions options, protocol::LiveWork &work,
+                    core::detail::RecordBlockError *pressure = nullptr);
+    [[nodiscard]] static std::expected<std::unique_ptr<RuntimeCore>, TcpDiagnostic>
+    createSession(RuntimeBootstrap::State *bootstrap, core::LocalSchema *schema, protocol::SubscriptionWriter *composer,
+                  protocol::LiveLimits limits, TcpOptions options, protocol::LiveWork &work,
+                  std::unique_ptr<ByteEngine> engine, protocol::detail::SourceSession *source);
+
     /** Prepare the same native spine with an explicit raw-state borrow and no QTP configuration.
      * @param bootstrap Stable process state retained by the enclosing outer lease.
      * @param raw Stable byte backing, retained beyond this core's destruction.

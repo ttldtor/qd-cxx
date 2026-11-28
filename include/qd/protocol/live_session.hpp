@@ -18,6 +18,7 @@ namespace org::ttldtor::qdcxx::protocol {
 namespace detail {
 class TapeEventBridge;
 struct LiveAuthorization;
+struct SourceSession;
 class LocalEventOwner;
 struct SharedRecordAccess;
 struct StripeEventAccess;
@@ -107,6 +108,7 @@ class LiveIdentity {
     std::uint64_t generation_ = 0; ///< Non-reused effective peer-snapshot generation.
     friend class LiveSession;
     friend class LiveSnapshot;
+    friend struct detail::SharedRecordAccess;
     /** Retain an existing epoch identity.
      * @param epoch Opaque live epoch ledger.
      * @param generation Effective peer-snapshot generation.
@@ -198,6 +200,7 @@ class LiveSnapshot {
     friend class LiveEvent;
     friend class detail::TapeEventBridge;
     friend class detail::LocalEventOwner;
+    friend struct detail::SharedRecordAccess;
     /** Adopt an already counted snapshot owner.
      * @param state Complete immutable snapshot, or null.
      */
@@ -415,6 +418,10 @@ struct LiveServerFeedResult : LiveFeedResult {
 class LiveSession {
     struct Impl;
     struct StreamPrefix;
+    friend struct detail::SourceSession;
+    static std::expected<LiveSession, LiveError> createImpl(const core::LocalSchema &schema, core::LocalSchema *owned,
+                                                            SubscriptionWriter &composer, LiveLimits limits,
+                                                            LiveWork &work, detail::SourceSession *source);
     std::unique_ptr<Impl> impl_; ///< Owned configuration, framing, generation and accounting.
     friend struct detail::LiveAuthorization;
     /** Adopt fully prepared owned state without allocating.

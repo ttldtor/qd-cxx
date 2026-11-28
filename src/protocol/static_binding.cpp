@@ -125,4 +125,41 @@ detail::bindPmrRecord(const PmrWireRecordDescription &description, const core::L
                       BindingLimits limits, std::size_t prefixFields, std::pmr::memory_resource &resource) {
     return bindDescription(description, schema, limits, prefixFields, PmrRecordBinding{description.senderId, resource});
 }
+
+std::expected<detail::PmrStreamRecordPlan, BindingError>
+detail::preparePmrPlan(const PmrWireRecordDescription &description, const core::LocalSchema &schema,
+                       BindingLimits limits, FieldTimePolicy policy, std::pmr::memory_resource &resource) {
+    const auto prefix = policy == FieldTimePolicy::READ ? detail::eventTimeFieldCount(description) : 0;
+    auto binding = detail::bindPmrRecord(description, schema, limits, prefix, resource);
+
+    if (!binding) {
+        return std::unexpected(binding.error());
+    }
+
+    detail::PmrStreamRecordPlan plan{std::move(*binding)};
+    plan.eventTimeFieldCount = prefix;
+    plan.removalPrefixFieldCount = policy == FieldTimePolicy::READ ? detail::removalPrefixFieldCount(description) : 0;
+
+    if (plan.binding.localRecordId) {
+        const auto &record = schema.records()[static_cast<std::size_t>(*plan.binding.localRecordId)];
+        plan.context = schema.recordContext(record.id);
+        plan.localFieldCount = record.fields.size();
+
+        if (record.indexedTimeLayout) {
+            if (const auto *pair = std::get_if<core::IndexedTimePairInt32>(&*record.indexedTimeLayout)) {
+                plan.indexedTimeLayout = ResolvedIndexedTimePairInt32{
+                    pair->firstField, pair->secondField, record.fields[pair->firstField].serialTypeId == 0,
+                    record.fields[pair->secondField].serialTypeId == 0};
+            } else if (const auto *low = std::get_if<core::IndexedTimeLowInt32>(&*record.indexedTimeLayout)) {
+                plan.indexedTimeLayout = ResolvedIndexedTimeLowInt32{low->field};
+            } else {
+                plan.indexedTimeLayout = ResolvedIndexedTimeSingleInt64{
+                    std::get<core::IndexedTimeSingleInt64>(*record.indexedTimeLayout).field};
+            }
+        }
+    }
+
+    return plan;
+}
+
 } // namespace org::ttldtor::qdcxx::protocol

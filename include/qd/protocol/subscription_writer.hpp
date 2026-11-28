@@ -8,6 +8,11 @@
 
 namespace org::ttldtor::qdcxx::protocol {
 
+namespace detail {
+struct SourceWriter;
+struct SourceWriterCreation;
+} // namespace detail
+
 /** Supported plain binary subscription message identities. */
 enum class SubscriptionMessage : std::int32_t {
     TICKER_ADD = 11,    ///< Add exact ticker interest.
@@ -129,6 +134,11 @@ class PendingSubscriptionOutput {
  */
 class SubscriptionWriter {
     struct Operation;
+    friend struct detail::SourceWriter;
+    static std::expected<SubscriptionWriter, SubscriptionWriterError>
+    createImpl(const core::LocalSchema &schema, std::span<const OutgoingRecord> records, LayoutLimits layout,
+               SubscriptionWriterLimits limits, SubscriptionWriterWork &work, core::SubscriptionSelectorPolicy policy,
+               detail::SourceWriterCreation *funded);
     core::LocalSchema schema_;
     std::vector<OutgoingRecord> records_;
     SubscriptionWriterLimits limits_;

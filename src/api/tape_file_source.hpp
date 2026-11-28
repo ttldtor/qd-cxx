@@ -2,19 +2,54 @@
 // SPDX-License-Identifier: BSL-1.0
 #pragma once
 
+#include "../core/funded_schema_copy.hpp"
 #include "../protocol/tape_event_bridge.hpp"
 #include "qd/api/feed.hpp"
 #include "tape_playback_clock.hpp"
+#include <utility>
 
 #include <array>
 #include <fstream>
 
 namespace org::ttldtor::qdcxx::api::detail {
 
+/** A regular file reading only into the enclosing source's existing buffer. */
+class TapeInputFile {
+    std::intptr_t handle_ = -1;
+
+    public:
+    TapeInputFile() = default;
+    TapeInputFile(const TapeInputFile &) = delete;
+    TapeInputFile &operator=(const TapeInputFile &) = delete;
+
+    TapeInputFile(TapeInputFile &&other) noexcept : handle_(std::exchange(other.handle_, -1)) {
+    }
+
+    ~TapeInputFile();
+
+    static TapeInputFile open(const std::filesystem::path &path, std::size_t maximumBytes);
+    [[nodiscard]] std::expected<std::size_t, Diagnostic> read(std::span<std::byte> output) noexcept;
+};
+
+/** Outer TapeFileSource storage is already admitted by its enclosing worker owner. */
+struct TapeSourceInput {
+    const core::detail::RecordByteBudget &inputBudget; ///< Existing INPUT; tape has no outgoing domain.
+    core::detail::FundedSchemaCopy &copy;
+    std::size_t fixedBytes; ///< All non-releasable source backing apart from bridge, frame storage and schema copy.
+};
+
 /** Worker-owned immediate reader for one binary local file and one local collector epoch. */
 class TapeFileSource {
     static constexpr std::size_t READ_BYTES = 4096;
-    std::ifstream file_;
+    std::optional<std::ifstream> file_;
+    std::optional<TapeInputFile> native_;
+    core::detail::RecordByteReservation schemaBacking_;
+    std::shared_ptr<const core::LocalSchema> schemaOrigin_;
+    std::optional<protocol::detail::SourceFrameStorage> frameStorage_;
+    std::optional<protocol::detail::SourceTapeMetadata> metadata_;
+    core::detail::RecordByteReservation payloadBacking_;
+    bool nativeEof_ = false;
+    bool retryFrame_ = false;
     protocol::TapeReader reader_;
     protocol::detail::TapeEventBridge bridge_;
     TapePlaybackClock clock_;
@@ -28,6 +63,7 @@ class TapeFileSource {
     std::size_t readBytes_ = 0;
     std::size_t maximumBytes_;
     std::int32_t familyMessage_;
+    bool stopped_ = false;
     bool finished_ = false;
     bool pendingTimingPlanned_ = false;
 
@@ -45,10 +81,12 @@ class TapeFileSource {
      * @param limits Shared per-frame and event backing policy.
      * @param family Configured local delivery family; the same family is used for RAW data.
      * @param work Remaining epoch construction credits.
+     * @param decodedFrameBytes Maximum newly retained representation of one decoded envelope.
+     * @param input Optional prepaid source configuration sharing the endpoint INPUT domain.
      */
     TapeFileSource(const std::filesystem::path &path, TapeSourceOptions options, const core::LocalSchema &schema,
                    protocol::LiveLimits limits, core::SubscriptionFamily family, protocol::LiveWork &work,
-                   std::optional<std::size_t> decodedFrameBytes = {});
+                   std::optional<std::size_t> decodedFrameBytes = {}, TapeSourceInput *input = nullptr);
 
     /** Progress one bounded file read and at most one complete envelope.
      * @param work Remaining source credits for the worker turn.
@@ -69,6 +107,11 @@ class TapeFileSource {
 
     /** @return True after actual clean parser EOF. */
     [[nodiscard]] bool finished() const noexcept;
+
+    /** Cumulative construction work, including attempts refused by physical admission. */
+    [[nodiscard]] std::size_t constructionUnits() const noexcept {
+        return reader_.constructionUnits();
+    }
 
     /** Retire the file and unadmitted complete reader result without performing more reads. */
     void stop() noexcept;

@@ -431,6 +431,14 @@ qdcxx::detail::storage_geometry::Profile detail::FundedSchemaFactory::profile() 
     return qdcxx::detail::storage_geometry::translationUnitProfile();
 }
 
+const void *detail::FundedSchemaFactory::identityKey(const RecordContext &source) noexcept {
+    return source.identity_.get();
+}
+
+std::size_t detail::FundedSchemaFactory::identityBytes(const RecordContext &source) noexcept {
+    return source.identity_ ? source.identity_->allocationBytes : 0;
+}
+
 const void *detail::FundedSchemaFactory::identityKey(const LocalSchema &source) noexcept {
     return source.identity_.get();
 }

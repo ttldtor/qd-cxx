@@ -93,6 +93,11 @@ class RecordByteReservation {
         return result;
     }
 
+    /** Borrow the pure domain identity only for the lifetime of this retained reservation. */
+    [[nodiscard]] const RecordByteState *stateIdentity() const noexcept {
+        return state_.get();
+    }
+
     [[nodiscard]] bool belongsTo(const std::shared_ptr<RecordByteState> &state) const noexcept {
         return state_ && state_ == state && !state_.owner_before(state) && !state.owner_before(state_);
     }
@@ -433,6 +438,7 @@ struct BoundRecordBatch : SharedRecordPayload::Batch {
                      RecordBlockAccounting measured, std::size_t rows)
         : Batch(measured.backingAllocationBytes), backingReservation(std::move(reservation)),
           binding(std::move(snapshot)), accounting(measured), count(rows) {
+        storageKind = StorageKind::BOUND_RECORD;
         Batch::schema = &binding->schema;
         Batch::sourceGeneration = binding->source.generation;
         Batch::sourceOrigin = binding->source.origin;

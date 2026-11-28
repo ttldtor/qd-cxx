@@ -54,6 +54,9 @@ struct FundedSchemaFactory {
     /** During a fixed SDK factory, detach only the escaping final identity from the already admitted peak. */
     static std::expected<LocalSchema, SchemaError> create(std::span<const LocalRecord> records, SchemaLimits limits,
                                                           LocalProfile profile, RecordByteReservation *prepaid);
+    /** Borrow identity information from an independently retained decoded context. */
+    static const void *identityKey(const RecordContext &source) noexcept;
+    static std::size_t identityBytes(const RecordContext &source) noexcept;
     static const void *identityKey(const LocalSchema &source) noexcept;
     static std::size_t identityBytes(const LocalSchema &source) noexcept;
     static std::weak_ptr<const void> weakIdentity(const LocalSchema &source) noexcept;

@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: BSL-1.0
 // Internal CTest runner: uses only finite owned loopback peers and reviewed synthetic fixtures.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "../../../src/protocol/shared_record_access.hpp"
+#include "../../../src/protocol/source_session.hpp"
 #include "qd/transport/tcp_runtime.hpp"
 
+#include "../source_allocation_fault.hpp"
 #include "deadline.hpp"
 #include "dns_resolver.hpp"
 #include "runtime_bootstrap.hpp"
@@ -702,9 +705,9 @@ std::vector<std::byte> quoteScript() {
  * @param done Test-only observation predicate, called after each result.
  * @param events Optional finite event collection used by ownership tests.
  */
-template <class Predicate>
-void pump(t::TcpRuntime &run, Peer *peer, Predicate done, std::vector<p::LiveEvent> *events = nullptr,
-          DnsPeer *dnsPeer = nullptr) {
+template <class Run, class Predicate>
+void pump(Run &run, Peer *peer, Predicate done, std::vector<p::LiveEvent> *events = nullptr, DnsPeer *dnsPeer = nullptr,
+          p::LiveWork turnLimit = liveTurn()) {
     const auto deadline = Clock::now() + 5s;
 
     while (!done() && Clock::now() < deadline) {
@@ -722,7 +725,7 @@ void pump(t::TcpRuntime &run, Peer *peer, Predicate done, std::vector<p::LiveEve
         work.dnsPackets = (std::max)(work.dnsPackets, dns.dnsPackets);
         work.dnsBytes = (std::max)(work.dnsBytes, dns.dnsBytes);
         work.dnsUnits = (std::max)(work.dnsUnits, dns.dnsUnits);
-        auto protocolWork = liveTurn();
+        auto protocolWork = turnLimit;
 
         for (unsigned step = 0; step < 32 && !done(); ++step) {
             auto result = run.poll(work, protocolWork);
@@ -1899,4 +1902,173 @@ TEST_CASE("actual plain pause orders owned cancellation after cutoff without era
             CHECK_FALSE(core.closeRequested);
         }
     }
+}
+
+TEST_CASE("funded native TCP delivers one large fragmented Quote frame and drains without source ownership") {
+    auto bootstrap = t::RuntimeBootstrap::create();
+    REQUIRE(bootstrap);
+    auto witness = td::BootstrapLease::acquire(*bootstrap);
+    REQUIRE(witness);
+    Peer peer;
+    const auto capture = quoteScript();
+    p::FrameReader parser(liveLimits().frame);
+    std::size_t offset = 0;
+    constexpr std::size_t largeBodyThreshold = 65536;
+    std::size_t expectedRows = 0;
+
+    while (offset < capture.size()) {
+        auto result = parser.feed(std::span(capture).subspan(offset));
+        REQUIRE(result.frame);
+
+        if (result.frame->type == 15) {
+            std::vector<std::byte> body;
+            number(body, 15);
+            REQUIRE_FALSE(result.frame->payload.empty());
+            expectedRows = largeBodyThreshold / result.frame->payload.size() + 1;
+
+            for (std::size_t i = 0; i != expectedRows; ++i)
+                body.insert(body.end(), result.frame->payload.begin(), result.frame->payload.end());
+
+            REQUIRE(body.size() > largeBodyThreshold);
+            number(peer.script, static_cast<std::int64_t>(body.size()));
+            peer.script.insert(peer.script.end(), body.begin(), body.end());
+        } else {
+            auto original = std::span(capture).subspan(offset, result.accepted);
+            peer.script.insert(peer.script.end(), original.begin(), original.end());
+        }
+
+        offset += result.accepted;
+    }
+
+    peer.chunk = 1024;
+    peer.endInput = true;
+
+    auto cfg = configuration();
+    auto origin = std::make_shared<const c::LocalSchema>(std::move(cfg.schema));
+    auto limits = liveLimits();
+    limits.frame = {2 * largeBodyThreshold, 2 * largeBodyThreshold + 9};
+    REQUIRE(limits.data.emittedRecords < expectedRows);
+    const auto fee = *c::detail::qualifiedRecordControlBytes<c::detail::RecordByteState>();
+    auto domains = c::detail::SourceByteDomains::create(192 * 1024 * 1024, 1024 * 1024);
+    REQUIRE(domains);
+    using Credit = c::detail::RecordByteReservation;
+    using Pressure = c::detail::RecordBlockError;
+    auto prepareWriter = [&](const c::detail::SourceByteDomains &banks) {
+        auto copy = c::detail::copyFundedSchema(origin, limits.context.schema, banks.output(), fee);
+        REQUIRE(copy);
+        p::detail::SourceWriterInputs inputs{
+            {origin}, std::move(copy->backing), Credit(banks.output(), 0), std::move(copy->schema), {}, banks.output()};
+        p::SubscriptionWriterWork writerWork{100000, 1000000, 1000000, 1000000};
+
+        return p::detail::SourceWriter::create(inputs, {limits.context.schema, 0, 0, 0, 0},
+                                               {8192, 8201, 512, 1024, {8192, 1024}, 65536, 65536, 128}, writerWork,
+                                               c::SubscriptionSelectorPolicy::EXACT_ONLY);
+    };
+    auto writer = prepareWriter(*domains);
+    REQUIRE(writer);
+    p::detail::SourceSession funded{*domains, *writer, 128 * 1024 * 1024, 8192, fee};
+    auto preparation = liveTurn();
+    auto native = options(peer.port);
+    native.limits.inputBytes = 4096;
+    using Prepared = std::expected<std::unique_ptr<td::RuntimeCore>, t::TcpDiagnostic>;
+    Prepared core = std::unexpected(t::TcpDiagnostic{});
+    const auto inputBaseline = domains->input()->used.load();
+    const auto outputBaseline = domains->output()->used.load();
+    std::size_t creationOrdinals = 0;
+
+    for (; creationOrdinals < 512 && !core; ++creationOrdinals) {
+        preparation = liveTurn();
+        {
+            source_allocation_test::Fault inject(creationOrdinals);
+            core = td::RuntimeCore::createForSource(witness->state(), funded, limits, native, preparation);
+        }
+
+        if (!core) {
+            CHECK(core.error().error == t::TcpError::ALLOCATION_FAILURE);
+            CHECK(domains->input()->used == inputBaseline);
+            CHECK(domains->output()->used == outputBaseline);
+        }
+    }
+
+    REQUIRE(core);
+    MESSAGE("native TCP preparation ordinary/aligned allocation ordinals=", creationOrdinals - 1);
+    const auto inputPeak = domains->input()->peak.load();
+    const auto outputPeak = domains->output()->peak.load();
+    auto boundary = [&](bool output, bool occupy, std::size_t missing) {
+        auto banks = c::detail::SourceByteDomains::create(inputPeak - (output ? 0 : missing),
+                                                          outputPeak - (output ? missing : 0));
+        REQUIRE(banks);
+        auto candidate = prepareWriter(*banks);
+        REQUIRE(candidate);
+        p::detail::SourceSession epoch{*banks, *candidate, 128 * 1024 * 1024, 8192, fee};
+        auto budget = liveTurn();
+        Credit held(output ? banks->output() : banks->input(), occupy ? 1 : 0);
+        auto pressure = Pressure::WRONG_CONTEXT;
+        auto result = td::RuntimeCore::createForSource(witness->state(), epoch, limits, native, budget, &pressure);
+
+        if (occupy || missing) {
+            REQUIRE_FALSE(result);
+            CHECK(result.error().error == t::TcpError::RESOURCE_LIMIT);
+            CHECK(pressure == (occupy ? Pressure::WOULD_BLOCK : Pressure::CAPACITY_EXCEEDED));
+
+            if (output)
+                CHECK(result.error().stage == "source-output");
+        }
+
+        if (occupy) {
+            held = {};
+            budget = liveTurn();
+            pressure = Pressure::WRONG_CONTEXT;
+            result = td::RuntimeCore::createForSource(witness->state(), epoch, limits, native, budget, &pressure);
+        }
+
+        if (!missing) {
+            REQUIRE(result);
+            CHECK(pressure == Pressure::WRONG_CONTEXT);
+        }
+    };
+    boundary(false, false, 0);
+
+    for (bool output : {false, true}) {
+        boundary(output, false, 1);
+        boundary(output, true, 0);
+    }
+
+    REQUIRE((*core)->start());
+    std::vector<p::LiveEvent> events;
+    auto progress = liveTurn();
+    progress.textUnits = 20000000;
+    pump(
+        **core, &peer,
+        [&] {
+            return (*core)->terminal().has_value();
+        },
+        &events, nullptr, progress);
+    const auto diagnostic = (*core)->session->diagnostic();
+    INFO("rows=", expectedRows, " bytes=", peer.script.size(), " stage=", diagnostic.stage,
+         " error=", static_cast<int>(diagnostic.error), " consumed=", diagnostic.consumed,
+         " detail=", diagnostic.detail);
+    REQUIRE((*core)->terminal()->primary.error == t::TcpError::NONE);
+    const auto stats = (*core)->ioStatistics;
+    CHECK(stats.readBytes.value == peer.script.size());
+    bool sawLarge = false;
+
+    for (auto &event : events) {
+        if (event.kind() == p::LiveEventKind::DATA) {
+            REQUIRE(event.records().size() == expectedRows);
+            CHECK(p::detail::SharedRecordAccess::physicalState(event) == domains->input());
+            sawLarge = true;
+        }
+    }
+
+    REQUIRE(sawLarge);
+    core->reset();
+    MESSAGE("source INPUT peak=", domains->input()->peak.load(),
+            " retained after runtime=", domains->input()->used.load(), " rows=", expectedRows,
+            " core field descriptor bytes=", expectedRows * 8 * sizeof(c::FieldValueView),
+            " live field descriptor bytes=", expectedRows * 8 * sizeof(p::LiveFieldValueView),
+            " live row descriptor bytes=", expectedRows * sizeof(p::LiveRecordView));
+    CHECK(domains->input()->used > fee);
+    events.clear();
+    CHECK(domains->input()->used == fee);
 }

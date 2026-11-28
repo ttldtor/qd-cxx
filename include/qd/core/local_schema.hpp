@@ -93,6 +93,7 @@ class RecordContext {
 
     friend class LocalSchema;
     friend class SchemaIdentity;
+    friend struct detail::FundedSchemaFactory;
     /** Retain one validated schema identity and record selection.
      * @param identity Fixed-size owned identity, independent of schema declarations.
      * @param localId Validated local record ID.

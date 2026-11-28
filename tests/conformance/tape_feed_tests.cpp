@@ -1,6 +1,7 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "../../src/protocol/shared_record_access.hpp"
 #include "qd/api/endpoint_configuration.hpp"
 #include "qd/api/feed.hpp"
 #include "qd/encoding/compact.hpp"
@@ -8,6 +9,8 @@
 #include "qd/events/message.hpp"
 #include "qd/events/text_events.hpp"
 #include "receiving_profile.hpp"
+#include "source_allocation_fault.hpp"
+#include "source_provenance.hpp"
 #include "tape_file_source.hpp"
 #include "tape_playback_clock.hpp"
 
@@ -117,6 +120,36 @@ class TemporaryTape {
         REQUIRE(output);
 
         return path;
+    }
+
+    /** Copy one real headerless DESCRIBE_RECORDS envelope without its preceding file header. */
+    std::filesystem::path writeQuoteDescription() const {
+        std::ifstream input(RAW_QUOTE, std::ios::binary);
+        const std::vector<char> source{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+        const auto bytes = std::as_bytes(std::span(source));
+        q::protocol::FrameReader reader({65536, 65545});
+        std::size_t cursor = 0;
+
+        while (cursor < bytes.size()) {
+            auto result = reader.feed(bytes.subspan(cursor));
+            REQUIRE(result.accepted > 0);
+            cursor += result.accepted;
+
+            if (result.frame && result.frame->type == 2) {
+                const auto path = directory_ / "history.qtp";
+                std::ofstream output(path, std::ios::binary);
+                const auto start = result.frame->startOffset;
+                output.write(source.data() + start, static_cast<std::streamsize>(cursor - start));
+                output.close();
+                REQUIRE(output);
+
+                return path;
+            }
+        }
+
+        FAIL("No DESCRIBE_RECORDS in source fixture");
+
+        return {};
     }
 
     /** Repeat the first RAW DATA payload in one envelope, preserving the fixture's real header and descriptions. */
@@ -1241,3 +1274,347 @@ TEST_CASE("local tape path and quotas reject cleanly and malformed input is not 
     CHECK(endpoint->getState() == api::EndpointState::NOT_CONNECTED);
 }
 } // namespace
+
+TEST_CASE("funded tape CONTROL admits its complete newly retained descriptor and binding allocations") {
+    api::EndpointOptions options;
+    options.contract = api::DeliveryContract::STREAM;
+    auto profile = api::detail::prepareReceivingProfile(runtimeOptions(), options, {}, 0, true);
+    auto origin = std::make_shared<const q::core::LocalSchema>(std::move(profile.schema));
+    auto limits = profile.endpoint.settings().budgets.session;
+    const auto fee = *q::core::detail::qualifiedRecordControlBytes<q::core::detail::RecordByteState>();
+    TemporaryTape tape;
+    const auto path = tape.writeQuoteDescription();
+    constexpr std::size_t maximum = 16 * 1024 * 1024;
+    auto check = [&](std::size_t decodedCap, bool fits) {
+        auto domains = q::core::detail::SourceByteDomains::create(maximum, fee);
+        REQUIRE(domains);
+        q::core::detail::RecordByteReservation enclosing(domains->input(), sizeof(api::detail::TapeFileSource));
+        auto copy =
+            q::core::detail::copyFundedSchema(origin, limits.context.schema, domains->input(), fee + enclosing.size());
+        REQUIRE(copy);
+        api::detail::TapeSourceInput funding{domains->inputBudget(), *copy, fee + enclosing.size()};
+        auto work = tapeWork();
+        api::detail::TapeFileSource source(path, {}, *origin, limits, profile.family, work, decodedCap, &funding);
+        const auto before = domains->input()->used.load();
+        auto outcome = source.next(work, std::chrono::steady_clock::now());
+
+        if (!fits) {
+            REQUIRE_FALSE(outcome);
+            REQUIRE(outcome.error().receivingResource);
+            CHECK(outcome.error().receivingResource->cause == api::ReceivingResourceCause::OVERSIZED);
+            CHECK(outcome.error().stage == "tape-metadata");
+
+            return std::size_t{};
+        }
+
+        REQUIRE(outcome);
+        CHECK_FALSE(*outcome);
+        const auto retained = domains->input()->used.load() - before;
+        REQUIRE(retained > 0);
+        REQUIRE(nextTapeData(source));
+        CHECK(source.finished());
+
+        return retained;
+    };
+    const auto exact = check(maximum, true);
+    CHECK(check(exact, true) == exact);
+    (void)check(exact - 1, false);
+}
+
+TEST_CASE("funded tape stops without EOF and charges every retained metadata retry") {
+    using D = q::core::detail::RecordByteReservation;
+    api::EndpointOptions options;
+    options.contract = api::DeliveryContract::STREAM;
+    auto profile = api::detail::prepareReceivingProfile(runtimeOptions(), options, {}, 0, true);
+    auto origin = std::make_shared<const q::core::LocalSchema>(std::move(profile.schema));
+    auto limits = profile.endpoint.settings().budgets.session;
+    const auto fee = *q::core::detail::qualifiedRecordControlBytes<q::core::detail::RecordByteState>();
+    constexpr std::size_t maximum = 16 * 1024 * 1024;
+    TemporaryTape tape;
+    auto description = tape.writeQuoteDescription();
+    auto withSource = [&](const auto &path, auto inspect) {
+        auto banks = q::core::detail::SourceByteDomains::create(maximum, fee);
+        REQUIRE(banks);
+        D enclosing(banks->input(), sizeof(api::detail::TapeFileSource));
+        auto copy =
+            q::core::detail::copyFundedSchema(origin, limits.context.schema, banks->input(), fee + enclosing.size());
+        REQUIRE(copy);
+        api::detail::TapeSourceInput inputs{banks->inputBudget(), *copy, fee + enclosing.size()};
+        auto work = tapeWork();
+        api::detail::TapeFileSource source(path, {}, *origin, limits, profile.family, work, maximum, &inputs);
+        inspect(source, banks->input());
+    };
+
+    for (bool afterInput : {false, true}) {
+        withSource(RAW_QUOTE, [&](auto &source, const auto &) {
+            auto work = tapeWork();
+            const auto now = std::chrono::steady_clock::now();
+
+            if (afterInput)
+                REQUIRE(source.next(work, now));
+
+            source.stop();
+            source.stop();
+            REQUIRE_FALSE(source.ready(now));
+            const auto previous = work;
+            auto next = source.next(work, now);
+            REQUIRE(next);
+            CHECK_FALSE(*next);
+            CHECK_FALSE(source.finished());
+            CHECK(work.bytes == previous.bytes);
+            CHECK(work.operations == previous.operations);
+        });
+    }
+
+    std::size_t peak = 0;
+    withSource(description, [&](auto &source, const auto &input) {
+        auto work = tapeWork();
+        REQUIRE(source.next(work, std::chrono::steady_clock::now()));
+        peak = input->peak.load();
+    });
+    withSource(description, [&](auto &source, const auto &input) {
+        const auto now = std::chrono::steady_clock::now();
+        D foreign(input, input->capacity - peak + 1);
+        const auto before = source.constructionUnits();
+        auto work = tapeWork();
+        auto rejected = source.next(work, now);
+        REQUIRE_FALSE(rejected);
+        REQUIRE(rejected.error().receivingResource);
+        CHECK(rejected.error().stage == "tape-metadata");
+        CHECK(rejected.error().receivingResource->cause == api::ReceivingResourceCause::OCCUPIED);
+        const auto spent = source.constructionUnits() - before;
+        REQUIRE(spent > std::filesystem::file_size(description));
+        q::protocol::LiveWork empty{};
+        auto exhausted = source.next(empty, now);
+        REQUIRE_FALSE(exhausted);
+        CHECK(exhausted.error().code == api::ErrorCode::WORK_LIMIT);
+        CHECK(source.constructionUnits() == before + spent);
+        foreign = {};
+        work = tapeWork();
+        auto accepted = source.next(work, now);
+        REQUIRE(accepted);
+        CHECK_FALSE(*accepted);
+        CHECK(source.constructionUnits() >= before + spent * 2);
+        CHECK(work.operations < tapeWork().operations);
+        const auto committed = source.constructionUnits();
+        REQUIRE(source.next(work, now));
+        CHECK(source.finished());
+        CHECK(source.constructionUnits() == committed);
+    });
+}
+
+TEST_CASE("funded tape DATA retains the actual schema provenance after closing all source owners") {
+    namespace d = q::core::detail;
+    api::EndpointOptions options;
+    options.contract = api::DeliveryContract::STREAM;
+    std::array<std::optional<q::protocol::LiveEvent>, 2> retained;
+    std::weak_ptr<const void> identity;
+    const void *key = nullptr;
+    std::size_t fee = 0;
+    {
+        auto profile = api::detail::prepareReceivingProfile(runtimeOptions(), options, {}, 0, true);
+        auto limits = profile.endpoint.settings().budgets.session;
+        auto distinct =
+            q::core::LocalSchema::create(profile.schema.records(), limits.context.schema, profile.schema.profile());
+        REQUIRE(distinct);
+        auto origin = std::make_shared<const q::core::LocalSchema>(std::move(*distinct));
+        key = d::FundedSchemaFactory::identityKey(*origin);
+        fee = d::FundedSchemaFactory::identityBytes(*origin);
+        identity = d::FundedSchemaFactory::weakIdentity(*origin);
+        const auto root = *d::qualifiedRecordControlBytes<d::RecordByteState>();
+        d::RecordByteBudget input(16 * 1024 * 1024);
+        input.state()->reserve(root);
+        d::RecordByteReservation enclosing(input.state(), sizeof(api::detail::TapeFileSource));
+        auto copy = d::copyFundedSchema(origin, limits.context.schema, input.state(), root + enclosing.size());
+        REQUIRE(copy);
+        api::detail::TapeSourceInput inputs{input, *copy, root + enclosing.size()};
+        auto work = tapeWork();
+        api::detail::TapeFileSource source(RAW_QUOTE, {}, *origin, limits, profile.family, work, 8 * 1024 * 1024,
+                                           &inputs);
+
+        for (auto &destination : retained) {
+            auto event = nextTapeData(source);
+            REQUIRE(event);
+            REQUIRE(*event);
+            destination.emplace(std::move(**event));
+        }
+    }
+
+    for (auto &event : retained) {
+        CHECK_FALSE(identity.expired());
+        source_provenance_test::check(retained, key, fee);
+        event.reset();
+    }
+
+    CHECK(identity.expired());
+}
+
+TEST_CASE("funded binary file and frame share the endpoint root across two real tape sources") {
+    api::EndpointOptions options;
+    options.contract = api::DeliveryContract::STREAM;
+    auto profile = api::detail::prepareReceivingProfile(runtimeOptions(), options, {}, 0, true);
+    auto origin = std::make_shared<const q::core::LocalSchema>(std::move(profile.schema));
+    auto limits = profile.endpoint.settings().budgets.session;
+    limits.frame = {65536, 65545};
+    constexpr std::size_t decodedBytes = 32 * 1024 * 1024;
+    const auto fee = *q::core::detail::qualifiedRecordControlBytes<q::core::detail::RecordByteState>();
+    auto created = q::core::detail::SourceByteDomains::create(16 * 1024 * 1024, fee);
+    REQUIRE(created);
+    auto &domains = *created;
+    TemporaryTape tape;
+    constexpr std::size_t rows = 257;
+    const auto file = tape.writeQuoteFrame(rows, false);
+    REQUIRE(std::filesystem::file_size(file) > 4096);
+    std::optional<q::protocol::LiveEvent> retained;
+
+    for (int generation = 0; generation != 2; ++generation) {
+        q::core::detail::RecordByteReservation enclosing(domains.input(), sizeof(api::detail::TapeFileSource));
+        auto copy =
+            q::core::detail::copyFundedSchema(origin, limits.context.schema, domains.input(), fee + enclosing.size());
+        REQUIRE(copy);
+        api::detail::TapeSourceInput funding{domains.inputBudget(), *copy, fee + enclosing.size()};
+        auto work = tapeWork();
+        api::detail::TapeFileSource source(file, {}, *origin, limits, profile.family, work, decodedBytes, &funding);
+        auto event = nextTapeData(source);
+        REQUIRE_MESSAGE(event.has_value(), (event ? "none" : event.error().stage));
+        REQUIRE(*event);
+        REQUIRE((*event)->records().size() == rows);
+        CHECK(q::protocol::detail::SharedRecordAccess::physicalState(**event) == domains.input());
+
+        if (!retained)
+            retained.emplace(std::move(**event));
+        else {
+            CHECK_FALSE(retained->snapshot().identity().matches((*event)->snapshot().identity()));
+            checkTapeRow((*event)->records().front(), retained->records().front());
+        }
+
+        source.stop();
+    }
+
+    CHECK(domains.input()->used > fee);
+    retained.reset();
+    CHECK(domains.input()->used == fee);
+    {
+        const auto malformed = tape.writeQuoteFrame(rows, true);
+        q::core::detail::RecordByteReservation enclosing(domains.input(), sizeof(api::detail::TapeFileSource));
+        auto copy =
+            q::core::detail::copyFundedSchema(origin, limits.context.schema, domains.input(), fee + enclosing.size());
+        REQUIRE(copy);
+        api::detail::TapeSourceInput funding{domains.inputBudget(), *copy, fee + enclosing.size()};
+        auto work = tapeWork();
+        api::detail::TapeFileSource source(malformed, {}, *origin, limits, profile.family, work, decodedBytes,
+                                           &funding);
+        auto failed = nextTapeData(source);
+        REQUIRE_FALSE(failed);
+        CHECK(failed.error().code == api::ErrorCode::PROTOCOL_FAILURE);
+    }
+    CHECK(domains.input()->used == fee);
+}
+
+TEST_CASE("funded tape retries one whole frame under occupied INPUT and rejects an intrinsic one-byte deficit") {
+    api::EndpointOptions options;
+    options.contract = api::DeliveryContract::STREAM;
+    auto profile = api::detail::prepareReceivingProfile(runtimeOptions(), options, {}, 0, true);
+    auto origin = std::make_shared<const q::core::LocalSchema>(std::move(profile.schema));
+    auto limits = profile.endpoint.settings().budgets.session;
+    limits.frame = {65536, 65545};
+    constexpr std::size_t maximum = 16 * 1024 * 1024;
+    const auto fee = *q::core::detail::qualifiedRecordControlBytes<q::core::detail::RecordByteState>();
+    TemporaryTape tape;
+    const auto path = tape.writeQuoteFrame(129, false);
+    auto check = [&](std::size_t limit, bool occupy, bool fits) {
+        auto created = q::core::detail::SourceByteDomains::create(limit, fee);
+        REQUIRE(created);
+        auto &domains = *created;
+        {
+            q::core::detail::RecordByteReservation enclosing(domains.input(), sizeof(api::detail::TapeFileSource));
+            auto copy = q::core::detail::copyFundedSchema(origin, limits.context.schema, domains.input(),
+                                                          fee + enclosing.size());
+            REQUIRE(copy);
+            api::detail::TapeSourceInput funding{domains.inputBudget(), *copy, fee + enclosing.size()};
+            auto work = tapeWork();
+            api::detail::TapeFileSource source(path, {}, *origin, limits, profile.family, work, maximum, &funding);
+            q::core::detail::RecordByteReservation other(domains.input(), occupy ? 1 : 0);
+            auto event = nextTapeData(source);
+
+            if (occupy || !fits) {
+                REQUIRE_FALSE(event);
+                const auto cause = event.error().receivingResource;
+                REQUIRE(cause);
+                CHECK(cause->domain == api::ReceivingResourceDomain::INPUT);
+                CHECK(cause->cause ==
+                      (occupy ? api::ReceivingResourceCause::OCCUPIED : api::ReceivingResourceCause::OVERSIZED));
+
+                if (occupy) {
+                    other = {};
+                    event = nextTapeData(source);
+                }
+            }
+
+            if (fits) {
+                REQUIRE(event);
+                REQUIRE(*event);
+                CHECK((*event)->records().size() == 129);
+                auto end = nextTapeData(source);
+                REQUIRE(end);
+                CHECK_FALSE(*end);
+                CHECK(source.finished());
+            }
+        }
+        CHECK(domains.input()->used == fee);
+
+        return domains.input()->peak.load();
+    };
+    {
+        auto domains = q::core::detail::SourceByteDomains::create(maximum, fee);
+        REQUIRE(domains);
+        bool done = false;
+        std::size_t ordinal = 0;
+
+        for (; ordinal < 2048 && !done; ++ordinal) {
+            {
+                q::core::detail::RecordByteReservation enclosing(domains->input(), sizeof(api::detail::TapeFileSource));
+                auto copy = q::core::detail::copyFundedSchema(origin, limits.context.schema, domains->input(),
+                                                              fee + enclosing.size());
+                REQUIRE(copy);
+                api::detail::TapeSourceInput funding{domains->inputBudget(), *copy, fee + enclosing.size()};
+                auto work = tapeWork();
+                api::ErrorCode error = api::ErrorCode::NONE;
+                try {
+                    source_allocation_test::Fault fail(ordinal);
+                    api::detail::TapeFileSource source(path, {}, *origin, limits, profile.family, work, maximum,
+                                                       &funding);
+                    auto result = nextTapeData(source);
+
+                    if (!result)
+                        error = result.error().code;
+                    else
+                        done = result->has_value();
+                } catch (const std::bad_alloc &) {
+                    error = api::ErrorCode::ALLOCATION_FAILURE;
+                } catch (const api::Error &failure) {
+                    error = failure.diagnostic().code;
+                }
+
+                if (copy->origin) {
+                    CHECK(copy->backing.belongsTo(domains->input()));
+                    CHECK_FALSE(copy->schema.records().empty());
+                } else {
+                    CHECK(copy->schema.records().empty());
+                }
+
+                if (!done)
+                    REQUIRE(error == api::ErrorCode::ALLOCATION_FAILURE);
+            }
+            REQUIRE(domains->input()->used == fee);
+        }
+
+        REQUIRE(done);
+        MESSAGE("native tape preparation and first DATA ordinary/aligned allocation ordinals=", ordinal - 1);
+    }
+    const auto peak = check(maximum, false, true);
+    REQUIRE(peak < maximum);
+    CHECK(check(peak, false, true) == peak);
+    (void)check(peak - 1, false, false);
+    (void)check(peak, true, true);
+}

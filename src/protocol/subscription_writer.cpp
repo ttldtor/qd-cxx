@@ -4,6 +4,7 @@
 #include "qd/protocol/subscription_writer.hpp"
 #include "../encoding/compact_limits.hpp"
 #include "qd/encoding/penta_symbol.hpp"
+#include "source_writer.hpp"
 
 #include "qd/encoding/char_array.hpp"
 #include "qd/encoding/compact.hpp"
@@ -185,10 +186,22 @@ void checkSchema(const core::LocalSchema &schema, core::SchemaLimits limits, Sub
 
 /** One fixed-size accounting owner shared by the composer and all of its outputs. */
 struct PendingSubscriptionOutput::Budget {
+    detail::SourceOutputQuota quota; ///< Shared by the funded composer and its immutable envelopes.
     std::size_t retained = 0;        ///< Exact byte-array slots currently owned by outputs.
     std::size_t outputs = 0;         ///< Live output owners, including a reserved candidate.
     std::size_t allocationBytes = 0; ///< Actual shared credit allocator request including control metadata.
 };
+
+detail::SourceOutputQuota *detail::SourceWriter::outputQuota(SubscriptionWriter &writer) noexcept {
+    return writer.budget_ && writer.budget_->quota.physical ? &writer.budget_->quota : nullptr;
+}
+
+std::size_t detail::SourceWriter::epochBytes() const {
+    using core::detail::recordByteSum;
+
+    return recordByteSum(recordByteSum(schemaBacking.size(), layoutBacking.size()),
+                         recordByteSum(sizeof(composer), composer.budget_->allocationBytes));
+}
 
 PendingSubscriptionOutput::PendingSubscriptionOutput(std::shared_ptr<Budget> budget, std::unique_ptr<std::byte[]> bytes,
                                                      std::size_t size) noexcept
@@ -203,6 +216,11 @@ PendingSubscriptionOutput::PendingSubscriptionOutput(PendingSubscriptionOutput &
 PendingSubscriptionOutput &PendingSubscriptionOutput::operator=(PendingSubscriptionOutput &&other) noexcept {
     if (this != &other) {
         if (budget_) {
+            bytes_.reset();
+
+            if (budget_->quota.physical)
+                budget_->quota.physical->used.fetch_sub(size_, std::memory_order_relaxed);
+
             budget_->retained -= size_;
             --budget_->outputs;
         }
@@ -218,6 +236,11 @@ PendingSubscriptionOutput &PendingSubscriptionOutput::operator=(PendingSubscript
 
 PendingSubscriptionOutput::~PendingSubscriptionOutput() {
     if (budget_) {
+        bytes_.reset();
+
+        if (budget_->quota.physical)
+            budget_->quota.physical->used.fetch_sub(size_, std::memory_order_relaxed);
+
         budget_->retained -= size_;
         --budget_->outputs;
     }
@@ -254,6 +277,13 @@ std::expected<SubscriptionWriter, Error>
 SubscriptionWriter::create(const core::LocalSchema &schema, std::span<const OutgoingRecord> records,
                            LayoutLimits layoutLimits, SubscriptionWriterLimits limits, SubscriptionWriterWork &work,
                            core::SubscriptionSelectorPolicy policy) {
+    return createImpl(schema, records, layoutLimits, limits, work, policy, nullptr);
+}
+
+std::expected<SubscriptionWriter, Error>
+SubscriptionWriter::createImpl(const core::LocalSchema &schema, std::span<const OutgoingRecord> records,
+                               LayoutLimits layoutLimits, SubscriptionWriterLimits limits, SubscriptionWriterWork &work,
+                               core::SubscriptionSelectorPolicy policy, detail::SourceWriterCreation *funded) {
     try {
         debit(1, work.operations);
 
@@ -351,6 +381,35 @@ SubscriptionWriter::create(const core::LocalSchema &schema, std::span<const Outg
         debit(names, work.textUnits);
         debit(records.size(), work.visits);
         debit(fields, work.visits);
+
+        if (funded) {
+            debit(records.size(), work.visits);
+            debit(fields, work.visits);
+            using Budget = PendingSubscriptionOutput::Budget;
+            const auto control = core::detail::qualifiedRecordControlBytes<Budget>();
+
+            if (!control)
+                return std::unexpected(Error::RESOURCE_LIMIT);
+
+            using core::detail::recordByteSum;
+            auto &inputs = funded->inputs;
+            const auto root = *core::detail::qualifiedRecordControlBytes<core::detail::RecordByteState>();
+            const auto fixed = recordByteSum(recordByteSum(root, funded->otherOutputBytes),
+                                             recordByteSum(inputs.schemaBacking.size(), inputs.layoutBacking.size()));
+            const auto retained = recordByteSum(fixed, *control);
+
+            if (retained > inputs.output->capacity)
+                throw core::detail::RecordBlockError::CAPACITY_EXCEEDED;
+
+            auto budget = std::allocate_shared<Budget>(core::detail::RecordBlockAllocator<Budget>{inputs.output});
+            budget->allocationBytes = *control;
+            budget->quota.physical = inputs.output;
+            budget->quota.fixed = retained;
+
+            return SubscriptionWriter(std::move(inputs.schema), std::move(inputs.records), limits, std::move(budget),
+                                      policy);
+        }
+
         auto ownedSchema = schema.boundedCopy(layoutLimits.schema);
 
         if (!ownedSchema) {
@@ -369,6 +428,11 @@ SubscriptionWriter::create(const core::LocalSchema &schema, std::span<const Outg
         debit(fields, work.visits);
 
         return SubscriptionWriter(std::move(*ownedSchema), std::move(owned), limits, std::move(budget), policy);
+    } catch (core::detail::RecordBlockError failure) {
+        if (funded && funded->pressure)
+            *funded->pressure = failure;
+
+        return std::unexpected(Error::RESOURCE_LIMIT);
     } catch (Error error) {
         return std::unexpected(error);
     } catch (const std::bad_alloc &) {
@@ -990,11 +1054,17 @@ SubscriptionWriter::execute(std::optional<SubscriptionMessage> message,
 
             ~Reservation() {
                 if (!committed) {
+                    if (budget.quota.physical)
+                        budget.quota.physical->used.fetch_sub(bytes, std::memory_order_relaxed);
+
                     budget.retained -= bytes;
                     --budget.outputs;
                 }
             }
         };
+
+        if (budget_->quota.physical && !budget_->quota.reserveEnvelope(total))
+            return std::unexpected(Error::RESOURCE_LIMIT);
 
         Reservation reservation{*budget_, total};
         budget_->retained = resident;

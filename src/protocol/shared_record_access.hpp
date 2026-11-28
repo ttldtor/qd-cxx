@@ -6,9 +6,38 @@
 #include "../core/shared_record_payload.hpp"
 #include "qd/protocol/live_session.hpp"
 
+namespace org::ttldtor::qdcxx::core::detail {
+struct FundedSchemaOrigin;
+}
+
 namespace org::ttldtor::qdcxx::protocol::detail {
+/** One borrowed physical ownership edge. Keys remain usable while the caller pins the event or backing. */
+struct RetainedBacking {
+    enum class Kind { EVENT, BATCH, CATALOG, FIXED_SOURCE };
+    Kind kind;
+    const void *identity;
+    std::size_t bytes;
+};
+
 /** Retain only immutable local bytes; the event and its snapshot remain serialized. */
 struct SharedRecordAccess {
+    /** Visit individual owners synchronously without allocating or deduplicating repeated references. */
+    static void visitRetainedBacking(const LiveEvent &event, void *context,
+                                     void (*visit)(void *, const RetainedBacking &));
+
+    /** Visit only the serialized epoch ledger and pure counters pinned by this identity. */
+    static void visitRetainedBacking(const LiveIdentity &identity, void *context,
+                                     void (*visit)(void *, const RetainedBacking &));
+
+    /** Visit the prepaid registry, its independently retained identity and owning input counter. */
+    static void visitRetainedBacking(const core::detail::FundedSchemaOrigin &origin,
+                                     const core::detail::RecordByteState *input, void *context,
+                                     void (*visit)(void *, const RetainedBacking &));
+
+    /** Visit only backing actually held by this detached row, including its source catalog if present. */
+    static void visitRetainedBacking(const core::detail::SharedRecordPayload &row, void *context,
+                                     void (*visit)(void *, const RetainedBacking &));
+
     [[nodiscard]] static bool hasSharedRecords(const LiveEvent &event) noexcept;
     [[nodiscard]] static std::span<const std::shared_ptr<const core::detail::SharedRecordPayload>>
     payloads(const LiveEvent &event, std::span<const LiveRecordView> records) noexcept;

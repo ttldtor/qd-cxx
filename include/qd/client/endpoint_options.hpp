@@ -15,6 +15,9 @@
 #include <string_view>
 
 namespace org::ttldtor::qdcxx::client {
+namespace detail {
+struct FundedEndpointOptions;
+}
 /** Configuration-only rejection; no diagnostic contains caller text or credentials. */
 enum class EndpointError {
     INVALID_CONFIGURATION, ///< Invalid shape, units, policy or contradictory settings.
@@ -150,6 +153,7 @@ struct EndpointSettings {
  * No secret formatter, settings dump, file/environment lookup or credential callback is provided.
  */
 class EndpointOptions {
+    friend struct detail::FundedEndpointOptions;
     struct State;
     std::shared_ptr<const State> state_; ///< Immutable copied values/schema plus finite external provider handle.
     /** Adopt an already complete immutable snapshot.
