@@ -499,6 +499,14 @@ void CallbackSlotPool::abortPreparation(std::size_t index) noexcept {
 }
 
 void CallbackSlotPool::submit(std::size_t index, std::unique_ptr<CallbackInvocation> packet) {
+    submitImpl(index, std::move(packet), false);
+}
+
+void CallbackSlotPool::submitPrepared(std::size_t index, std::unique_ptr<CallbackInvocation> packet) {
+    submitImpl(index, std::move(packet), true);
+}
+
+void CallbackSlotPool::submitImpl(std::size_t index, std::unique_ptr<CallbackInvocation> packet, bool prepared) {
     std::uint64_t generation;
     CallbackInvocation *invocation;
     std::shared_ptr<SubscriptionChangeDomain> domain;
@@ -513,15 +521,19 @@ void CallbackSlotPool::submit(std::size_t index, std::unique_ptr<CallbackInvocat
         domain = slot.lease.domain;
     }
     Diagnostic preparation;
-    try {
-        invocation->prepare();
-    } catch (const Error &error) {
-        preparation = error.diagnostic();
-    } catch (const std::bad_alloc &) {
-        preparation = {ErrorCode::ALLOCATION_FAILURE, "callback-prepare"};
-    } catch (...) {
-        preparation = {ErrorCode::RESOURCE_LIMIT, "callback-prepare"};
+
+    if (!prepared) {
+        try {
+            invocation->prepare();
+        } catch (const Error &error) {
+            preparation = error.diagnostic();
+        } catch (const std::bad_alloc &) {
+            preparation = {ErrorCode::ALLOCATION_FAILURE, "callback-prepare"};
+        } catch (...) {
+            preparation = {ErrorCode::RESOURCE_LIMIT, "callback-prepare"};
+        }
     }
+
     {
         std::lock_guard lock(mutex_);
         auto &slot = slots_[index];
@@ -532,15 +544,10 @@ void CallbackSlotPool::submit(std::size_t index, std::unique_ptr<CallbackInvocat
             slot.finished = true;
         }
 
-        if (slot.finished)
+        if (slot.finished) {
             slot.posting = false;
-    }
-
-    {
-        std::lock_guard lock(mutex_);
-
-        if (slots_[index].finished)
             invocation = nullptr;
+        }
     }
 
     if (!invocation) {

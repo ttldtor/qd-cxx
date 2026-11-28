@@ -25,6 +25,7 @@
 #include <functional>
 #include <optional>
 #include <thread>
+#include <utility>
 
 #ifdef _WIN32
 /** A Win32 calling convention must remain usable after all public SDK headers. */
@@ -58,6 +59,7 @@ struct RuntimeJoin {
 struct Observation {
     unsigned calls = 0;
     unsigned retirements = 0;
+    unsigned preparations = 0;
     api::Diagnostic diagnostic;
 };
 
@@ -67,6 +69,7 @@ struct Invocation final : detail::CallbackInvocation {
     std::function<void()> function;
     std::function<void()> retirement;
     std::function<void()> destruction;
+    std::function<void()> preparation;
 
     Invocation(std::shared_ptr<Policy> policy, Observation &observed, std::function<void()> function,
                std::function<void()> retirement)
@@ -75,6 +78,10 @@ struct Invocation final : detail::CallbackInvocation {
     }
 
     void prepare() override {
+        ++observed.preparations;
+
+        if (preparation)
+            preparation();
     }
 
     ~Invocation() override {
@@ -621,6 +628,166 @@ TEST_CASE("callback packet credit survives final invocation destruction and reti
     CHECK(h.pool->snapshot(h.slot).quiescent);
     CHECK(h.task->run() == api::CallbackTaskRunResult::CANCELLED);
     CHECK(detail::reserveCallbackPacket(*bank, bytes).has_value());
+}
+
+TEST_CASE("prepared callback packets skip projection and retain normal posting and retirement semantics") {
+    using qd::core::detail::RecordByteBudget;
+    constexpr std::size_t bytes = 271;
+
+    for (int mode = 0; mode != 8; ++mode) {
+        CAPTURE(mode);
+        Harness h;
+        RecordByteBudget budget(bytes);
+        auto credit = detail::reserveCallbackPacket(budget.state(), bytes);
+        REQUIRE(credit);
+        h.pool->begin(h.slot, {h.domain, h.fence.get(), {}, std::move(*credit)});
+        CHECK(h.fence->outstanding.load() == 1);
+        std::size_t atFinish = 0;
+        std::size_t atDestruction = 0;
+        unsigned posts = 0;
+        auto invocation = std::make_unique<Invocation>(h.policy, h.observed, std::function<void()>{}, [&] {
+            atFinish = budget.usedBytes();
+        });
+        invocation->preparation = [] {
+            throw std::bad_alloc(); // Prepared publication must never repeat the projection.
+        };
+        invocation->destruction = [&] {
+            atDestruction = budget.usedBytes();
+        };
+        h.policy->action = [&](api::CallbackTask task) {
+            ++posts;
+            CHECK(budget.usedBytes() == bytes);
+
+            if (mode == 2)
+                throw std::runtime_error("host private text");
+
+            if (mode == 4 || mode == 5)
+                CHECK(task.run() == api::CallbackTaskRunResult::COMPLETED);
+
+            if (mode == 0 || mode == 7)
+                h.task.emplace(std::move(task));
+
+            if (mode == 7) {
+                h.pool->cancel(h.slot, {api::ErrorCode::CALLBACK_CANCELLED, "test-during-post"});
+                CHECK_FALSE(h.pool->snapshot(h.slot).quiescent);
+                CHECK(budget.usedBytes() == bytes);
+                CHECK(h.fence->outstanding.load() == 1);
+                CHECK(h.observed.retirements == 0);
+            }
+
+            return mode == 1 || mode == 5 ? api::CallbackPostResult::REJECTED : api::CallbackPostResult::ACCEPTED;
+        };
+
+        if (mode == 6)
+            h.pool->cancel(h.slot, {api::ErrorCode::CALLBACK_CANCELLED, "test-before-publication"});
+
+        h.pool->submitPrepared(h.slot, std::move(invocation));
+        CHECK(h.observed.preparations == 0);
+        CHECK(posts == (mode == 6 ? 0 : 1));
+
+        if (mode == 0) {
+            REQUIRE(h.task);
+            CHECK(budget.usedBytes() == bytes);
+            CHECK_FALSE(h.pool->snapshot(h.slot).quiescent);
+            CHECK(h.task->run() == api::CallbackTaskRunResult::COMPLETED);
+            CHECK(h.task->run() == api::CallbackTaskRunResult::CANCELLED);
+        }
+
+        if (mode == 7) {
+            REQUIRE(h.task);
+            CHECK(h.task->run() == api::CallbackTaskRunResult::CANCELLED);
+        }
+
+        const auto expected = mode == 1   ? api::ErrorCode::EXECUTOR_REJECTED
+                              : mode == 2 ? api::ErrorCode::EXECUTOR_FAILURE
+                              : mode == 3 ? api::ErrorCode::EXECUTOR_DROPPED
+                              : mode == 5 ? api::ErrorCode::EXECUTOR_CONTRACT
+                              : mode >= 6 ? api::ErrorCode::CALLBACK_CANCELLED
+                                          : api::ErrorCode::NONE;
+        CHECK(h.observed.diagnostic.code == expected);
+        CHECK(h.observed.calls == (mode == 0 || mode == 4 || mode == 5 ? 1 : 0));
+        CHECK(h.observed.retirements == 1);
+        CHECK(atFinish == bytes);
+        CHECK(atDestruction == bytes);
+        CHECK(budget.usedBytes() == 0);
+        CHECK(h.fence->outstanding.load() == 0);
+        CHECK(h.pool->snapshot(h.slot).quiescent);
+        CHECK(h.pool->snapshot(h.slot).retirementRevision == 1);
+    }
+}
+
+TEST_CASE("ordinary callback submission still projects and reports preparation failure") {
+    Harness h;
+    h.pool->begin(h.slot, {h.domain, h.fence.get(), {}});
+    auto invocation =
+        std::make_unique<Invocation>(h.policy, h.observed, std::function<void()>{}, std::function<void()>{});
+    invocation->preparation = [] {
+        throw std::bad_alloc();
+    };
+    h.pool->submit(h.slot, std::move(invocation));
+    CHECK(h.observed.preparations == 1);
+    CHECK_FALSE(h.task);
+    CHECK(h.observed.calls == 0);
+    CHECK(h.observed.retirements == 1);
+    CHECK(h.observed.diagnostic.code == api::ErrorCode::ALLOCATION_FAILURE);
+    CHECK(h.observed.diagnostic.stage == "callback-prepare");
+    CHECK(h.fence->outstanding.load() == 0);
+    CHECK(h.pool->snapshot(h.slot).quiescent);
+}
+
+TEST_CASE("cancellation during projection retains the packet until preparation returns") {
+    using qd::core::detail::RecordByteBudget;
+    constexpr std::size_t bytes = 271;
+    Harness h;
+    RecordByteBudget budget(bytes);
+    auto credit = detail::reserveCallbackPacket(budget.state(), bytes);
+    REQUIRE(credit);
+    h.pool->begin(h.slot, {h.domain, h.fence.get(), {}, std::move(*credit)});
+    auto invocation =
+        std::make_unique<Invocation>(h.policy, h.observed, std::function<void()>{}, std::function<void()>{});
+    std::mutex mutex;
+    std::condition_variable condition;
+    bool entered = false;
+    bool cancelled = false;
+    invocation->preparation = [&] {
+        std::unique_lock lock(mutex);
+        entered = true;
+        condition.notify_all();
+        CHECK(condition.wait_for(lock, 5s, [&] {
+            return cancelled;
+        }));
+    };
+    std::jthread cancel([&] {
+        std::unique_lock lock(mutex);
+
+        if (!condition.wait_for(lock, 5s, [&] {
+                return entered;
+            })) {
+            CHECK(entered);
+
+            return;
+        }
+
+        lock.unlock();
+        h.pool->cancel(h.slot, {api::ErrorCode::CALLBACK_CANCELLED, "test-during-preparation"});
+        CHECK_FALSE(h.pool->snapshot(h.slot).quiescent);
+        CHECK(budget.usedBytes() == bytes);
+        CHECK(h.fence->outstanding.load() == 1);
+        lock.lock();
+        cancelled = true;
+        condition.notify_all();
+    });
+    h.pool->submit(h.slot, std::move(invocation));
+    cancel.join();
+    CHECK(h.observed.preparations == 1);
+    CHECK_FALSE(h.task);
+    CHECK(h.observed.calls == 0);
+    CHECK(h.observed.retirements == 1);
+    CHECK(h.observed.diagnostic.code == api::ErrorCode::CALLBACK_CANCELLED);
+    CHECK(budget.usedBytes() == 0);
+    CHECK(h.fence->outstanding.load() == 0);
+    CHECK(h.pool->snapshot(h.slot).quiescent);
+    CHECK(h.pool->snapshot(h.slot).retirementRevision == 1);
 }
 
 TEST_CASE("callback tasks run once, cancel without host progress and reject old generations") {

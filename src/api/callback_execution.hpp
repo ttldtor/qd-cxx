@@ -124,6 +124,7 @@ class CallbackSlotPool final : public std::enable_shared_from_this<CallbackSlotP
     enum class RetirementMode { NORMAL, ABORTED_PREPARATION };
 
     static void arm(Slot &slot, CallbackPacketLease &&lease) noexcept;
+    void submitImpl(std::size_t index, std::unique_ptr<CallbackInvocation> packet, bool prepared);
     void retire(std::size_t index, std::uint64_t generation, RetirementMode mode = RetirementMode::NORMAL) noexcept;
     CallbackTaskRunResult execute(std::size_t index, std::uint64_t generation, bool deferred) noexcept;
 
@@ -160,6 +161,12 @@ class CallbackSlotPool final : public std::enable_shared_from_this<CallbackSlotP
                                                          mux::detail::QueuePreOfferCommit &token) noexcept;
     void abortPreparation(std::size_t index) noexcept;
     void submit(std::size_t index, std::unique_ptr<CallbackInvocation> packet);
+    /** Publish a completely materialized packet after successful beginPreOffer, without projecting it again.
+     * The caller owns the preparing slot until publication; cancellation retains the normal retirement path.
+     * @param index Assigned slot whose completion has already been armed.
+     * @param packet Owning prepared invocation; no borrowed queue input may remain.
+     */
+    void submitPrepared(std::size_t index, std::unique_ptr<CallbackInvocation> packet);
     void cancel(std::size_t index, Diagnostic reason) noexcept;
     void abandon(std::size_t index, std::uint64_t generation) noexcept;
     [[nodiscard]] CallbackTaskRunResult run(std::size_t index, std::uint64_t generation) noexcept;
