@@ -140,7 +140,7 @@ template <class T> struct Scratch {
     T *address = nullptr;
     std::size_t count = 0;
 
-    explicit Scratch(const CandleFunding &funding) : allocator(funding.child) {
+    explicit Scratch(const CandleFunding &funding) : allocator(funding.packet ? nullptr : funding.child) {
     }
 
     Scratch(const Scratch &) = delete;
@@ -453,12 +453,39 @@ struct CandleSymbol::State {
     }
 };
 
+struct detail::CandleRestore::Storage {
+    bytes::RecordByteReservation backing;
+    CandleSymbol::State state;
+
+    Storage(bytes::RecordByteReservation &&reservation, const ParsedCandle &plan)
+        : backing(std::move(reservation)), state(plan) {
+    }
+};
+
 void detail::CandleFunding::check(std::size_t scratch, std::size_t next) const {
     if (!child)
         throw bytes::RecordBlockError::INVALID_RANGE;
 
-    if (bytes::recordByteSum(bytes::recordByteSum(fixedBytes, scratch), next) > child->capacity)
+    if (packet && !packet->loan.belongsTo(child))
+        throw bytes::RecordBlockError::WRONG_CONTEXT;
+
+    const auto row = bytes::recordByteSum(scratch, next);
+    const auto total = packet ? bytes::recordByteSum(packet->preceding, row) : row;
+
+    if (bytes::recordByteSum(fixedBytes, total) > child->capacity)
         throw bytes::RecordBlockError::CAPACITY_EXCEEDED;
+
+    if (packet) {
+        if (total > packet->loan.size()) {
+            if (packet->sealed)
+                throw bytes::RecordBlockError::INVALID_RANGE;
+
+            if (auto grown = packet->loan.tryGrowTo(total); !grown)
+                throw grown.error();
+        }
+
+        packet->peak = std::max(packet->peak, row);
+    }
 }
 
 std::expected<CandleSymbol, CandleRouteFailure> detail::CandleRestore::build(std::u16string_view physical,
@@ -466,6 +493,14 @@ std::expected<CandleSymbol, CandleRouteFailure> detail::CandleRestore::build(std
                                                                              std::optional<CandlePrice> price,
                                                                              std::size_t limit, std::int32_t recordId,
                                                                              const CandleFunding &funding) {
+    return buildImpl<false>(physical, period, price, limit, recordId, funding);
+}
+
+template <bool Price>
+detail::CandleRestore::Result<Price>
+detail::CandleRestore::buildImpl(std::u16string_view physical, std::optional<CandlePeriod> period,
+                                 std::optional<CandlePrice> price, std::size_t limit, std::int32_t recordId,
+                                 const CandleFunding &funding) {
     const auto failure = [&](CandleRouteError error) {
         return std::unexpected(CandleRouteFailure{error, recordId, {}});
     };
@@ -497,33 +532,51 @@ std::expected<CandleSymbol, CandleRouteFailure> detail::CandleRestore::build(std
             bytes::recordByteSum(bytes::recordByteSum(fee(parsed->canonical.size()), fee(parsed->base.size())),
                                  fee(parsed->dataType.value_or(u"").size()));
 
-        struct Storage {
-            bytes::RecordByteReservation backing;
-            CandleSymbol::State state;
-
-            Storage(bytes::RecordByteReservation &&reservation, const ParsedCandle &plan)
-                : backing(std::move(reservation)), state(plan) {
-            }
-        };
-
         static_assert(std::is_nothrow_move_constructible_v<bytes::RecordByteReservation>);
         const auto control = bytes::recordControlBytes<Storage>(bytes::RecordByteReservation{}, *parsed);
         const auto total = bytes::recordByteSum(strings, control);
         funding.check(workspace.heapBytes(), total);
-        funding.child->reserve(total);
-        auto backing = bytes::RecordByteReservation::adopt(funding.child, strings);
-        // The prepaid allocator owns the other part immediately. Allocation failure or last weak release refunds it.
-        auto owner = std::allocate_shared<Storage>(bytes::RecordBlockAllocator<Storage>{funding.child, false, true},
-                                                   std::move(backing), *parsed);
-        const auto *state = &owner->state;
 
-        return CandleSymbol(std::shared_ptr<const CandleSymbol::State>(std::move(owner), state));
+        if constexpr (Price) {
+            return CandleFieldPrice{total, parsed->canonical.size()};
+        } else {
+            bytes::RecordByteReservation backing;
+
+            if (funding.packet) {
+                auto stringsCredit = funding.packet->loan.split(strings);
+
+                if (!stringsCredit)
+                    throw stringsCredit.error();
+
+                backing = std::move(*stringsCredit);
+                auto controlCredit = funding.packet->loan.transferToAllocator(control);
+
+                if (!controlCredit)
+                    throw controlCredit.error();
+            } else {
+                funding.child->reserve(total);
+                backing = bytes::RecordByteReservation::adopt(funding.child, strings);
+            }
+
+            auto owner = std::allocate_shared<Storage>(bytes::RecordBlockAllocator<Storage>{funding.child, false, true},
+                                                       std::move(backing), *parsed);
+            const auto *state = &owner->state;
+
+            return CandleSymbol(std::shared_ptr<const CandleSymbol::State>(std::move(owner), state));
+        }
     } catch (const std::bad_alloc &) {
         return failure(CandleRouteError::ALLOCATION_FAILURE);
     } catch (const std::length_error &) {
         return failure(CandleRouteError::ALLOCATION_FAILURE);
     }
 }
+
+template detail::CandleRestore::Result<true>
+detail::CandleRestore::buildImpl<true>(std::u16string_view, std::optional<CandlePeriod>, std::optional<CandlePrice>,
+                                       std::size_t, std::int32_t, const CandleFunding &);
+template detail::CandleRestore::Result<false>
+detail::CandleRestore::buildImpl<false>(std::u16string_view, std::optional<CandlePeriod>, std::optional<CandlePrice>,
+                                        std::size_t, std::int32_t, const CandleFunding &);
 
 CandleSymbol::CandleSymbol(std::shared_ptr<const State> state) noexcept : state_(std::move(state)) {
 }

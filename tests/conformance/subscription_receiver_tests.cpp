@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -1647,12 +1648,19 @@ TEST_CASE("Candle pre-offer funds normal and indexed removal through the selecte
     if (q::detail::owned_fields::buildProfile() == q::detail::owned_fields::Profile::UNKNOWN)
         return;
 
+    bool packetFunded = false;
+    SUBCASE("independent Candle reservation") {
+    }
+    SUBCASE("packet loan transfers final State without readmission") {
+        packetFunded = true;
+    }
     const std::u16string physical = u"LONG-CANDLE&Q{dt=custom-market,pl=2.50,price=A}";
     const auto expected =
         q::CandleSymbol::valueOf(physical, q::CandlePeriod(1, q::CandleType::MINUTE), q::CandlePrice::BID);
     constexpr std::int64_t index = (std::int64_t{7} << 32) | 3;
 
     struct Preparation final : a::detail::ReceiverPreOffer {
+        bool packetFunded = false;
         const a::detail::ReceiverPlan *expectedPlan = nullptr;
         std::shared_ptr<b::RecordByteState> child, foreign;
         std::size_t fixed = 0, attempts = 0, commits = 0, aborts = 0;
@@ -1688,7 +1696,28 @@ TEST_CASE("Candle pre-offer funds normal and indexed removal through the selecte
             REQUIRE(std::get<a::ReceiverError>(std::get<a::ReceiverProjectionFailure>(limited.error())) ==
                     a::ReceiverError::WORK_LIMIT);
             CHECK(child->used.load() == before);
-            auto result = a::detail::projectFundedReceiverRecord(plan, record, work, {child, fixed});
+            auto loan = b::RecordByteReservation::adopt(child, 0);
+            q::detail::CandlePacketCredit credit{loan, 0};
+            const q::detail::CandleFunding funding{child, fixed, packetFunded ? &credit : nullptr};
+
+            if (packetFunded) {
+                auto priceWork = projectionTurn();
+                const auto price = a::detail::priceReceiverRecord(plan, record, priceWork, funding);
+
+                if (!price) {
+                    REQUIRE(std::holds_alternative<b::RecordBlockError>(price.error()));
+                    refusal = std::get<b::RecordBlockError>(price.error());
+
+                    return false;
+                }
+
+                REQUIRE(price->size == 1);
+                REQUIRE(price->bytes > 0);
+                REQUIRE(loan.size() == price->peak);
+                REQUIRE(child->used.load() == before + loan.size());
+            }
+
+            auto result = a::detail::projectFundedReceiverRecord(plan, record, work, funding);
 
             if (!result) {
                 REQUIRE(std::holds_alternative<b::RecordBlockError>(result.error()));
@@ -1733,6 +1762,7 @@ TEST_CASE("Candle pre-offer funds normal and indexed removal through the selecte
         a::detail::ReceiverGrants grants{std::make_shared<b::RecordByteState>(capacity), {}};
         a::detail::ReceiverGrantOpen admission{grants};
         auto preparation = std::make_shared<Preparation>();
+        preparation->packetFunded = packetFunded;
         preparation->child = grants.callback;
         preparation->foreign = std::make_shared<b::RecordByteState>(capacity);
         preparation->fixed = fixed;
@@ -1832,4 +1862,32 @@ TEST_CASE("Candle pre-offer funds normal and indexed removal through the selecte
             CHECK(application->getDataType().getValue() == u"custom-market");
         }
     }
+}
+
+TEST_CASE("record byte loan grows trims and transfers a live slice across threads") {
+    using namespace c::detail;
+    const auto child = std::make_shared<RecordByteState>(100);
+    auto ticket = RecordByteReservation::adopt(child, 0);
+    REQUIRE(ticket.tryGrowTo(90));
+    CHECK(ticket.tryGrowTo(89).error() == RecordBlockError::INVALID_RANGE);
+    CHECK(ticket.trimTo(91).error() == RecordBlockError::INVALID_RANGE);
+    CHECK(ticket.split(91).error() == RecordBlockError::INVALID_RANGE);
+    CHECK(ticket.tryGrowTo(101).error() == RecordBlockError::CAPACITY_EXCEEDED);
+    auto detached = ticket.split(40);
+    REQUIRE(detached);
+    CHECK(ticket.size() == 50);
+    CHECK(child->used.load() == 90);
+    CHECK(child->peak.load() == 90);
+    CHECK(child->tryReserve(11).error() == RecordBlockError::WOULD_BLOCK);
+    REQUIRE(ticket.trimTo(30));
+    CHECK(child->used.load() == 70);
+    std::thread release([part = std::move(*detached)]() mutable {
+        part = {};
+    });
+    release.join();
+    CHECK(child->used.load() == 30);
+    CHECK(detached->size() == 0);
+    CHECK(detached->tryGrowTo(1).error() == RecordBlockError::INVALID_RANGE);
+    ticket = {};
+    CHECK(child->used.load() == 0);
 }

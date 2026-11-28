@@ -92,6 +92,9 @@ enum class CandleRecordKind {
 
 /** Immutable prepared candle mapping, independently owned from the input schema. */
 class PreparedCandle {
+    friend struct detail::CandleRestore;
+    [[nodiscard]] std::expected<void, MappingError> validateFields(BorrowedRecordValueView values, std::int32_t flags,
+                                                                   std::optional<std::int64_t> removal) const;
     EventMapping mapping_;
     CandleRecordKind kind_;
     std::optional<core::IndexedTimeLayout> indexedTimeLayout_;

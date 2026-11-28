@@ -25,6 +25,18 @@ struct ReceiverPreOffer {
      */
     virtual std::expected<bool, mux::QueueFailure>
     prepare(const ReceiverPlan &plan, const mux::detail::QueuePreOfferSelection &selection, mux::QueueWork &work) = 0;
+
+    virtual std::expected<std::size_t, mux::QueueFailure>
+    preparePrefix(const ReceiverPlan &plan, const mux::detail::QueuePreOfferSelection &selection,
+                  mux::QueueWork &work) {
+        const auto ready = prepare(plan, selection, work);
+
+        if (!ready)
+            return std::unexpected(ready.error());
+
+        return *ready ? selection.size() : 0;
+    }
+
     /** Revalidate SDK fences, consume once, then arm only; no application callback or host operation.
      * @param token Borrowed stack-only consume operation, never retained.
      */
@@ -83,6 +95,16 @@ projectReceiverRecord(const ReceiverPlan &plan, const mux::MuxRecordView &record
  * transaction may use this entry point.
  */
 using FundedProjectionFailure = std::variant<ReceiverProjectionFailure, core::detail::RecordBlockError>;
+
+struct ReceiverFieldPrice {
+    std::size_t bytes = 0; ///< Final fields and detached Candle States in this physical row.
+    std::size_t peak = 0;  ///< Maximum simultaneous field and scratch backing inside the row.
+    std::size_t size = 0;  ///< Number of complete business events in the row.
+};
+
+[[nodiscard]] std::expected<ReceiverFieldPrice, FundedProjectionFailure>
+priceReceiverRecord(const ReceiverPlan &plan, const mux::MuxRecordView &record, ReceiverProjectionWork &work,
+                    const events::detail::CandleFunding &funding);
 [[nodiscard]] std::expected<SubscriptionProjectionGroup, FundedProjectionFailure>
 projectFundedReceiverRecord(const ReceiverPlan &plan, const mux::MuxRecordView &record, ReceiverProjectionWork &work,
                             const events::detail::CandleFunding &funding);

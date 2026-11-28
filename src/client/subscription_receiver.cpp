@@ -4,6 +4,7 @@
 #include "../events/candle_receiving_limits.hpp"
 #include "../events/derived_order_sources.hpp"
 #include "../events/order_index_coordinate.hpp"
+#include "../events/receiver_projection_fields.hpp"
 #include "qd/events/candle_routes.hpp"
 #include "qd/events/event_flags.hpp"
 #include "subscription_receiver_observation.hpp"
@@ -268,6 +269,11 @@ class SubscriptionReceiver : public mux::MuxConsumer, public mux::detail::QueueP
     }
 
     /** Forward the borrowed no-fail token. @param token Stack-only queue commit operation. */
+    std::expected<std::size_t, mux::QueueFailure> preparePrefix(const mux::detail::QueuePreOfferSelection &selection,
+                                                                mux::QueueWork &work) override {
+        return preparation_->preparePrefix(plan_, selection, work);
+    }
+
     void commit(mux::detail::QueuePreOfferCommit &token) noexcept override {
         preparation_->commit(token);
     }
@@ -400,7 +406,10 @@ void prepayProjection(ReceiverProjectionWork &work, ReceiverProjectionWork amoun
  * @param role Explicit derived delegate, absent for native routes.
  * @return One independent owning result or atomic typed refusal.
  */
-std::expected<SubscriptionProjection, ReceiverProjectionFailure>
+template <bool Price> using PreparedOutput = std::conditional_t<Price, std::size_t, SubscriptionProjection>;
+
+template <bool Price = false>
+std::expected<PreparedOutput<Price>, ReceiverProjectionFailure>
 projectPrepared(const mux::MuxRecordView &record, const detail::ReceiverRoute &route,
                 std::optional<events::DerivedOrderRole> role, const events::detail::CandleFunding *funding = nullptr) {
     const bool textMessage = std::holds_alternative<events::PreparedTextMessage>(route.mapping);
@@ -427,303 +436,199 @@ projectPrepared(const mux::MuxRecordView &record, const detail::ReceiverRoute &r
     const auto indexedRemovalTime =
         (record.eventFlags & events::indexed_event_flags::REMOVE_EVENT) ? record.rawTime : std::nullopt;
 
+    const auto project = [&](const auto &mapper,
+                             const auto &...args) -> std::expected<PreparedOutput<Price>, ReceiverProjectionFailure> {
+        if constexpr (Price) {
+            const auto cost = events::detail::ProjectionFieldAccess::price(mapper, args...);
+
+            if (!cost) {
+                if (auto *mapping = std::get_if<events::MappingError>(&cost.error()))
+                    return std::unexpected(ReceiverProjectionFailure{*mapping});
+
+                if (std::get<events::detail::ProjectionPricingError>(cost.error()) ==
+                    events::detail::ProjectionPricingError::SIZE_OVERFLOW)
+                    throw core::detail::RecordBlockError::SIZE_OVERFLOW;
+
+                return std::unexpected(ReceiverProjectionFailure{ReceiverError::RESOURCE_LIMIT});
+            }
+
+            return *cost;
+        } else {
+            auto mapped = mapper.mapView(args...);
+
+            if (!mapped)
+                return std::unexpected(ReceiverProjectionFailure{mapped.error()});
+
+            return SubscriptionProjection{std::move(*mapped), eventTime};
+        }
+    };
+
     if (std::holds_alternative<events::PreparedDerivedOrder>(route.mapping)) {
         if (!role) {
             return std::unexpected(ReceiverProjectionFailure{ReceiverError::INVALID_INPUT});
         }
 
-        auto mapped =
-            std::get<events::PreparedDerivedOrder>(route.mapping)
-                .mapView(record.symbol, values, *role, route.valueLimits, eventTime.value_or(0), record.eventFlags,
-                         std::get<events::PreparedDerivedOrder>(route.mapping).kind() ==
-                                 events::DerivedOrderKind::MARKET_MAKER
-                             ? indexedRemovalTime
-                             : std::nullopt);
-
-        if (!mapped) {
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-        }
-
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+        return project(std::get<events::PreparedDerivedOrder>(route.mapping), record.symbol, values, *role,
+                       route.valueLimits, eventTime.value_or(0), record.eventFlags,
+                       std::get<events::PreparedDerivedOrder>(route.mapping).kind() ==
+                               events::DerivedOrderKind::MARKET_MAKER
+                           ? indexedRemovalTime
+                           : std::nullopt);
     }
 
     if (std::holds_alternative<events::PreparedMarketMaker>(route.mapping)) {
-        auto mapped = std::get<events::PreparedMarketMaker>(route.mapping)
-                          .mapView(record.symbol, values, route.valueLimits, eventTime.value_or(0), record.eventFlags,
-                                   indexedRemovalTime);
-
-        if (!mapped) {
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-        }
-
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+        return project(std::get<events::PreparedMarketMaker>(route.mapping), record.symbol, values, route.valueLimits,
+                       eventTime.value_or(0), record.eventFlags, indexedRemovalTime);
     }
 
     const events::AttachmentEventLimits attachmentLimits{
         units, payloadBytes, checkedSum(checkedProduct(units, sizeof(char16_t)), payloadBytes)};
 
     if (std::holds_alternative<events::PreparedMessage>(route.mapping)) {
-        auto mapped = std::get<events::PreparedMessage>(route.mapping)
-                          .mapView(record.symbol, values, attachmentLimits, eventTime.value_or(0));
-
-        if (!mapped) {
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-        }
-
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+        return project(std::get<events::PreparedMessage>(route.mapping), record.symbol, values, attachmentLimits,
+                       eventTime.value_or(0));
     }
 
     if (std::holds_alternative<events::PreparedConfiguration>(route.mapping)) {
-        auto mapped = std::get<events::PreparedConfiguration>(route.mapping)
-                          .mapView(record.symbol, values, attachmentLimits, eventTime.value_or(0));
-
-        if (!mapped) {
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-        }
-
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+        return project(std::get<events::PreparedConfiguration>(route.mapping), record.symbol, values, attachmentLimits,
+                       eventTime.value_or(0));
     }
 
     if (textMessage) {
-        auto mapped = std::get<events::PreparedTextMessage>(route.mapping)
-                          .mapView(record.symbol, values, route.valueLimits, eventTime.value_or(0));
-
-        if (!mapped)
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+        return project(std::get<events::PreparedTextMessage>(route.mapping), record.symbol, values, route.valueLimits,
+                       eventTime.value_or(0));
     }
 
     if (textConfiguration) {
-        auto mapped = std::get<events::PreparedTextConfiguration>(route.mapping)
-                          .mapView(record.symbol, values, route.valueLimits, eventTime.value_or(0));
-
-        if (!mapped)
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+        return project(std::get<events::PreparedTextConfiguration>(route.mapping), record.symbol, values,
+                       route.valueLimits, eventTime.value_or(0));
     }
 
     if (std::holds_alternative<events::PreparedTrade>(route.mapping)) {
-        auto mapped =
-            std::get<events::PreparedTrade>(route.mapping).mapView(record.symbol, values, units, eventTime.value_or(0));
-
-        if (!mapped)
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+        return project(std::get<events::PreparedTrade>(route.mapping), record.symbol, values, units,
+                       eventTime.value_or(0));
     }
 
     if (const auto *prepared = std::get_if<events::PreparedNuamTrade>(&route.mapping)) {
-        auto mapped = prepared->mapView(record.symbol, values, units, eventTime.value_or(0));
-
-        if (!mapped) {
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-        }
-
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+        return project(*prepared, record.symbol, values, units, eventTime.value_or(0));
     }
 
     if (std::holds_alternative<events::PreparedTradeETH>(route.mapping)) {
-        auto mapped = std::get<events::PreparedTradeETH>(route.mapping)
-                          .mapView(record.symbol, values, units, eventTime.value_or(0));
-
-        if (!mapped)
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+        return project(std::get<events::PreparedTradeETH>(route.mapping), record.symbol, values, units,
+                       eventTime.value_or(0));
     }
 
     if (const auto *prepared = std::get_if<events::PreparedSpreadOrder>(&route.mapping)) {
-        auto mapped =
-            prepared->mapView(record.symbol, values, route.valueLimits, eventTime.value_or(0), record.eventFlags);
-
-        if (!mapped) {
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-        }
-
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+        return project(*prepared, record.symbol, values, route.valueLimits, eventTime.value_or(0), record.eventFlags);
     }
 
     if (const auto *prepared = std::get_if<events::PreparedAnalyticOrder>(&route.mapping)) {
-        auto mapped =
-            prepared->mapView(record.symbol, values, route.valueLimits, eventTime.value_or(0), record.eventFlags);
-
-        if (!mapped) {
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-        }
-
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+        return project(*prepared, record.symbol, values, route.valueLimits, eventTime.value_or(0), record.eventFlags);
     }
 
     if (const auto *prepared = std::get_if<events::PreparedNuamOrder>(&route.mapping)) {
-        auto mapped =
-            prepared->mapView(record.symbol, values, route.valueLimits, eventTime.value_or(0), record.eventFlags);
-
-        if (!mapped) {
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-        }
-
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+        return project(*prepared, record.symbol, values, route.valueLimits, eventTime.value_or(0), record.eventFlags);
     }
 
     if (const auto *prepared = std::get_if<events::PreparedOtcMarketsOrder>(&route.mapping)) {
-        auto mapped =
-            prepared->mapView(record.symbol, values, route.valueLimits, eventTime.value_or(0), record.eventFlags);
-
-        if (!mapped) {
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-        }
-
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+        return project(*prepared, record.symbol, values, route.valueLimits, eventTime.value_or(0), record.eventFlags);
     }
 
     if (const auto *prepared = std::get_if<events::PreparedSeries>(&route.mapping)) {
-        auto mapped = prepared->mapView(record.symbol, values, units, eventTime.value_or(0), record.eventFlags);
-
-        if (!mapped) {
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-        }
-
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+        return project(*prepared, record.symbol, values, units, eventTime.value_or(0), record.eventFlags);
     }
 
     if (const auto *prepared = std::get_if<events::PreparedOptionSale>(&route.mapping)) {
-        auto mapped = prepared->mapView(record.symbol, values, route.valueLimits, eventTime.value_or(0),
-                                        record.eventFlags, indexedRemovalTime);
-
-        if (!mapped) {
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-        }
-
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+        return project(*prepared, record.symbol, values, route.valueLimits, eventTime.value_or(0), record.eventFlags,
+                       indexedRemovalTime);
     }
 
     if (const auto *prepared = std::get_if<events::PreparedGreeks>(&route.mapping)) {
-        auto mapped = prepared->mapView(record.symbol, values, units, eventTime.value_or(0), record.eventFlags,
-                                        indexedRemovalTime);
-
-        if (!mapped) {
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-        }
-
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+        return project(*prepared, record.symbol, values, units, eventTime.value_or(0), record.eventFlags,
+                       indexedRemovalTime);
     }
 
     if (const auto *prepared = std::get_if<events::PreparedUnderlying>(&route.mapping)) {
-        auto mapped = prepared->mapView(record.symbol, values, units, eventTime.value_or(0), record.eventFlags,
-                                        indexedRemovalTime);
-
-        if (!mapped) {
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-        }
-
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+        return project(*prepared, record.symbol, values, units, eventTime.value_or(0), record.eventFlags,
+                       indexedRemovalTime);
     }
 
     if (const auto *prepared = std::get_if<events::PreparedTheoPrice>(&route.mapping)) {
-        auto mapped = prepared->mapView(record.symbol, values, units, eventTime.value_or(0), record.eventFlags,
-                                        indexedRemovalTime);
-
-        if (!mapped) {
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-        }
-
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+        return project(*prepared, record.symbol, values, units, eventTime.value_or(0), record.eventFlags,
+                       indexedRemovalTime);
     }
 
     if (const auto *prepared = std::get_if<events::PreparedNuamTimeAndSale>(&route.mapping)) {
-        auto mapped = prepared->mapView(record.symbol, values, route.valueLimits, eventTime.value_or(0),
-                                        record.eventFlags, indexedRemovalTime);
-
-        if (!mapped) {
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-        }
-
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+        return project(*prepared, record.symbol, values, route.valueLimits, eventTime.value_or(0), record.eventFlags,
+                       indexedRemovalTime);
     }
 
     if (const auto *prepared = std::get_if<events::PreparedTimeAndSale>(&route.mapping)) {
-        auto mapped = prepared->mapView(record.symbol, values, route.valueLimits, eventTime.value_or(0),
-                                        record.eventFlags, indexedRemovalTime);
-
-        if (!mapped) {
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-        }
-
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+        return project(*prepared, record.symbol, values, route.valueLimits, eventTime.value_or(0), record.eventFlags,
+                       indexedRemovalTime);
     }
 
     if (const auto *prepared = std::get_if<detail::CandleReceiverMapping>(&route.mapping)) {
-        const auto symbol = funding ? events::detail::CandleRestore::restore(prepared->routes, prepared->localId,
-                                                                             record.symbol, *funding)
-                                    : prepared->routes.restore(prepared->localId, record.symbol);
+        if constexpr (Price) {
+            const auto geometry =
+                events::detail::CandleRestore::price(prepared->routes, prepared->localId, record.symbol, *funding);
 
-        if (!symbol)
-            return std::unexpected(candleFailure(symbol.error()));
+            if (!geometry)
+                return std::unexpected(candleFailure(geometry.error()));
 
-        auto mapped =
-            indexedRemovalTime
-                ? prepared->mapper.mapIndexedRemovalView(*symbol, values, route.valueLimits.symbolUnits,
-                                                         eventTime.value_or(0), record.eventFlags, *indexedRemovalTime)
-                : prepared->mapper.mapView(*symbol, values, route.valueLimits.symbolUnits, eventTime.value_or(0),
-                                           record.eventFlags);
+            const auto valid = events::detail::CandleRestore::validate(prepared->mapper, values, record.eventFlags,
+                                                                       indexedRemovalTime);
 
-        if (!mapped)
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
+            if (!valid)
+                return std::unexpected(ReceiverProjectionFailure{valid.error()});
 
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+            if (geometry->symbolUnits > route.valueLimits.symbolUnits)
+                return std::unexpected(ReceiverProjectionFailure{events::MappingError::RESOURCE_LIMIT});
+
+            return geometry->bytes;
+        } else {
+            const auto symbol = funding ? events::detail::CandleRestore::restore(prepared->routes, prepared->localId,
+                                                                                 record.symbol, *funding)
+                                        : prepared->routes.restore(prepared->localId, record.symbol);
+
+            if (!symbol)
+                return std::unexpected(candleFailure(symbol.error()));
+
+            auto mapped = indexedRemovalTime
+                              ? prepared->mapper.mapIndexedRemovalView(*symbol, values, route.valueLimits.symbolUnits,
+                                                                       eventTime.value_or(0), record.eventFlags,
+                                                                       *indexedRemovalTime)
+                              : prepared->mapper.mapView(*symbol, values, route.valueLimits.symbolUnits,
+                                                         eventTime.value_or(0), record.eventFlags);
+
+            if (!mapped)
+                return std::unexpected(ReceiverProjectionFailure{mapped.error()});
+
+            return SubscriptionProjection{std::move(*mapped), eventTime};
+        }
     }
 
     if (const auto *prepared = std::get_if<events::PreparedOrderImbalance>(&route.mapping)) {
-        auto mapped = prepared->mapView(record.symbol, values, route.valueLimits, eventTime.value_or(0));
-
-        if (!mapped) {
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-        }
-
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+        return project(*prepared, record.symbol, values, route.valueLimits, eventTime.value_or(0));
     }
 
     if (order) {
-        auto mapped = std::get<events::PreparedOrder>(route.mapping)
-                          .mapView(record.symbol, values, route.valueLimits, eventTime.value_or(0), record.eventFlags);
-
-        if (!mapped) {
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-        }
-
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+        return project(std::get<events::PreparedOrder>(route.mapping), record.symbol, values, route.valueLimits,
+                       eventTime.value_or(0), record.eventFlags);
     }
 
     if (std::holds_alternative<events::PreparedSummary>(route.mapping)) {
-        auto mapped = std::get<events::PreparedSummary>(route.mapping)
-                          .mapView(record.symbol, values, units, eventTime.value_or(0));
-
-        if (!mapped) {
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-        }
-
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+        return project(std::get<events::PreparedSummary>(route.mapping), record.symbol, values, units,
+                       eventTime.value_or(0));
     }
 
     if (quote) {
-        auto mapped =
-            std::get<events::PreparedQuote>(route.mapping).mapView(record.symbol, values, units, eventTime.value_or(0));
-
-        if (!mapped)
-            return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-
-        return SubscriptionProjection{std::move(*mapped), eventTime};
+        return project(std::get<events::PreparedQuote>(route.mapping), record.symbol, values, units,
+                       eventTime.value_or(0));
     }
 
-    auto mapped = std::get<events::PreparedProfile>(route.mapping)
-                      .mapView(record.symbol, values, route.valueLimits, eventTime.value_or(0));
-
-    if (!mapped)
-        return std::unexpected(ReceiverProjectionFailure{mapped.error()});
-
-    return SubscriptionProjection{std::move(*mapped), eventTime};
+    return project(std::get<events::PreparedProfile>(route.mapping), record.symbol, values, route.valueLimits,
+                   eventTime.value_or(0));
 }
 } // namespace
 
@@ -848,7 +753,8 @@ std::size_t SubscriptionBatch::eventCount() const noexcept {
 
 namespace detail {
 namespace {
-std::expected<SubscriptionProjectionGroup, ReceiverProjectionFailure>
+template <bool Price = false>
+std::expected<std::conditional_t<Price, ReceiverFieldPrice, SubscriptionProjectionGroup>, ReceiverProjectionFailure>
 projectRecord(const ReceiverPlan &plan, const mux::MuxRecordView &record, ReceiverProjectionWork &work,
               const events::detail::CandleFunding *funding) {
     try {
@@ -904,25 +810,46 @@ projectRecord(const ReceiverPlan &plan, const mux::MuxRecordView &record, Receiv
         }
 
         prepayProjection(work, paid);
-        SubscriptionProjectionGroup result;
-        const auto addNative = [&]() -> std::expected<void, ReceiverProjectionFailure> {
-            if (!(mask & core::NATIVE_DELIVERY_PROJECTION)) {
-                return {};
-            }
+        std::conditional_t<Price, ReceiverFieldPrice, SubscriptionProjectionGroup> result;
+        const auto add =
+            [&](const ReceiverRoute *route,
+                std::optional<events::DerivedOrderRole> role) -> std::expected<void, ReceiverProjectionFailure> {
+            if (!route) {
+                if constexpr (Price)
+                    return std::unexpected(ReceiverProjectionFailure{ReceiverError::INVALID_INPUT});
 
-            if (!native) {
                 ++result.size;
 
                 return {};
             }
 
-            auto projected = projectPrepared(record, *native, {}, funding);
+            if constexpr (Price) {
+                events::detail::CandlePacketCredit credit{
+                    funding->packet->loan, core::detail::recordByteSum(funding->packet->preceding, result.bytes)};
+                const events::detail::CandleFunding local{funding->child, funding->fixedBytes, &credit};
+                auto one = projectPrepared<true>(record, *route, role, &local);
 
-            if (!projected) {
-                return std::unexpected(projected.error());
+                if (!one)
+                    return std::unexpected(one.error());
+
+                result.peak =
+                    std::max(result.peak, core::detail::recordByteSum(result.bytes, std::max(*one, credit.peak)));
+                result.bytes = core::detail::recordByteSum(result.bytes, *one);
+                ++result.size;
+            } else {
+                auto projected = projectPrepared(record, *route, role, funding);
+
+                if (!projected)
+                    return std::unexpected(projected.error());
+
+                result.values[result.size++] = std::move(*projected);
             }
 
-            result.values[result.size++] = std::move(*projected);
+            return {};
+        };
+        const auto addNative = [&]() -> std::expected<void, ReceiverProjectionFailure> {
+            if (mask & core::NATIVE_DELIVERY_PROJECTION)
+                return add(native, {});
 
             return {};
         };
@@ -939,13 +866,8 @@ projectRecord(const ReceiverPlan &plan, const mux::MuxRecordView &record, Receiv
                 continue;
             }
 
-            auto projected = projectPrepared(record, *derived, static_cast<events::DerivedOrderRole>(i - 1));
-
-            if (!projected) {
-                return std::unexpected(projected.error());
-            }
-
-            result.values[result.size++] = std::move(*projected);
+            if (auto added = add(derived, static_cast<events::DerivedOrderRole>(i - 1)); !added)
+                return std::unexpected(added.error());
         }
 
         if (maker) {
@@ -967,6 +889,27 @@ projectReceiverRecord(const ReceiverPlan &plan, const mux::MuxRecordView &record
     return projectRecord(plan, record, work, nullptr);
 }
 
+std::expected<ReceiverFieldPrice, FundedProjectionFailure>
+priceReceiverRecord(const ReceiverPlan &plan, const mux::MuxRecordView &record, ReceiverProjectionWork &work,
+                    const events::detail::CandleFunding &funding) {
+    try {
+        if (!funding.packet || !funding.packet->loan.belongsTo(funding.child) || !plan.callbackChild ||
+            plan.callbackChild != funding.child || plan.callbackChild.owner_before(funding.child) ||
+            funding.child.owner_before(plan.callbackChild))
+            return std::unexpected(FundedProjectionFailure{core::detail::RecordBlockError::WRONG_CONTEXT});
+
+        const events::detail::CandleFunding registered{plan.callbackChild, funding.fixedBytes, funding.packet};
+        auto projected = projectRecord<true>(plan, record, work, &registered);
+
+        if (!projected)
+            return std::unexpected(FundedProjectionFailure{projected.error()});
+
+        return std::move(*projected);
+    } catch (core::detail::RecordBlockError pressure) {
+        return std::unexpected(FundedProjectionFailure{pressure});
+    }
+}
+
 std::expected<SubscriptionProjectionGroup, FundedProjectionFailure>
 projectFundedReceiverRecord(const ReceiverPlan &plan, const mux::MuxRecordView &record, ReceiverProjectionWork &work,
                             const events::detail::CandleFunding &funding) {
@@ -975,7 +918,18 @@ projectFundedReceiverRecord(const ReceiverPlan &plan, const mux::MuxRecordView &
             plan.callbackChild.owner_before(funding.child) || funding.child.owner_before(plan.callbackChild))
             return std::unexpected(FundedProjectionFailure{core::detail::RecordBlockError::WRONG_CONTEXT});
 
-        const events::detail::CandleFunding registered{plan.callbackChild, funding.fixedBytes};
+        std::optional<events::detail::CandlePacketCredit> sealed;
+
+        if (funding.packet) {
+            if (!funding.packet->loan.belongsTo(plan.callbackChild))
+                return std::unexpected(FundedProjectionFailure{core::detail::RecordBlockError::WRONG_CONTEXT});
+
+            sealed.emplace(
+                events::detail::CandlePacketCredit{funding.packet->loan, funding.packet->preceding, 0, true});
+        }
+
+        const events::detail::CandleFunding registered{plan.callbackChild, funding.fixedBytes,
+                                                       sealed ? &*sealed : nullptr};
         auto projected = projectRecord(plan, record, work, &registered);
 
         if (!projected)

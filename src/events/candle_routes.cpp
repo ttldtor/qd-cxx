@@ -264,6 +264,19 @@ std::expected<CandleSymbol, CandleRouteFailure> detail::CandleRestore::restore(c
                                                                                std::int32_t recordId,
                                                                                std::u16string_view physical,
                                                                                const CandleFunding &funding) {
+    return restoreImpl<false>(routes, recordId, physical, funding);
+}
+
+std::expected<detail::CandleFieldPrice, CandleRouteFailure>
+detail::CandleRestore::price(const PreparedCandleRoutes &routes, std::int32_t recordId, std::u16string_view physical,
+                             const CandleFunding &funding) {
+    return restoreImpl<true>(routes, recordId, physical, funding);
+}
+
+template <bool Price>
+detail::CandleRestore::Result<Price>
+detail::CandleRestore::restoreImpl(const PreparedCandleRoutes &routes, std::int32_t recordId,
+                                   std::u16string_view physical, const CandleFunding &funding) {
     const auto found = std::ranges::find(routes.entries_, recordId, &PreparedCandleRoutes::Entry::recordId);
 
     if (found == routes.entries_.end() || !validPhysicalCandle(physical))
@@ -272,6 +285,6 @@ std::expected<CandleSymbol, CandleRouteFailure> detail::CandleRestore::restore(c
     if (physical.size() > routes.symbolUnits_)
         return std::unexpected(CandleRouteFailure{CandleRouteError::RESOURCE_LIMIT, recordId, {}});
 
-    return build(physical, found->period, found->price, routes.symbolUnits_, recordId, funding);
+    return buildImpl<Price>(physical, found->period, found->price, routes.symbolUnits_, recordId, funding);
 }
 } // namespace org::ttldtor::qdcxx::events

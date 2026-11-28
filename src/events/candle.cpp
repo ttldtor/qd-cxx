@@ -1,6 +1,7 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/candle.hpp"
+#include "candle_restore_plan.hpp"
 #include "qd/events/event_flags.hpp"
 
 #include "decimal_projection.hpp"
@@ -351,7 +352,7 @@ std::expected<Candle, MappingError> PreparedCandle::map(const CandleSymbol &symb
 std::expected<Candle, MappingError> PreparedCandle::mapView(const CandleSymbol &symbol, BorrowedRecordValueView values,
                                                             std::size_t symbolUnits, std::int64_t eventTime,
                                                             std::int32_t eventFlags) const {
-    if (const auto valid = mapping_.validateView(values); !valid)
+    if (const auto valid = detail::CandleRestore::validate(*this, values, eventFlags, {}); !valid)
         return std::unexpected(valid.error());
 
     return project(symbol, values.values, mapping_.selections(), kind_, symbolUnits, eventTime, eventFlags);
@@ -361,12 +362,32 @@ std::expected<Candle, MappingError>
 PreparedCandle::mapIndexedRemovalView(const CandleSymbol &symbol, BorrowedRecordValueView values,
                                       std::size_t symbolUnits, std::int64_t eventTime, std::int32_t eventFlags,
                                       std::int64_t rawTime) const {
-    if (!indexedTimeLayout_ || !(eventFlags & indexed_event_flags::REMOVE_EVENT))
-        return std::unexpected(MappingError::INVALID_INPUT);
-
-    if (const auto valid = mapping_.validateIndexedRemoval(values, *indexedTimeLayout_, rawTime); !valid)
+    if (auto valid = detail::CandleRestore::validate(*this, values, eventFlags, rawTime); !valid)
         return std::unexpected(valid.error());
 
     return project(symbol, values.values, mapping_.selections(), kind_, symbolUnits, eventTime, eventFlags);
 }
+
+std::expected<void, MappingError> detail::CandleRestore::validate(const PreparedCandle &mapper,
+                                                                  BorrowedRecordValueView values,
+                                                                  std::int32_t eventFlags,
+                                                                  std::optional<std::int64_t> removal) {
+    return mapper.validateFields(values, eventFlags, removal);
+}
+
+std::expected<void, MappingError> PreparedCandle::validateFields(BorrowedRecordValueView values,
+                                                                 std::int32_t eventFlags,
+                                                                 std::optional<std::int64_t> removal) const {
+    if (!removal)
+        return mapping_.validateView(values);
+
+    if (!indexedTimeLayout_ || !(eventFlags & indexed_event_flags::REMOVE_EVENT))
+        return std::unexpected(MappingError::INVALID_INPUT);
+
+    if (const auto valid = mapping_.validateIndexedRemoval(values, *indexedTimeLayout_, *removal); !valid)
+        return std::unexpected(valid.error());
+
+    return {};
+}
+
 } // namespace org::ttldtor::qdcxx::events

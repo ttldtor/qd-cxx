@@ -178,6 +178,40 @@ std::size_t qualify(std::u16string_view input, const e::PreparedCandleRoutes &ro
         require(!child->used.load() && !failure.live && failure.calls == i && failure.releases == i - 1);
     }
 
+    // The packet prices with real scratch, hands off the final State, and retains only its unused peak.
+    for (std::size_t fail = 0; fail <= observed.calls; ++fail) {
+        const auto exact = std::make_shared<b::RecordByteState>(observed.peak);
+        auto loan = b::RecordByteReservation::adopt(exact, 0);
+        e::detail::CandlePacketCredit credit{loan, 0};
+        const e::detail::CandleFunding funding{exact, 0, &credit};
+        Observation pricing(exact.get());
+        tracing = &pricing;
+        const auto price = Restore::price(routes, 0, input, funding);
+        tracing = nullptr;
+        require(price && price->bytes == control + backing);
+        require(!pricing.live && pricing.calls == scratch.size() && loan.size() == observed.peak);
+        require(exact->used == observed.peak);
+        credit.sealed = true;
+        Observation construction(exact.get());
+        construction.failAt = fail;
+        tracing = &construction;
+        {
+            auto result = Restore::restore(routes, 0, input, funding);
+            tracing = nullptr;
+
+            if (fail) {
+                require(!result && result.error().error == e::CandleRouteError::ALLOCATION_FAILURE);
+                require(!construction.live && exact->used == loan.size());
+            } else {
+                require(result && result->getSymbol() == reference->getSymbol());
+                require(exact->used == observed.peak && loan.size() + price->bytes == exact->used);
+                require(loan.trimTo(0).has_value() && exact->used == price->bytes);
+            }
+        }
+        loan = {};
+        require(!exact->used && exact->peak == observed.peak);
+    }
+
     const auto exact = std::make_shared<b::RecordByteState>(observed.peak);
     const auto shortByOne = std::make_shared<b::RecordByteState>(observed.peak - 1);
     const auto refusal = [&](const auto &state, b::RecordBlockError expected) {
