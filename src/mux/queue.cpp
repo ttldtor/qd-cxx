@@ -5550,7 +5550,7 @@ std::expected<bool, QueueFailure> MuxQueue::State::callback(Client &c, QueueWork
 
             drop(c, !fenced);
         };
-        std::shared_ptr<detail::QueueBatch> batch;
+        std::size_t selectedRanges = 0;
 
         if (c.streamRange.count) {
             if (c.statistics && !c.closing) {
@@ -5565,7 +5565,7 @@ std::expected<bool, QueueFailure> MuxQueue::State::callback(Client &c, QueueWork
             spend(work, c.streamRange.count, 0, 0, limits.recordBytes);
             const auto maximum = std::min(limits.batchRecords, c.streamRange.count);
             const auto control = ledger->controlBytes[static_cast<std::size_t>(detail::ControlKind::RECORD)];
-            std::size_t bytes = 0, selectedRanges = 0;
+            std::size_t bytes = 0;
             const bool compactBytes = c.publisherStream && this->limits.resourcePolicy.has_value();
 
             // The queue owns every examined root until this scope ends. Detached release never reads these marks.
@@ -5684,51 +5684,6 @@ std::expected<bool, QueueFailure> MuxQueue::State::callback(Client &c, QueueWork
                 }
             }
 
-            if (selected) {
-                spend(work, product(selected, 3), 0, 0, product(limits.batchBytes, 2));
-                batch = detail::shared<detail::QueueBatch>(
-                    detail::clientScope(c.port->budget, detail::AllocationTag::BATCH), c.port->budget);
-
-                if (c.statistics)
-                    batch->appliedDesiredRevision = c.candidateLogicalRevision;
-
-                if (!c.publisherStream)
-                    batch->views.reserve(selected);
-
-                batch->streamRanges.reserve(selectedRanges);
-
-                const auto viewPrefix = c.publisherStream ? 0 : prefix;
-
-                for (std::size_t index = 0, remaining = viewPrefix; remaining; ++index) {
-                    const auto &range = c.streamRange.at(index);
-                    const auto rows = std::min(remaining, range.count);
-
-                    if (range.selection && !retainedOnly) {
-                        for (std::size_t i = 0; i < rows; ++i) {
-                            batch->views.push_back(range.owner->view(range.first + i));
-                            batch->views.back().projections.mask = range.selection;
-                        }
-                    }
-
-                    remaining -= rows;
-                }
-            }
-
-            // Prospective ranges pin the complete run graph, without acquiring any logical FIFO rows.
-            for (std::size_t index = 0, remaining = prefix; remaining; ++index) {
-                const auto &range = c.streamRange.at(index);
-                const auto rows = std::min(remaining, range.count);
-
-                if (range.selection && !retainedOnly) {
-                    detail::StreamRange prospective(range.owner, range.first, rows, false);
-                    prospective.selection = range.selection;
-                    batch->streamRanges.push_back(std::move(prospective));
-                    selectedWeight += rows * static_cast<std::size_t>(std::popcount(range.selection));
-                }
-
-                remaining -= rows;
-            }
-
             if (!selected) {
                 for (std::size_t remaining = prefix; remaining;) {
                     const auto &range = c.streamRange.at(0);
@@ -5823,36 +5778,77 @@ std::expected<bool, QueueFailure> MuxQueue::State::callback(Client &c, QueueWork
 
                 return prefix != 0;
             }
+        }
 
-            const auto bytes =
-                sum(c.port->budget->context->controlBytes[static_cast<std::size_t>(detail::ControlKind::BATCH)],
+        std::shared_ptr<detail::QueueBatch> batch;
+        const auto buildBatch = [&] {
+            const auto &limits = c.port->budget->limits;
+
+            if (!streamSelection) {
+                const auto bytes = sum(
+                    c.port->budget->context->controlBytes[static_cast<std::size_t>(detail::ControlKind::BATCH)],
                     product(selected, sum(sizeof(std::shared_ptr<const detail::QueueRecord>), sizeof(MuxRecordView))));
-            auto &budget = *c.port->budget;
-            const auto &l = budget.limits;
-            bound(bytes, l.batchBytes);
-            // The enforced byte ceiling covers actual vector requests and their eventual disposal without an escaping
-            // work pointer.
-            spend(work, product(selected, 3), 0, 0, l.batchBytes);
-            spend(work, 0, 0, 0, l.batchBytes);
+                bound(bytes, limits.batchBytes);
+            }
+
+            // Cover construction and eventual disposal before acquiring any candidate backing.
+            if (streamSelection) {
+                spend(work, product(selected, 3), 0, 0, product(limits.batchBytes, 2));
+            } else {
+                spend(work, product(selected, 3), 0, 0, limits.batchBytes);
+                spend(work, 0, 0, 0, limits.batchBytes);
+            }
+
             batch = detail::shared<detail::QueueBatch>(
                 detail::clientScope(c.port->budget, detail::AllocationTag::BATCH), c.port->budget);
 
             if (c.statistics)
                 batch->appliedDesiredRevision = c.candidateLogicalRevision;
 
-            batch->roots.reserve(selected);
-            batch->views.reserve(selected); // Reuse the complete preflight selection; no fallible matching remains.
+            if (streamSelection) {
+                if (!c.publisherStream)
+                    batch->views.reserve(selected);
 
-            for (std::size_t i = 0; i < prefix; ++i) {
-                const auto &r = c.records[(c.head + i) % c.records.size()];
+                batch->streamRanges.reserve(selectedRanges);
+                selectedWeight = 0;
 
-                if (selectedMask(c.selection[i])) {
-                    batch->roots.push_back(r);
-                    batch->views.push_back(r->view);
-                    batch->views.back().projections.mask = c.selection[i];
+                for (std::size_t index = 0, remaining = prefix; remaining; ++index) {
+                    const auto &range = c.streamRange.at(index);
+                    const auto rows = std::min(remaining, range.count);
+
+                    if (range.selection) {
+                        // Prospective slices pin their run without taking logical ownership of FIFO rows.
+                        detail::StreamRange prospective(range.owner, range.first, rows, false);
+                        prospective.selection = range.selection;
+                        batch->streamRanges.push_back(std::move(prospective));
+                        selectedWeight += rows * static_cast<std::size_t>(std::popcount(range.selection));
+
+                        if (!c.publisherStream) {
+                            for (std::size_t i = 0; i < rows; ++i) {
+                                batch->views.push_back(range.owner->view(range.first + i));
+                                batch->views.back().projections.mask = range.selection;
+                            }
+                        }
+                    }
+
+                    remaining -= rows;
+                }
+            } else {
+                batch->roots.reserve(selected);
+                batch->views.reserve(selected);
+
+                for (std::size_t i = 0; i < prefix; ++i) {
+                    if (selectedMask(c.selection[i])) {
+                        const auto &record = c.records[(c.head + i) % c.records.size()];
+                        batch->roots.push_back(record);
+                        batch->views.push_back(record->view);
+                        batch->views.back().projections.mask = c.selection[i];
+                    }
                 }
             }
-        }
+        };
+
+        buildBatch();
 
         auto consume = [&]() noexcept -> bool {
             if (stopMode == 2 || c.sync || c.paused || !c.consumer || reset.phase != ResetPhase::NONE ||
@@ -5955,8 +5951,7 @@ std::expected<bool, QueueFailure> MuxQueue::State::callback(Client &c, QueueWork
 
             executing = true;
             const auto backingBytes = detail::selectedBackingBytes(*batch, work);
-            const detail::QueuePreOfferSelection selection(*batch, selected, backingBytes);
-            const auto prepared = preparation->prepare(selection, work);
+            const auto prepared = preparation->preparePrefix({*batch, selected, backingBytes}, work);
 
             if (!prepared) {
                 return std::unexpected(prepared.error());
@@ -5964,6 +5959,45 @@ std::expected<bool, QueueFailure> MuxQueue::State::callback(Client &c, QueueWork
 
             if (!*prepared) {
                 return false;
+            }
+
+            if (*prepared > selected)
+                return std::unexpected(QueueFailure{QueueError::INVALID_STATE, {}});
+
+            if (*prepared < selected) {
+                // End at the last accepted row. Intervening withdrawn/fenced entries belong to this prefix.
+                // The original per-slot masks stay frozen until consume; no matching or preparation is repeated.
+                std::size_t remaining = *prepared;
+                prefix = 0;
+                selectedRanges = 0;
+                selectedWeight = 0;
+
+                for (std::size_t index = 0; remaining; ++index) {
+                    if (streamSelection) {
+                        spend(work, 2, 0, 0, product(sizeof(detail::StreamRange), 2));
+                        const auto &range = c.streamRange.at(index);
+                        const auto rows = range.selection ? std::min(remaining, range.count) : range.count;
+                        prefix += rows;
+
+                        if (range.selection) {
+                            ++selectedRanges;
+                            remaining -= rows;
+                        }
+                    } else {
+                        spend(work, 2, 0, 0, 2 * sizeof(c.selection[index]));
+                        const auto mask = c.selection[index];
+                        ++prefix;
+
+                        if (selectedMask(mask)) {
+                            --remaining;
+                            selectedWeight += static_cast<std::size_t>(std::popcount(mask));
+                        }
+                    }
+                }
+
+                selected = *prepared;
+                batch.reset();
+                buildBatch();
             }
 
             detail::QueuePreOfferCommit token(&consume, [](void *context) noexcept {

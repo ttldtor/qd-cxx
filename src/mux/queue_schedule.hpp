@@ -89,6 +89,23 @@ struct QueuePreOffer {
      * @return Ready, temporary refusal, or typed work/allocation refusal. No FIFO/counter/host-post effects.
      */
     virtual std::expected<bool, QueueFailure> prepare(const QueuePreOfferSelection &selection, QueueWork &work) = 0;
+
+    /** Prepare an exact prefix of selected physical rows, with all surviving projections of each row.
+     * Return zero to retry without consuming. The default preserves whole-selection preparation.
+     * A shorter accepted prefix is resealed by the owner before commit. A failed reseal calls abort().
+     * @param selection Borrowed for this call only, including its record and range views.
+     * @param work Explicit caller turn. Attempted work is not refunded.
+     */
+    virtual std::expected<std::size_t, QueueFailure> preparePrefix(const QueuePreOfferSelection &selection,
+                                                                   QueueWork &work) {
+        const auto ready = prepare(selection, work);
+
+        if (!ready)
+            return std::unexpected(ready.error());
+
+        return *ready ? selection.size() : 0;
+    }
+
     /** Revalidate SDK fences under endpoint-before-subscription locks, consume, then arm one completion.
      * @param token Stack-only no-fail commit. Return without consuming to refuse; after consuming, only arm.
      * No application callback or host post occurs until the later ordinary onBatch/onStreamRanges call.

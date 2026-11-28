@@ -510,7 +510,7 @@ void send(Fixture &f, std::initializer_list<Input> records, bool deferCallbacks 
 
 /** Build a real private flat source batch with the fixture's three compact fields. */
 p::LiveEvent flatEvent(const c::LocalSchema &schema, p::detail::LocalEventOwner &source, std::int64_t value = 10,
-                       bool separateBatches = false) {
+                       bool separateBatches = false, std::int64_t increment = 0) {
     const std::array fields{c::FieldValueView{c::SerialFieldType::COMPACT_INT, 0, {}, {}},
                             c::FieldValueView{c::SerialFieldType::COMPACT_INT, 1, {}, {}},
                             c::FieldValueView{c::SerialFieldType::COMPACT_INT, value, {}, {}}};
@@ -520,7 +520,9 @@ p::LiveEvent flatEvent(const c::LocalSchema &schema, p::detail::LocalEventOwner 
         std::span<const c::FieldValueView> fields;
     };
 
-    const std::array input{Row{u"ALPHA", fields}, Row{u"ALPHA", fields}};
+    auto secondFields = fields;
+    secondFields[2].raw += increment;
+    const std::array input{Row{u"ALPHA", fields}, Row{u"ALPHA", secondFields}};
     const auto batch = c::detail::SharedRecordPayload::copyBatch(std::span<const Row>(input));
     auto liveWork = liveTurn();
     std::array<p::detail::LocalStreamRow, 2> rows;
@@ -8040,6 +8042,26 @@ struct PreOfferWitness : m::detail::QueuePreOffer {
     }
 };
 
+/** Drive the actual reseal and keep the legacy witness's complete candidate observations. */
+struct PrefixWitness : PreOfferWitness {
+    std::function<std::size_t(std::size_t, m::QueueWork &)> accept;
+    std::vector<std::size_t> rangeCounts;
+    std::vector<std::size_t> viewCounts;
+
+    std::expected<std::size_t, m::QueueFailure> preparePrefix(const m::detail::QueuePreOfferSelection &selection,
+                                                              m::QueueWork &work) override {
+        const auto ready = prepare(selection, work);
+
+        if (!ready)
+            return std::unexpected(ready.error());
+
+        rangeCounts.push_back(selection.rangeCount());
+        viewCounts.push_back(selection.records().size());
+
+        return *ready ? accept(selection.size(), work) : 0;
+    }
+};
+
 /** Same final observation through ordinary and compact publisher callbacks. */
 struct PreOfferRecorder : m::detail::PublisherStreamConsumer {
     std::vector<std::int64_t> values;
@@ -8201,6 +8223,253 @@ TEST_CASE("pre-offer retries preserve the exact ordinary and packed FIFO until o
     CHECK(statistics->snapshot().pendingEvents == 0);
     CHECK(statistics->snapshot().inFlightEvents == 0);
     CHECK(recorder->completions == 1);
+}
+
+TEST_CASE("pre-offer physical prefix reseals ordinary views and shared STREAM slices before one consume") {
+    enum class Storage { ORDINARY, SHARED_VIEWS, COMPACT };
+    Storage storage = Storage::ORDINARY;
+    SUBCASE("ordinary FIFO") {
+    }
+    SUBCASE("shared run with ordinary callback views") {
+        storage = Storage::SHARED_VIEWS;
+    }
+    SUBCASE("compact publisher accepts half a single range") {
+        storage = Storage::COMPACT;
+    }
+    auto f = byteStream();
+    auto statistics = std::make_shared<c::detail::DeliveryStatisticsState>();
+    auto recorder = std::make_shared<PreOfferRecorder>(statistics);
+    auto limits = byteClient(4, storage != Storage::ORDINARY);
+    limits.batchRecordBytes = limits.recordBytes;
+    auto work = turn();
+    auto opened = storage == Storage::COMPACT
+                      ? m::detail::QueueScheduleAccess::openPublisherStream(f.queue, limits, recorder, work)
+                      : f.queue.open(limits, recorder, work);
+    REQUIRE(opened);
+    auto handle = std::move(*opened);
+    const std::array desired{
+        c::SubscriptionRequest{{f.schema.recordContext(0), u"ALPHA"}, {}, c::ALL_DELIVERY_PROJECTIONS}};
+    auto submission = submitTurn();
+    auto ticket = handle.replace(desired, submission);
+    REQUIRE(ticket);
+    until(f, [&] {
+        return ticket->result().has_value() && handle.state() == m::QueueClientState::ACTIVE;
+    });
+    auto preparation = std::make_shared<PrefixWitness>();
+    preparation->occupied = 0;
+    std::size_t response = 0;
+    bool exhaust = false;
+    std::optional<std::size_t> failAllocation;
+    preparation->accept = [&](std::size_t, m::QueueWork &w) {
+        if (exhaust)
+            w.bytes = 0;
+
+        if (failAllocation) {
+            allocationAllowance = *failAllocation;
+            allocationRequests = 0;
+            allocationFault = true;
+        }
+
+        return response;
+    };
+    REQUIRE(m::detail::QueueScheduleAccess::setPreOffer(f.queue, handle, preparation));
+    auto sourceWork = liveTurn();
+    auto source = p::detail::LocalEventOwner::create(liveLimits(), sourceWork);
+    REQUIRE(source);
+    submitEvent(f, flatEvent(f.schema, *source, 10, false, 10), true);
+    until(f, [&] {
+        return preparation->attempts == 1;
+    });
+    CHECK(preparation->armed == 0);
+    CHECK(preparation->aborts == 1);
+    REQUIRE(preparation->candidates.front() == std::vector<std::int64_t>{10, 20});
+    CHECK(preparation->viewCounts.front() == (storage == Storage::COMPACT ? 0 : 2));
+    CHECK(preparation->rangeCounts.front() == (storage == Storage::COMPACT ? 1 : 0));
+
+    const auto expectRefusal = [&](m::QueueError error) {
+        const auto attempts = preparation->attempts;
+
+        for (unsigned i = 0; i < 100 && attempts == preparation->attempts; ++i) {
+            work = turn();
+            const auto result = f.queue.progress(work);
+            allocationFault = false;
+
+            if (!result)
+                REQUIRE(result.error().error == error);
+            else
+                REQUIRE(attempts == preparation->attempts);
+        }
+
+        REQUIRE(preparation->attempts == attempts + 1);
+        CHECK(preparation->aborts == preparation->attempts);
+        CHECK(preparation->armed == 0);
+        CHECK(recorder->calls == 0);
+        CHECK(f.queue.resources(handle)->queuedRecords == 2);
+        CHECK(f.queue.resources(handle)->batchBytes == 0);
+        CHECK(statistics->snapshot().pendingEvents == 10);
+        CHECK(statistics->snapshot().inFlightEvents == 0);
+    };
+    response = 3;
+    expectRefusal(m::QueueError::INVALID_STATE);
+    response = 1;
+    exhaust = true;
+    expectRefusal(m::QueueError::WORK_LIMIT);
+    exhaust = false;
+
+    for (const auto ordinal : {0U, 1U}) {
+        failAllocation = ordinal;
+        expectRefusal(m::QueueError::ALLOCATION_FAILURE);
+        CHECK(allocationRequests == ordinal + 1);
+    }
+
+    failAllocation.reset();
+    preparation->current = false;
+    until(f, [&] {
+        return preparation->attempts == 6;
+    });
+    CHECK(preparation->aborts == 6);
+    CHECK(f.queue.resources(handle)->queuedRecords == 2);
+    CHECK(f.queue.resources(handle)->batchBytes == 0);
+    preparation->current = true;
+    recorder->duringCallback = [&] {
+        CHECK(statistics->snapshot().inFlightEvents == 5);
+        CHECK(f.queue.resources(handle)->queuedRecords == 2 - recorder->calls);
+    };
+    until(f, [&] {
+        return recorder->calls == 1;
+    });
+    CHECK(preparation->attempts == 7);
+    CHECK(recorder->values == std::vector<std::int64_t>{10});
+    CHECK(statistics->snapshot().pendingEvents == 5);
+    until(f, [&] {
+        return recorder->calls == 2;
+    });
+    CHECK(preparation->candidates.back() == std::vector<std::int64_t>{20});
+    CHECK(preparation->masks.back() == std::vector<c::DeliveryProjectionMask>{c::ALL_DELIVERY_PROJECTIONS});
+    CHECK(recorder->values == std::vector<std::int64_t>{10, 20});
+    CHECK(preparation->armed == 2);
+    CHECK(recorder->completions == 2);
+    const auto cut = statistics->snapshot();
+    CHECK(cut.admittedEvents.value == 10);
+    CHECK(cut.deliveredEvents.value == cut.admittedEvents.value);
+    CHECK(cut.inFlightEvents == 0);
+    CHECK(cut.pendingEvents == 0);
+    CHECK(f.queue.resources(handle)->recordBytes == 0);
+    CHECK(f.queue.resources(handle)->batchBytes == 0);
+}
+
+TEST_CASE("pre-offer physical prefix crosses a fenced live row and a withdrawn cached TICKER row") {
+    auto f = fixture(c::SubscriptionFamily::TICKER);
+    const auto key = [&](std::u16string_view symbol) {
+        return c::SubscriptionRequest{{f.schema.recordContext(0), symbol}, {}, c::ALL_DELIVERY_PROJECTIONS};
+    };
+    const std::array keys{key(u"ALPHA"), key(u"BETA"), key(u"GAMMA"), key(u"DELTA")};
+    auto keeper = std::make_shared<Recorder>();
+    auto cache = open(f, keeper);
+    auto submit = submitTurn();
+    auto seed = cache.replace(keys, submit);
+    REQUIRE(seed);
+    until(f, [&] {
+        return seed->result().has_value() && cache.state() == m::QueueClientState::ACTIVE;
+    });
+    send(f, {{0, u"ALPHA", 1, 10}, {0, u"BETA", 1, 20}, {0, u"GAMMA", 1, 30}, {0, u"DELTA", 1, 40}});
+    until(f, [&] {
+        return keeper->values.size() == 4;
+    });
+
+    auto statistics = std::make_shared<c::detail::DeliveryStatisticsState>();
+    auto recorder = std::make_shared<PreOfferRecorder>(statistics);
+    auto handle = open(f, recorder);
+    unsigned phase = 0;
+    const auto pump = [&](bool retained, bool callbacks, const std::function<bool()> &done) {
+        ++phase;
+        INFO("phase=", phase, ", FIFO=", f.queue.resources(handle)->queuedRecords,
+             ", pending=", statistics->snapshot().pendingEvents, ", callback count=", recorder->calls);
+
+        for (unsigned i = 0; i < 2000 && !done(); ++i) {
+            auto work = turn();
+
+            if (!callbacks)
+                work.callbacks = 0;
+
+            const auto result = retained ? f.queue.progressRetainedCache(work) : f.queue.progress(work);
+
+            if (!result) {
+                REQUIRE_FALSE(callbacks);
+                REQUIRE(result.error().error == m::QueueError::WORK_LIMIT);
+                auto skip = turn();
+                REQUIRE(f.queue.progressWithoutCallbacks(skip));
+            }
+        }
+
+        REQUIRE(done());
+    };
+    const auto addInitial = [&](std::size_t index, std::size_t count) {
+        auto credit = submitTurn();
+        auto ticket = handle.add(std::span(keys).subspan(index, 1), credit);
+        REQUIRE(ticket);
+        pump(true, false, [&] {
+            return ticket->result().has_value() && f.queue.resources(handle)->queuedRecords == count;
+        });
+        REQUIRE(ticket->result()->status == m::CommandStatus::APPLIED);
+    };
+
+    addInitial(0, 1);
+    send(f, {{0, u"ALPHA", 2, 11}}, true);
+    pump(false, false, [&] {
+        return f.queue.resources(handle)->queuedRecords == 2;
+    });
+    addInitial(1, 3);
+    addInitial(2, 4);
+    addInitial(3, 5);
+    const std::array kept{keys[0], keys[2], keys[3]};
+    auto removed = handle.replace(kept, submit);
+    REQUIRE(removed);
+    pump(true, false, [&] {
+        return removed->result().has_value() && statistics->snapshot().pendingEvents == 20;
+    });
+    REQUIRE(removed->result()->status == m::CommandStatus::APPLIED);
+    REQUIRE(f.queue.resources(handle)->queuedRecords == 5);
+
+    auto preparation = std::make_shared<PrefixWitness>();
+    preparation->occupied = 1;
+    preparation->accept = [](std::size_t count, m::QueueWork &) {
+        return std::min<std::size_t>(2, count);
+    };
+    REQUIRE(m::detail::QueueScheduleAccess::setPreOffer(f.queue, handle, preparation));
+    pump(true, true, [&] {
+        return preparation->attempts == 1;
+    });
+    CHECK(preparation->aborts == 1);
+    REQUIRE(preparation->candidates.front() == std::vector<std::int64_t>{10, 30, 40});
+    CHECK(f.queue.resources(handle)->queuedRecords == 5);
+    CHECK(statistics->snapshot().inFlightEvents == 0);
+    pump(true, true, [&] {
+        return recorder->calls == 1;
+    });
+    REQUIRE(recorder->values == std::vector<std::int64_t>{10, 30});
+    CHECK(f.queue.resources(handle)->queuedRecords == 1);
+    CHECK(statistics->snapshot().pendingEvents == 5);
+    CHECK(statistics->snapshot().discardedEvents.value == 10);
+    pump(true, true, [&] {
+        return recorder->calls == 2;
+    });
+    CHECK(recorder->values == std::vector<std::int64_t>{10, 30, 40});
+    CHECK(preparation->armed == 2);
+    CHECK(preparation->attempts == 3);
+    const auto cut = statistics->snapshot();
+    CHECK(cut.pendingEvents == 0);
+    CHECK(cut.inFlightEvents == 0);
+    CHECK(cut.deliveredEvents.value == 15);
+    CHECK(cut.admittedEvents.value == cut.discardedEvents.value + cut.deliveredEvents.value);
+    handle.requestStop(m::StopMode::GRACEFUL);
+    until(f, [&] {
+        return handle.terminal().has_value();
+    });
+    const auto counts = handle.terminal()->counts;
+    CHECK(counts.withdrawn == 1);
+    CHECK(counts.discarded == 1);
+    CHECK(counts.callbackCompletedRecords == 3);
 }
 
 TEST_CASE("pre-offer stale adapter fences cannot consume or arm a prepared completion") {
@@ -8538,7 +8807,6 @@ struct CallbackCommitHarness final : m::detail::QueuePreOffer {
         }
 
         void prepare() override {
-            submitted = true;
             ++h.prepares;
         }
 
@@ -8583,6 +8851,7 @@ struct CallbackCommitHarness final : m::detail::QueuePreOffer {
     std::size_t slot = pool->assign();
     std::size_t packetBytes = PACKET_BYTES;
     std::uint64_t expectedGeneration = 1;
+    bool usePrepared = false;
     std::size_t attempts = 0, aborts = 0, commits = 0;
     std::size_t prepares = 0, posts = 0, executions = 0, finishes = 0, destructions = 0;
     d::CallbackSlotCommitResult result = d::CallbackSlotCommitResult::INACTIVE;
@@ -8672,7 +8941,12 @@ struct CallbackCommitConsumer final : m::MuxConsumer {
             values.push_back(record.typedValues[2].raw);
         }
 
-        h.pool->submit(h.slot, std::move(h.packet));
+        h.packet->submitted = true;
+
+        if (h.usePrepared)
+            h.pool->submitPrepared(h.slot, std::move(h.packet));
+        else
+            h.pool->submit(h.slot, std::move(h.packet));
 
         return m::BatchAction::CONTINUE;
     }
@@ -8825,9 +9099,17 @@ TEST_CASE("pre-offer pool transaction refuses a real abort-fenced queue token wi
 }
 
 TEST_CASE("pre-offer pool transaction arms once and retires the paid packet through run or cancellation") {
+    bool alreadyPrepared = false;
     bool cancel = false;
     bool deferred = false;
     SUBCASE("execute") {
+    }
+    SUBCASE("submit an already prepared invocation through the committed queue token") {
+        alreadyPrepared = true;
+    }
+    SUBCASE("cancel an already prepared invocation") {
+        alreadyPrepared = true;
+        cancel = true;
     }
     SUBCASE("cancel queued") {
         cancel = true;
@@ -8837,6 +9119,7 @@ TEST_CASE("pre-offer pool transaction arms once and retires the paid packet thro
     }
     auto f = fixture(c::SubscriptionFamily::STREAM);
     auto h = std::make_shared<CallbackCommitHarness>();
+    h->usePrepared = alreadyPrepared;
     auto consumer = std::make_shared<CallbackCommitConsumer>(*h);
     auto handle = open(f, consumer);
     add(f, handle);
@@ -8849,7 +9132,8 @@ TEST_CASE("pre-offer pool transaction arms once and retires the paid packet thro
     CHECK(h->result == d::CallbackSlotCommitResult::ARMED);
     CHECK(h->commits == 1);
     CHECK(h->aborts == 0);
-    CHECK(h->prepares == 1);
+    CHECK(h->attempts == 1);
+    CHECK(h->prepares == (alreadyPrepared ? 0 : 1));
     CHECK(h->executions == 0);
     CHECK(h->finishes == 0);
     CHECK(consumer->values == std::vector<std::int64_t>{10, 20});
