@@ -241,7 +241,7 @@ std::size_t registryBacking(const EventRegistry &source) {
 struct Shape {
     std::array<ReceivingKindRange, RECEIVING_EVENT_KINDS> ranges{};
     std::array<std::size_t, RECEIVING_EVENT_KINDS> versionCounts{};
-    std::size_t bindings{}, versions{}, retransmit{}, candles{}, numeric{}, order{}, backing{}, scratch{};
+    std::size_t bindings{}, versions{}, retransmit{}, candles{}, numeric{}, order{}, backing{}, retained{}, peak{};
 };
 
 Shape inspect(const EventRegistry &source, DeliveryContract family) {
@@ -284,7 +284,9 @@ Shape inspect(const EventRegistry &source, DeliveryContract family) {
         sum({product(shape.bindings, sizeof(Binding)), product(shape.bindings, sizeof(ByteBindingMetadata)),
              product(shape.versions, sizeof(collectors::TickerVersionBinding)),
              product(shape.retransmit, sizeof(std::int32_t)), product(shape.candles, sizeof(CandleBuilder::Entry))});
-    shape.scratch = sum({shape.numeric, product(shape.order, sizeof(std::size_t))});
+    const auto scratch = sum({shape.numeric, product(shape.order, sizeof(std::size_t))});
+    shape.retained = recordByteSum(*qualifiedRecordControlBytes<ByteReceivingCatalog>(), shape.backing);
+    shape.peak = recordByteSum(shape.retained, scratch);
 
     return shape;
 }
@@ -575,6 +577,32 @@ CatalogResult<void> materialize(ByteReceivingCatalog &catalog, const Shape &shap
 
     return {};
 }
+
+CatalogResult<ReceivingCatalogOwner> buildCatalog(ReceivingRegistryOwner registry, const Shape &shape,
+                                                  DeliveryContract family, ByteReceivingLimits limits,
+                                                  std::size_t fixedInputBytes) {
+    auto fixed = intrinsic(registry->input, {fixedInputBytes, registry->ownerBytes});
+
+    if (!fixed)
+        return std::unexpected(fixed.error());
+
+    auto credit = admit(registry->input, *fixed, shape.peak);
+
+    if (!credit)
+        return std::unexpected(credit.error());
+
+    auto backing = std::move(*credit->split(shape.backing));
+    const auto control = *qualifiedRecordControlBytes<ByteReceivingCatalog>();
+    auto allocator = RecordBlockAllocator<ByteReceivingCatalog>{*credit->transferToAllocator(control), false, true};
+    auto result = std::allocate_shared<ByteReceivingCatalog>(allocator, std::move(backing), std::move(registry));
+    result->ownBytes = shape.retained;
+    result->family = family;
+
+    if (auto created = materialize(*result, shape, family, limits); !created)
+        return std::unexpected(created.error());
+
+    return result;
+}
 } // namespace
 
 CatalogResult<ReceivingCatalogOwner> prepareReceivingByteCatalog(ReceivingRegistryOwner registry,
@@ -585,32 +613,37 @@ CatalogResult<ReceivingCatalogOwner> prepareReceivingByteCatalog(ReceivingRegist
             return std::unexpected(ByteCatalogFailure{ByteCatalogError::UNSUPPORTED_PROFILE});
 
         if (!registry)
-            throw ByteCatalogFailure{ByteCatalogError::INVALID_INPUT};
+            return std::unexpected(ByteCatalogFailure{ByteCatalogError::INVALID_INPUT});
 
         const auto shape = inspect(registry->registry, family);
-        const auto control = *qualifiedRecordControlBytes<ByteReceivingCatalog>();
-        const auto retained = recordByteSum(control, shape.backing);
-        const auto demand = recordByteSum(retained, shape.scratch);
-        auto fixed = intrinsic(registry->input, {fixedInputBytes, registry->ownerBytes});
 
-        if (!fixed)
-            return std::unexpected(fixed.error());
+        return buildCatalog(std::move(registry), shape, family, limits, fixedInputBytes);
+    });
+}
 
-        auto credit = admit(registry->input, *fixed, demand);
+CatalogResult<ReceivingCatalogOwner>
+prepareExternalReceivingByteCatalog(const EventRegistry &source, const ByteInputState &input, DeliveryContract family,
+                                    ByteReceivingLimits limits, std::size_t fixedInputBytes) {
+    return attempt<ReceivingCatalogOwner>([&]() -> CatalogResult<ReceivingCatalogOwner> {
+        if (!qualified())
+            return std::unexpected(ByteCatalogFailure{ByteCatalogError::UNSUPPORTED_PROFILE});
 
-        if (!credit)
-            return std::unexpected(credit.error());
+        if (!input || !source.valid())
+            return std::unexpected(ByteCatalogFailure{ByteCatalogError::INVALID_INPUT});
 
-        auto backing = std::move(*credit->split(shape.backing));
-        auto allocator = RecordBlockAllocator<ByteReceivingCatalog>{*credit->transferToAllocator(control), false, true};
-        auto result = std::allocate_shared<ByteReceivingCatalog>(allocator, std::move(backing), registry);
-        result->ownBytes = retained;
-        result->family = family;
+        const auto shape = inspect(source, family);
+        const auto required = intrinsic(input, {fixedInputBytes, shape.peak});
 
-        if (auto created = materialize(*result, shape, family, limits); !created)
-            return std::unexpected(created.error());
+        if (!required)
+            return std::unexpected(required.error());
 
-        return result;
+        // The wrapper factory includes its own full retention in this intrinsic check before testing occupancy.
+        auto owner = retainReceivingRegistry(source, input, *required);
+
+        if (!owner)
+            return std::unexpected(owner.error());
+
+        return buildCatalog(std::move(*owner), shape, family, limits, fixedInputBytes);
     });
 }
 

@@ -11,11 +11,13 @@
 #include <doctest/doctest.h>
 
 #include <array>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <new>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace {
 namespace c = org::ttldtor::qdcxx::core;
@@ -1011,4 +1013,256 @@ TEST_CASE("funded array measurement and partial construction use one matching ph
     CHECK(observedArrayDeletes == 1);
     CHECK(PartialElement::destroyed == 2);
     CHECK(domain.usedBytes() == 0);
+}
+
+namespace {
+using FundedAccess = c::detail::SubscriptionStateAccess;
+using ByteBudget = c::detail::RecordByteBudget;
+
+void qualifyTickerIndex(std::size_t count) {
+    if constexpr (!c::detail::qualifiedRecordControlBytes<int>())
+        return;
+
+    const auto source = schema();
+    const auto origin = source.recordContext(0);
+    std::vector<std::array<char16_t, 3>> symbols(count);
+    std::vector<c::SubscriptionRequest> input;
+    input.reserve(count);
+
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto n = (i * 4099) % count;
+        symbols[i] = {u'Q', static_cast<char16_t>(n >> 10), static_cast<char16_t>(n & 1023)};
+        input.push_back({{origin, {symbols[i].data(), symbols[i].size()}}, {}, 1});
+    }
+
+    // Bytes are supplied for this acceptance run; the production owner has no count ceiling.
+    ByteBudget bank(512U * 1024 * 1024);
+    auto owner = FundedAccess::createFunded(source, c::SubscriptionFamily::TICKER,
+                                            c::SubscriptionSelectorPolicy::EXACT_ONLY, bank.state());
+    REQUIRE(owner);
+    const auto base = bank.usedBytes();
+    const auto visitLimit = count * 160;
+    c::SubscriptionWork work{1, visitLimit, visitLimit * 8};
+    auto created = owner->replace(input, work);
+    REQUIRE(created);
+    REQUIRE(created->changed);
+    REQUIRE(owner->entries().size() == count);
+    // Check every stable entry and its indexed address, including the full UTF-16 bit pattern and embedded zero units.
+    std::size_t matched = 0;
+
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto *found = FundedAccess::find(*owner, input[i].key);
+
+        if (found == &owner->entries()[i] && found->key.symbol == input[i].key.symbol &&
+            owner->isCurrent(found->membership))
+            ++matched;
+    }
+
+    REQUIRE(matched == count);
+    std::printf("funded Core TICKER selectors=%zu indexed hits=%zu prepare visits=%zu retained=%zu peak=%zu base=%zu\n",
+                count, matched, visitLimit - work.keyVisits, bank.usedBytes(), bank.state()->peak.load(), base);
+}
+
+std::array<c::SubscriptionRequest, 5> changedKeys(const c::LocalSchema &schema) {
+    return {request(schema, u"BETA"), request(schema, u"DELTA"), request(schema, u"ALPHA"),
+            request(schema, u"NEW-UTF16-KEY"), request(schema, u"BETA")};
+}
+} // namespace
+
+TEST_CASE("funded TICKER indexes 1024 distinct physical keys under a logarithmic comparison budget") {
+    qualifyTickerIndex(1024);
+}
+
+TEST_CASE("funded Core TICKER million distinct physical keys" * doctest::skip()) {
+    qualifyTickerIndex(1000000);
+}
+
+TEST_CASE("funded Core staging keeps old order ahead of new input, exact peak and every new allocation rollback") {
+    if constexpr (!c::detail::qualifiedRecordControlBytes<int>())
+        return;
+
+    const auto src = schema();
+    const std::array prior{request(src, u"ALPHA"), request(src, u"BETA"), request(src, u"GAMMA")};
+    const auto desired = changedKeys(src);
+    const auto make = [&](ByteBudget &bank) {
+        auto state = FundedAccess::createFunded(src, c::SubscriptionFamily::TICKER,
+                                                c::SubscriptionSelectorPolicy::EXACT_ONLY, bank.state());
+        REQUIRE(state);
+        auto work = turn();
+        REQUIRE(state->replace(prior, work));
+
+        return std::move(*state);
+    };
+    const auto unlimited = std::numeric_limits<std::size_t>::max();
+    std::size_t peak = 0;
+    std::size_t calls = 0;
+    {
+        ByteBudget bank(1024 * 1024);
+        auto owner = make(bank);
+        auto work = turn();
+        auto trial = [&] {
+            AllocationFault fault(unlimited);
+
+            return FundedAccess::prepareReplace(owner, desired, work);
+        }();
+        REQUIRE(trial);
+        calls = observedAllocations;
+        peak = bank.state()->peak.load();
+        REQUIRE(calls >= 5);
+    }
+
+    for (const auto capacity : {peak, peak - 1}) {
+        ByteBudget bank(capacity);
+        auto owner = make(bank);
+        const auto published = owner.entries().data();
+        const auto revision = owner.revision();
+        const auto live = bank.usedBytes();
+        const auto old = published[0].membership;
+        c::detail::RecordBlockError pressure{};
+
+        if (capacity < peak) {
+            auto work = turn();
+            auto shortBank = FundedAccess::prepareReplace(owner, desired, work, &pressure);
+            REQUIRE_FALSE(shortBank);
+            CHECK(pressure == c::detail::RecordBlockError::CAPACITY_EXCEEDED);
+            CHECK(bank.usedBytes() == live);
+            CHECK(owner.entries().data() == published);
+            continue;
+        }
+
+        for (std::size_t i = 0; i < calls; ++i) {
+            CAPTURE(i);
+            auto work = turn();
+            auto fail = [&] {
+                AllocationFault fault(i);
+
+                return FundedAccess::prepareReplace(owner, desired, work, &pressure);
+            }();
+            REQUIRE_FALSE(fail);
+            CHECK(fail.error() == c::SubscriptionError::ALLOCATION_FAILURE);
+            CHECK(bank.usedBytes() == live);
+            CHECK(owner.revision() == revision);
+            CHECK(owner.entries().data() == published);
+            CHECK(owner.isCurrent(old));
+        }
+
+        {
+            c::detail::RecordByteReservation occupied(bank.state(), 1);
+            auto work = turn();
+            auto blocked = FundedAccess::prepareReplace(owner, desired, work, &pressure);
+            REQUIRE_FALSE(blocked);
+            CHECK(pressure == c::detail::RecordBlockError::WOULD_BLOCK);
+        }
+        auto work = turn();
+        auto staged = FundedAccess::prepareReplace(owner, desired, work, &pressure);
+        REQUIRE(staged);
+        const auto entries = FundedAccess::entries(owner, *staged);
+        REQUIRE(entries.size() == 4);
+        CHECK(entries[0].key.symbol == u"ALPHA");
+        CHECK(entries[1].key.symbol == u"BETA");
+        CHECK(entries[2].key.symbol == u"DELTA");
+        CHECK(entries[3].key.symbol == u"NEW-UTF16-KEY");
+        CHECK(FundedAccess::find(owner, *staged, desired[1].key) == &entries[2]);
+        CHECK_FALSE(FundedAccess::find(owner, desired[1].key));
+        CHECK(FundedAccess::isCurrent(owner, *staged, old));
+        REQUIRE(FundedAccess::commitReplace(owner, std::move(*staged)));
+        CHECK(owner.isCurrent(old));
+        CHECK(owner.entries().data() != published);
+        auto wrong = schema();
+        CHECK_FALSE(FundedAccess::find(owner, request(wrong, u"ALPHA").key));
+        auto same = owner.replace(desired, work);
+        REQUIRE(same);
+        CHECK_FALSE(same->changed);
+    }
+
+    std::printf("funded Core multi-key staged peak=%zu candidate allocation ordinals=%zu\n", peak, calls);
+}
+
+TEST_CASE("funded staged indexes preserve wildcard overlap mask renewal error priority and signed History") {
+    if constexpr (!c::detail::qualifiedRecordControlBytes<int>())
+        return;
+
+    const auto source = schema();
+    ByteBudget bank(256 * 1024);
+    auto stream = FundedAccess::createFunded(source, c::SubscriptionFamily::STREAM,
+                                             c::SubscriptionSelectorPolicy::CANONICAL_STREAM_ALL_V1, bank.state());
+    auto history = FundedAccess::createFunded(source, c::SubscriptionFamily::HISTORY,
+                                              c::SubscriptionSelectorPolicy::EXACT_ONLY, bank.state());
+    REQUIRE(stream);
+    REQUIRE(history);
+    auto work = turn();
+    const auto exact = request(source, u"");
+    auto all = exact;
+    all.key = c::allSymbols(source.recordContext(0));
+    all.projectionMask = 3;
+    const std::array interest{all, exact};
+    REQUIRE(stream->replace(interest, work));
+    const auto *wild = FundedAccess::find(*stream, all.key);
+    const auto *one = FundedAccess::find(*stream, exact.key);
+    REQUIRE(wild);
+    REQUIRE(one);
+    const auto captured = c::captureDeliveryProjections(*wild, one);
+    auto more = exact;
+    more.projectionMask = 5;
+    const std::array only{more};
+    auto stage = FundedAccess::prepareReplace(*stream, only, work);
+    REQUIRE(stage);
+    CHECK_FALSE(FundedAccess::isCurrent(*stream, *stage, one->membership));
+    CHECK(FundedAccess::isCurrent(*stream, *stage, captured.memberships[0]));
+    CHECK_FALSE(FundedAccess::isCurrent(*stream, *stage, captured.memberships[1]));
+    REQUIRE(FundedAccess::commitReplace(*stream, std::move(*stage)));
+    CHECK(stream->currentProjectionMask(captured) == 1);
+    auto conflicting = more;
+    conflicting.projectionMask = 1;
+    const c::SubscriptionRequest invalid{{}, {}, 1};
+    const std::array bad{more, conflicting, invalid};
+    auto rejected = stream->replace(bad, work);
+    REQUIRE_FALSE(rejected);
+    CHECK(rejected.error() == c::SubscriptionError::CONTRADICTORY_INPUT);
+    const std::array invalidFirst{invalid, more, conflicting};
+    auto rejectedFirst = stream->replace(invalidFirst, work);
+    REQUIRE_FALSE(rejectedFirst);
+    CHECK(rejectedFirst.error() == c::SubscriptionError::INVALID_CONTEXT);
+    const c::SubscriptionRequest early{{source.recordContext(1), u"key"}, std::numeric_limits<std::int64_t>::min(), 3};
+    auto late = early;
+    late.historyBound = std::numeric_limits<std::int64_t>::max();
+    const std::array a{early};
+    const std::array b{late};
+    REQUIRE(history->replace(a, work));
+    auto previous = history->entries().front().membership;
+    REQUIRE(history->add(b, work));
+    CHECK_FALSE(history->isCurrent(previous));
+    REQUIRE(FundedAccess::find(*history, late.key));
+    CHECK(FundedAccess::find(*history, late.key)->historyBound == late.historyBound);
+    const std::array remove{late.key, late.key};
+    REQUIRE(history->remove(remove, work));
+    CHECK_FALSE(FundedAccess::find(*history, late.key));
+}
+
+TEST_CASE("funded empty-view quote and per-owner INDEX receipts exclude other views") {
+    if constexpr (!c::detail::qualifiedRecordControlBytes<int>())
+        return;
+
+    const auto source = schema();
+    auto quoted = FundedAccess::emptyIndexBytes(source);
+    REQUIRE(quoted);
+    ByteBudget index(*quoted * 2 + 12000);
+    auto make = [&] {
+        return FundedAccess::createFunded(source, c::SubscriptionFamily::TICKER,
+                                          c::SubscriptionSelectorPolicy::EXACT_ONLY, index.state());
+    };
+    auto a = make();
+    REQUIRE(a);
+    CHECK(*quoted == index.usedBytes());
+    auto b = make();
+    REQUIRE(b);
+    CHECK(FundedAccess::ownedIndexBytes(*a) == *quoted);
+    const auto desired = changedKeys(source);
+    auto work = turn();
+    auto staged = FundedAccess::prepareReplace(*a, desired, work);
+    REQUIRE(staged);
+    CHECK(FundedAccess::ownedIndexBytes(*b) == *quoted);
+    CHECK(FundedAccess::ownedIndexBytes(*a) + *quoted == index.usedBytes());
+    REQUIRE(FundedAccess::commitReplace(*a, std::move(*staged)));
+    CHECK(FundedAccess::ownedIndexBytes(*a) + *quoted == index.usedBytes());
 }

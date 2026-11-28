@@ -107,6 +107,13 @@ CatalogResult<ReceivingCatalogOwner> prepareReceivingByteCatalog(ReceivingRegist
                                                                  DeliveryContract family, ByteReceivingLimits limits,
                                                                  std::size_t fixedInputBytes = 0);
 
+/** Admit an external registry and its complete lane, including transient catalog construction backing.
+ * The intrinsic price is checked before the first allocation, independently of concurrent INPUT occupancy.
+ */
+CatalogResult<ReceivingCatalogOwner>
+prepareExternalReceivingByteCatalog(const EventRegistry &source, const ByteInputState &input, DeliveryContract family,
+                                    ByteReceivingLimits limits, std::size_t fixedInputBytes);
+
 class SelectedReceivingPlan {
     SelectedReceivingPlan(ReceivingCatalogOwner source, EventSelection mask, ReceivingBindingWork bounds) noexcept
         : catalog(std::move(source)), selection(mask), count(bounds.limits.bindings), limits(bounds.limits),

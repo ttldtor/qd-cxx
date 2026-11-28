@@ -51,6 +51,11 @@ std::expected<FundedSchemaCopy, SchemaCopyError> copyFundedSchema(std::shared_pt
                                                                   std::size_t fixedBytes);
 
 struct FundedSchemaFactory {
+    /** Return the local ordinal; a receiver must match the resulting record against its own origin. */
+    static std::int32_t localRecordId(const RecordContext &context) noexcept {
+        return context.localId_;
+    }
+
     /** During a fixed SDK factory, detach only the escaping final identity from the already admitted peak. */
     static std::expected<LocalSchema, SchemaError> create(std::span<const LocalRecord> records, SchemaLimits limits,
                                                           LocalProfile profile, RecordByteReservation *prepaid);
