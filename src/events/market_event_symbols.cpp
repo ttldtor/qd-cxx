@@ -2,9 +2,27 @@
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/market_event_symbols.hpp"
 #include "market_event_symbols.hpp"
-#include <algorithm>
 #include <limits>
 #include <stdexcept>
+
+namespace org::ttldtor::qdcxx::events::detail::owned_fields {
+Profile buildProfile() noexcept {
+#if defined(_MSC_VER) && _MSC_VER == 1942 && defined(_M_X64) && defined(_DLL) && !defined(_DEBUG) &&                   \
+    defined(NDEBUG) && _MSVC_STL_VERSION == 143 && _MSVC_STL_UPDATE == 202408L && _ITERATOR_DEBUG_LEVEL == 0 &&        \
+    !defined(__clang__)
+
+    return Profile::MSVC_1442;
+#elif defined(__linux__) && defined(__x86_64__) && __SIZEOF_SIZE_T__ == 8 && defined(__GNUC__) && __GNUC__ == 13 &&    \
+    __GNUC_MINOR__ == 3 && !defined(__clang__) && __GLIBCXX__ == 20240904 && _GLIBCXX_USE_CXX11_ABI == 1 &&            \
+    !defined(_GLIBCXX_DEBUG)
+
+    return Profile::LIBSTDCXX_13;
+#else
+
+    return Profile::UNKNOWN;
+#endif
+}
+} // namespace org::ttldtor::qdcxx::events::detail::owned_fields
 
 namespace org::ttldtor::qdcxx::events::market_symbols {
 namespace {
@@ -64,71 +82,14 @@ std::optional<std::size_t> checkedSymbolUnits(std::size_t prefix, char16_t excha
     return prefix + tail + suffix;
 }
 
-namespace {
-enum class StringProfile { UNKNOWN, MSVC_1442, LIBSTDCXX_13 };
-
-constexpr StringProfile stringProfile() noexcept {
-#if defined(_MSC_VER) && _MSC_VER == 1942 && defined(_M_X64) && defined(_DLL) && !defined(_DEBUG) &&                   \
-    defined(NDEBUG) && _MSVC_STL_VERSION == 143 && _MSVC_STL_UPDATE == 202408L && _ITERATOR_DEBUG_LEVEL == 0 &&        \
-    !defined(__clang__)
-
-    return StringProfile::MSVC_1442;
-#elif defined(__linux__) && defined(__x86_64__) && __SIZEOF_SIZE_T__ == 8 && defined(__GNUC__) && __GNUC__ == 13 &&    \
-    __GNUC_MINOR__ == 3 && !defined(__clang__) && __GLIBCXX__ == 20240904 && _GLIBCXX_USE_CXX11_ABI == 1 &&            \
-    !defined(_GLIBCXX_DEBUG)
-
-    return StringProfile::LIBSTDCXX_13;
-#else
-
-    return StringProfile::UNKNOWN;
-#endif
-}
-} // namespace
-
 std::optional<std::size_t> symbolAllocatorRequest(std::size_t units, SymbolBuilder builder) noexcept {
-    if constexpr (stringProfile() == StringProfile::UNKNOWN) {
-        return std::nullopt;
-    }
-
-    constexpr std::size_t LOCAL_CAPACITY = 7;
-
-    if (units <= LOCAL_CAPACITY) {
-        return 0;
-    }
-
-    const auto maxUnits = std::u16string{}.max_size();
-
-    if (units > maxUnits) {
-        return std::nullopt;
-    }
-
-    auto capacity = units;
-
-    if constexpr (stringProfile() == StringProfile::MSVC_1442) {
-        // xstring: the UTF-16 mask dominates 7 + 7 / 2 on both fresh construction paths.
-        constexpr std::size_t CAPACITY_MASK = 7;
-        capacity = std::min(units | CAPACITY_MASK, maxUnits);
-    } else if (builder == SymbolBuilder::RESERVED_PARTS) {
-        // basic_string.tcc: _M_create sees old capacity 7 for fresh reserve, 0 for range construction.
-        capacity = std::max(units, 2 * LOCAL_CAPACITY);
-    }
-
-    if (capacity >= std::numeric_limits<std::size_t>::max() / sizeof(char16_t)) {
-        return std::nullopt;
-    }
-
-    return (capacity + 1) * sizeof(char16_t);
+    return fields::textRequest(fields::buildProfile(), units, builder);
 }
 
 BorrowedMarketSymbolConstruction::BorrowedMarketSymbolConstruction(std::optional<std::u16string_view> prefix,
                                                                    char16_t exchange, std::u16string_view tail) noexcept
     : prefix_(prefix), exchange_(exchange), tail_(tail),
       units_(checkedSymbolUnits(prefix ? prefix->size() : 0, exchange, tail.size())) {
-}
-
-BorrowedMarketSymbolConstruction
-BorrowedMarketSymbolConstruction::literal(std::optional<std::u16string_view> symbol) noexcept {
-    return {symbol, 0, {}};
 }
 
 BorrowedMarketSymbolConstruction BorrowedMarketSymbolConstruction::regional(std::optional<std::u16string_view> symbol,
@@ -170,36 +131,12 @@ BorrowedMarketSymbolConstruction::replaceBase(std::optional<std::u16string_view>
     return {replacement.value_or(u"null"), 0, tail};
 }
 
-std::optional<BorrowedMarketSymbolConstruction>
-BorrowedMarketSymbolConstruction::forProjection(std::u16string_view symbol, char16_t exchange,
-                                                std::size_t limit) noexcept {
-    if (symbol.size() > limit) {
-        return std::nullopt;
-    }
-
-    auto result = exchange ? regional(symbol, exchange) : literal(symbol);
-
-    if (!result.units_ || *result.units_ > limit) {
-        return std::nullopt;
-    }
-
-    return result;
-}
-
-SymbolBuilder BorrowedMarketSymbolConstruction::builder() const noexcept {
-    return exchange_ || !tail_.empty() ? SymbolBuilder::RESERVED_PARTS : SymbolBuilder::RANGE;
-}
-
 std::optional<std::size_t> BorrowedMarketSymbolConstruction::allocatorRequest() const noexcept {
     return units_ ? symbolAllocatorRequest(*units_, builder()) : std::nullopt;
 }
 
-std::u16string BorrowedMarketSymbolConstruction::materialize() const {
+std::u16string BorrowedMarketSymbolConstruction::materializeParts() const {
     const auto prefix = prefix_.value_or(u"");
-
-    if (builder() == SymbolBuilder::RANGE) {
-        return std::u16string(prefix);
-    }
 
     if (!units_) {
         throw std::length_error("Market symbol exceeds string capacity");

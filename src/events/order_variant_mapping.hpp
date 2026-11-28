@@ -4,6 +4,7 @@
 #include "decimal_projection.hpp"
 #include "market_event_symbols.hpp"
 #include "order_record_source.hpp"
+#include "owned_event_fields.hpp"
 #include "qd/events/event_flags.hpp"
 #include "qd/events/short_string.hpp"
 #include "wide_integer_projection.hpp"
@@ -125,7 +126,7 @@ std::expected<Event, MappingError> projectVariant(std::u16string_view symbol, st
 
         return selected[i] ? fields[*selected[i]].raw : 0;
     };
-    std::int64_t makerRaw = 0;
+    events::detail::owned_fields::PackedShortString makerText(0);
     std::optional<std::u16string_view> spreadText;
     std::size_t textUnits = 0;
 
@@ -137,13 +138,8 @@ std::expected<Event, MappingError> projectVariant(std::u16string_view symbol, st
             textUnits = spreadText->size();
         }
     } else {
-        makerRaw = raw(VariantField::TEXT);
-        auto bits = static_cast<std::uint64_t>(makerRaw);
-
-        while (bits) {
-            textUnits += (bits & 0xff) != 0;
-            bits >>= 8;
-        }
+        makerText = events::detail::owned_fields::PackedShortString(raw(VariantField::TEXT));
+        textUnits = makerText.size();
     }
 
     if (symbol.size() > limits.symbolUnits || symbol.size() > limits.totalUnits || textUnits > limits.stringUnits ||
@@ -170,11 +166,9 @@ std::expected<Event, MappingError> projectVariant(std::u16string_view symbol, st
         result.tradeId = full(VariantField::TRADE_ID);
 
         if constexpr (Spread) {
-            if (spreadText) {
-                result.spreadSymbol = std::u16string(*spreadText);
-            }
+            result.spreadSymbol = events::detail::owned_fields::ownNullableText(spreadText);
         } else {
-            result.marketMaker = decodeShortString(makerRaw);
+            result.marketMaker = makerText.materialize();
         }
 
         if (selected[fieldIndex(VariantField::COUNT)]) {

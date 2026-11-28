@@ -1,8 +1,8 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/short_string.hpp"
+#include "owned_event_fields.hpp"
 
-#include <array>
 #include <bit>
 #include <cstddef>
 
@@ -38,30 +38,6 @@ std::expected<std::int64_t, EventValueError> encodeShortString(std::optional<std
 }
 
 std::optional<std::u16string> decodeShortString(std::int64_t code) {
-    if (code == 0) {
-        return std::nullopt;
-    }
-
-    std::array<char16_t, MAX_SHORT_STRING_UNITS> reverse{};
-    std::size_t length = 0;
-    auto remaining = static_cast<std::uint64_t>(code);
-
-    while (remaining != 0) {
-        const auto character = static_cast<char16_t>(remaining & MAX_SHORT_STRING_CHARACTER);
-
-        if (character != 0) {
-            reverse[length++] = character;
-        }
-
-        remaining >>= BITS_PER_CHARACTER;
-    }
-
-    std::u16string result(length, 0);
-
-    for (std::size_t index = 0; index < length; ++index) {
-        result[index] = reverse[length - index - 1];
-    }
-
-    return result;
+    return detail::owned_fields::PackedShortString(code).materialize();
 }
 } // namespace org::ttldtor::qdcxx::events

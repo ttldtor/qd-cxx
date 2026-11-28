@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/profile.hpp"
 #include "market_event_symbols.hpp"
+#include "owned_event_fields.hpp"
 
 #include "decimal_projection.hpp"
 
@@ -179,18 +180,6 @@ template <typename Field> std::optional<std::u16string_view> borrowText(const Fi
     return std::u16string_view(*field.units);
 }
 
-/** Copy one already bounded nullable payload into its final event storage.
- * @param text Borrowed exact text; null and empty remain distinct.
- * @return Independently owned nullable text; allocation failure is handled by the projection boundary.
- */
-std::optional<std::u16string> ownText(std::optional<std::u16string_view> text) {
-    if (!text) {
-        return std::nullopt;
-    }
-
-    return std::u16string(*text);
-}
-
 /** Project validated Profile fields, copying text only into the complete owned event.
  * @tparam Field Canonical core FieldValue or FieldValueView.
  * @param symbol Borrowed exact UTF-16 symbol.
@@ -265,8 +254,8 @@ std::expected<Profile, MappingError> projectProfileFields(std::u16string_view sy
                        raw(11) * MILLISECONDS_PER_SECOND,
                        raw(12) * MILLISECONDS_PER_SECOND,
                        static_cast<std::int32_t>(raw(13)),
-                       ownText(description),
-                       ownText(statusReason),
+                       detail::owned_fields::ownNullableText(description),
+                       detail::owned_fields::ownNullableText(statusReason),
                        eventTime};
         result.businessNumericSnapshot = businessValues;
 

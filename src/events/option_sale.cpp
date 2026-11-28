@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/option_sale.hpp"
 #include "market_event_symbols.hpp"
+#include "owned_event_fields.hpp"
 
 #include "decimal_projection.hpp"
 #include "qd/events/event_flags.hpp"
@@ -55,22 +56,6 @@ constexpr std::int32_t EXTENDED_HOURS = 1 << 3;
 constexpr std::int32_t VALID_TICK = 1 << 2;
 constexpr std::int32_t TYPE_MASK = 3;
 
-/** Count decoded units of a sign-extended Java int passed to ShortString.decode.
- * @param value Exact signed Java int.
- * @return Output UTF-16 units, at most eight.
- */
-std::size_t shortStringUnits(std::int32_t value) noexcept {
-    auto bits = static_cast<std::uint64_t>(static_cast<std::int64_t>(value));
-    std::size_t result = 0;
-
-    while (bits) {
-        result += (bits & 0xff) != 0;
-        bits >>= 8;
-    }
-
-    return result;
-}
-
 /** Project validated source fields without retaining caller storage.
  * @tparam Value Owning or borrowed complete field representation.
  * @param symbol Physical source symbol.
@@ -92,7 +77,8 @@ project(std::u16string_view symbol, std::span<const Value> values, std::span<con
     };
     const auto &optionField = values[*selected[position(Field::OPTION_SYMBOL)]];
     const auto optionSymbol = optionField.units ? std::optional<std::u16string_view>(*optionField.units) : std::nullopt;
-    const auto conditionsUnits = shortStringUnits(raw(Field::SALE_CONDITIONS));
+    const detail::owned_fields::PackedShortString conditions(raw(Field::SALE_CONDITIONS));
+    const auto conditionsUnits = conditions.size();
     const auto optionUnits = optionSymbol ? optionSymbol->size() : 0;
 
     if (symbol.size() > limits.symbolUnits || symbol.size() > limits.totalUnits ||
@@ -132,12 +118,10 @@ project(std::u16string_view symbol, std::span<const Value> values, std::span<con
         }
 
         result.businessNumericSnapshot = snapshots;
-        result.exchangeSaleConditions = decodeShortString(raw(Field::SALE_CONDITIONS));
+        result.exchangeSaleConditions = conditions.materialize();
         result.flags = raw(Field::FLAGS);
 
-        if (optionSymbol) {
-            result.optionSymbol.emplace(*optionSymbol);
-        }
+        result.optionSymbol = detail::owned_fields::ownNullableText(optionSymbol);
 
         return result;
     } catch (const std::bad_alloc &) {

@@ -1,6 +1,7 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/time_and_sale.hpp"
+#include "owned_event_fields.hpp"
 #include "qd/events/nuam_time_and_sale.hpp"
 
 #include "decimal_projection.hpp"
@@ -50,22 +51,6 @@ constexpr std::array STRING_TYPES{core::SerialFieldType::UTF_CHAR_ARRAY, core::S
 constexpr std::array LONG_TYPES{core::SerialFieldType::LONG, core::SerialFieldType::WIDE_DECIMAL,
                                 core::SerialFieldType::TIME_MILLIS};
 
-/** Count the nonzero bytes in a sign-extended Java int passed to ShortString.decode.
- * @param value Exact signed Java int.
- * @return Output UTF-16 units, at most eight.
- */
-std::size_t shortStringUnits(std::int32_t value) noexcept {
-    auto bits = static_cast<std::uint64_t>(static_cast<std::int64_t>(value));
-    std::size_t result = 0;
-
-    while (bits) {
-        result += (bits & 0xff) != 0;
-        bits >>= 8;
-    }
-
-    return result;
-}
-
 /** Project validated source fields without retaining any caller storage.
  * @tparam Value Owning or borrowed complete field representation.
  * @param symbol Physical source symbol.
@@ -98,7 +83,8 @@ project(std::u16string_view symbol, std::span<const Value> values, std::span<con
     const auto seller = text(Field::SELLER);
     const auto construction =
         market_symbols::detail::BorrowedMarketSymbolConstruction::forProjection(symbol, exchange, limits.symbolUnits);
-    const auto conditionsUnits = shortStringUnits(raw(Field::SALE_CONDITIONS));
+    const detail::owned_fields::PackedShortString conditions(raw(Field::SALE_CONDITIONS));
+    const auto conditionsUnits = conditions.size();
     const auto buyerUnits = buyer ? buyer->size() : 0;
     const auto sellerUnits = seller ? seller->size() : 0;
 
@@ -140,14 +126,12 @@ project(std::u16string_view symbol, std::span<const Value> values, std::span<con
         }
 
         result.businessNumericSnapshot = snapshots;
-        result.exchangeSaleConditions = decodeShortString(raw(Field::SALE_CONDITIONS));
+        result.exchangeSaleConditions = conditions.materialize();
         result.flags = raw(Field::FLAGS);
 
-        if (buyer)
-            result.buyer.emplace(*buyer);
+        result.buyer = detail::owned_fields::ownNullableText(buyer);
 
-        if (seller)
-            result.seller.emplace(*seller);
+        result.seller = detail::owned_fields::ownNullableText(seller);
 
         return result;
     } catch (const std::bad_alloc &) {

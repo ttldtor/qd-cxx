@@ -3,6 +3,7 @@
 #include "qd/events/nuam_order.hpp"
 #include "order_fields.hpp"
 #include "order_record_source.hpp"
+#include "owned_event_fields.hpp"
 #include <new>
 #include <stdexcept>
 #include <utility>
@@ -96,8 +97,7 @@ project(std::u16string_view symbol, std::span<const Field> fields, std::span<con
         for (std::size_t i = 0; i < textFields.size(); ++i) {
             const auto &value = fields[*selected[index(textFields[i])]];
 
-            if (value.units)
-                textTargets[i]->emplace(*value.units);
+            *textTargets[i] = detail::owned_fields::ownNullableText(value.units);
         }
 
         const std::array numericTargets{&result.triggerPrice,    &result.orderQuantity,  &result.displayQuantity,

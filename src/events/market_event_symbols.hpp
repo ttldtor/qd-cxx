@@ -2,17 +2,15 @@
 // SPDX-License-Identifier: BSL-1.0
 #pragma once
 
+#include "owned_event_fields.hpp"
 #include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
 
 namespace org::ttldtor::qdcxx::events::market_symbols::detail {
-/** How a fresh owning string receives its characters. */
-enum class SymbolBuilder {
-    RANGE,         ///< Construct from one contiguous UTF-16 range.
-    RESERVED_PARTS ///< Reserve the final length, then append slices and an optional regional suffix.
-};
+namespace fields = events::detail::owned_fields;
+using SymbolBuilder = fields::StringBuilder;
 
 /** Count prefix, regional suffix and tail without wrapping.
  * @param prefix First slice length in UTF-16 units.
@@ -36,7 +34,10 @@ class BorrowedMarketSymbolConstruction {
      * @param symbol Borrowed nullable input.
      * @return Description of the unchanged symbol, including its presence.
      */
-    static BorrowedMarketSymbolConstruction literal(std::optional<std::u16string_view> symbol) noexcept;
+    static BorrowedMarketSymbolConstruction literal(std::optional<std::u16string_view> symbol) noexcept {
+        return BorrowedMarketSymbolConstruction(symbol);
+    }
+
     /** Replace or remove the exchange code, preserving trailing attributes.
      * @param symbol Borrowed nullable input.
      * @param exchange Nonzero replacement code, or zero for removal.
@@ -56,6 +57,7 @@ class BorrowedMarketSymbolConstruction {
      */
     static BorrowedMarketSymbolConstruction replaceBase(std::optional<std::u16string_view> symbol,
                                                         std::optional<std::u16string_view> replacement) noexcept;
+
     /** Select literal or regional construction under the mapper's physical and final symbol limits.
      * @param symbol Borrowed present physical symbol.
      * @param exchange Record exchange; zero requests literal copying.
@@ -63,7 +65,23 @@ class BorrowedMarketSymbolConstruction {
      * @return Present construction if both lengths fit, otherwise nullopt.
      */
     static std::optional<BorrowedMarketSymbolConstruction> forProjection(std::u16string_view symbol, char16_t exchange,
-                                                                         std::size_t limit) noexcept;
+                                                                         std::size_t limit) noexcept {
+        if (symbol.size() > limit) {
+            return std::nullopt;
+        }
+
+        if (!exchange) {
+            return literal(symbol);
+        }
+
+        auto result = regional(symbol, exchange);
+
+        if (!result.units_ || *result.units_ > limit) {
+            return std::nullopt;
+        }
+
+        return result;
+    }
 
     /** @return Final UTF-16 units, zero for absent input, or nullopt on arithmetic overflow.
      */
@@ -75,12 +93,16 @@ class BorrowedMarketSymbolConstruction {
      * @return Exact allocator element bytes, or nullopt when the request cannot be qualified.
      */
     std::optional<std::size_t> allocatorRequest() const noexcept;
+
     /** Build an independent fresh string for a present symbol. Throws length_error or bad_alloc on failure.
      * @return Independent owning string, empty for an absent symbol.
      * @throws std::length_error The final size exceeds string capacity.
      * @throws std::bad_alloc Backing allocation failed.
      */
-    std::u16string materialize() const;
+    std::u16string materialize() const {
+        return builder() == SymbolBuilder::RANGE ? fields::ownText(prefix_.value_or(u"")) : materializeParts();
+    }
+
     /** Preserve the absent result of nullable public operations.
      * @return Fresh owning string for a present construction, otherwise nullopt.
      * @throws std::length_error The final size exceeds string capacity.
@@ -91,7 +113,16 @@ class BorrowedMarketSymbolConstruction {
     private:
     BorrowedMarketSymbolConstruction(std::optional<std::u16string_view> prefix, char16_t exchange,
                                      std::u16string_view tail) noexcept;
-    SymbolBuilder builder() const noexcept;
+
+    explicit BorrowedMarketSymbolConstruction(std::optional<std::u16string_view> symbol) noexcept
+        : prefix_(symbol), exchange_(0), units_(symbol ? symbol->size() : 0) {
+    }
+
+    SymbolBuilder builder() const noexcept {
+        return exchange_ || !tail_.empty() ? SymbolBuilder::RESERVED_PARTS : SymbolBuilder::RANGE;
+    }
+
+    std::u16string materializeParts() const;
     std::optional<std::u16string_view> prefix_;
     char16_t exchange_;
     std::u16string_view tail_;

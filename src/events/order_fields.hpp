@@ -5,6 +5,7 @@
 #include "decimal_projection.hpp"
 #include "market_event_symbols.hpp"
 #include "numeric_int_projection.hpp"
+#include "owned_event_fields.hpp"
 #include "qd/events/order.hpp"
 #include "qd/events/short_string.hpp"
 #include <algorithm>
@@ -77,13 +78,8 @@ std::expected<Order, MappingError> projectOrder(std::u16string_view symbol, std:
         return selected[i] ? fields[*selected[i]].raw : 0;
     };
     const auto makerRaw = static_cast<std::int64_t>(raw(OrderField::MARKET_MAKER));
-    auto makerBits = static_cast<std::uint64_t>(makerRaw);
-    std::size_t makerUnits = 0;
-
-    while (makerBits) {
-        makerUnits += (makerBits & 0xff) != 0;
-        makerBits >>= 8;
-    }
+    const events::detail::owned_fields::PackedShortString makerText(makerRaw);
+    const auto makerUnits = makerText.size();
 
     if (symbol.size() > limits.symbolUnits || symbol.size() > limits.totalUnits || makerUnits > limits.stringUnits ||
         makerUnits > limits.totalUnits - symbol.size()) {
@@ -107,7 +103,7 @@ std::expected<Order, MappingError> projectOrder(std::u16string_view symbol, std:
         result.auxOrderId = full(OrderField::AUX_ORDER_ID);
         result.flags = raw(OrderField::FLAGS);
         result.tradeId = full(OrderField::TRADE_ID);
-        result.marketMaker = decodeShortString(makerRaw);
+        result.marketMaker = makerText.materialize();
 
         if (selected[fieldIndex(OrderField::COUNT)]) {
             const auto &f = fields[*selected[fieldIndex(OrderField::COUNT)]];

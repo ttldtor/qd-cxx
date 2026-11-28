@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 // Standalone CTest executable; no input or files. A failed observation prints its source line and exits nonzero.
 #include "../../src/events/market_event_symbols.hpp"
+#include "../../src/events/owned_event_fields.hpp"
 #include "qd/events/analytic_order.hpp"
 #include "qd/events/configuration.hpp"
 #include "qd/events/derived_order.hpp"
@@ -19,6 +20,7 @@
 #include "qd/events/profile.hpp"
 #include "qd/events/quote.hpp"
 #include "qd/events/series.hpp"
+#include "qd/events/short_string.hpp"
 #include "qd/events/spread_order.hpp"
 #include "qd/events/summary.hpp"
 #include "qd/events/text_events.hpp"
@@ -28,9 +30,11 @@
 #include "qd/events/underlying.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <new>
@@ -47,6 +51,7 @@ namespace {
 namespace c = org::ttldtor::qdcxx::core;
 namespace e = org::ttldtor::qdcxx::events;
 namespace d = e::market_symbols::detail;
+namespace owned = e::detail::owned_fields;
 using Plan = d::BorrowedMarketSymbolConstruction;
 
 /** Exit at the failed check without allocating through the observer.
@@ -67,14 +72,16 @@ struct Observation {
         std::size_t bytes = 0;   ///< Raw request for this live backing.
     };
 
-    std::array<Backing, 4> backing{}; ///< Up to four simultaneous derived delegates.
-    std::size_t liveBytes = 0;        ///< Sum of all currently live observed requests.
-    std::size_t totalBytes = 0;       ///< Sum of all successful observed requests.
-    std::size_t requests = 0;         ///< Count of ordinary requests, including injected failures.
-    std::size_t deletes = 0;          ///< Matched deallocations.
-    std::size_t requestBytes = 0;     ///< Most recent raw operator-new argument.
-    std::size_t peakBytes = 0;        ///< High-water mark of all simultaneously live backing.
-    bool fail = false;                ///< Throw bad_alloc at the first request.
+    static constexpr std::size_t MAX_BACKINGS = 8; ///< Four derived delegates, each with a symbol and maker.
+    std::array<Backing, MAX_BACKINGS> backing{};
+    std::array<std::size_t, MAX_BACKINGS> requested{}; ///< Raw ordinary requests in issue order.
+    std::size_t liveBytes = 0;                         ///< Sum of all currently live observed requests.
+    std::size_t totalBytes = 0;                        ///< Sum of all successful observed requests.
+    std::size_t requests = 0;                          ///< Count of ordinary requests, including injected failures.
+    std::size_t deletes = 0;                           ///< Matched deallocations.
+    std::size_t requestBytes = 0;                      ///< Most recent raw operator-new argument.
+    std::size_t peakBytes = 0;                         ///< High-water mark of all simultaneously live backing.
+    std::size_t failAt = 0;                            ///< One-based ordinal at which to inject bad_alloc, or zero.
 };
 
 thread_local Observation *active = nullptr;
@@ -95,17 +102,10 @@ void release(void *pointer) noexcept {
     std::free(pointer);
 }
 
-/** Check the peak, request count and raw size before destruction of the DTO.
- * @param sample Live observation.
- * @param price Predicted element bytes per string before allocator-internal alignment.
- * @param count Number of simultaneously live, independently owned symbols.
+/** @param raw STL allocator element bytes.
+ * @return Actual ordinary operator-new argument on the qualified native profile.
  */
-void checkLive(const Observation &sample, std::optional<std::size_t> price, std::size_t count = 1) {
-    if (!price) {
-        return;
-    }
-
-    std::size_t raw = *price;
+std::size_t rawRequest(std::size_t raw) {
 #if defined(_MSC_VER) && defined(_M_X64)
     // xmemory adds space for the original pointer and alignment only for large allocations.
     constexpr std::size_t LARGE_REQUEST = 4096;
@@ -116,6 +116,21 @@ void checkLive(const Observation &sample, std::optional<std::size_t> price, std:
     }
 
 #endif
+
+    return raw;
+}
+
+/** Check the peak, request count and raw size before destruction of the DTO.
+ * @param sample Live observation.
+ * @param price Predicted element bytes per string before allocator-internal alignment.
+ * @param count Number of simultaneously live, independently owned symbols.
+ */
+void checkLive(const Observation &sample, std::optional<std::size_t> price, std::size_t count = 1) {
+    if (!price) {
+        return;
+    }
+
+    const auto raw = rawRequest(*price);
     require(sample.requestBytes == raw);
     require(sample.totalBytes == count * raw);
     require(sample.liveBytes == count * raw);
@@ -297,6 +312,22 @@ std::u16string longSymbol() {
     return std::u16string(2049, u'W') + u"#LITERAL&X{k=v}";
 }
 
+/** Convert fixture record names, which are constrained to ASCII, for diagnostic output.
+ * @param name Exact schema record name.
+ * @return Printable identifier.
+ */
+std::string fixtureName(std::u16string_view name) {
+    std::string result;
+    result.reserve(name.size());
+
+    for (const auto unit : name) {
+        require(unit <= 0x7f);
+        result.push_back(static_cast<char>(unit));
+    }
+
+    return result;
+}
+
 /** Clone only record zero under the requested name suffix, retaining the field layout and profile.
  * @tparam Factory Default native schema factory.
  * @param factory Supplies event-specific complete declarations.
@@ -357,7 +388,7 @@ std::optional<std::size_t> checkProjectedSymbol(Project project, Inspect inspect
 
     if (price && *price) {
         Observation failure;
-        failure.fail = true;
+        failure.failAt = 1;
         active = &failure;
         const auto refused = project(*input);
         active = nullptr;
@@ -423,7 +454,7 @@ void checkProjection(Factory factory, std::u16string_view suffix = {}, char16_t 
 
     if (shortPeak && longPeak) {
         const auto &name = schema.records().front().name;
-        const std::string printableName(name.begin(), name.end());
+        const auto printableName = fixtureName(name);
         std::printf("native=%s units=%zu,%zu raw-peak=%zu,%zu\n", printableName.c_str(), SHORT_SYMBOL.size(),
                     longInput.size(), *shortPeak, *longPeak);
     }
@@ -515,6 +546,483 @@ template <typename Factory> void checkDerived(Factory factory, e::DerivedOrderKi
     }
 }
 
+using NullableText = std::optional<std::u16string>;
+enum class InputState { ABSENT, EMPTY, MIXED, LONG };
+enum class FieldRole { TEXT, PACKED, IGNORED_MAKER, BYTES };
+
+struct FieldCase {
+    std::u16string_view key;
+    FieldRole role;
+};
+
+/** Independent expected data and allocation order for one complete DTO fixture. */
+struct ExpectedFields {
+    std::vector<NullableText> texts;
+    std::optional<std::vector<std::byte>> bytes;
+    std::vector<std::size_t> requests;
+    std::u16string symbol = longSymbol();
+
+    /** @param elementBytes Allocator request; unqualified profiles only check the semantic result. */
+    void add(std::optional<std::size_t> elementBytes) {
+        if (elementBytes && *elementBytes) {
+            requests.push_back(rawRequest(*elementBytes));
+        }
+    }
+};
+
+/** Own all source payloads and expose either production view form, without rebuilding the DTO. */
+struct FieldInput {
+    std::u16string symbol;
+    std::vector<c::FieldValue> fields;
+    std::vector<c::FieldValueView> views;
+
+    void borrow() {
+        for (const auto &field : fields) {
+            views.push_back({field.type, field.raw, field.units, field.bytes});
+        }
+    }
+};
+
+/** @param record Complete physical record with validated property keys.
+ * @param key Exact mapped key.
+ * @return Position in the physical values, or exit on a broken fixture.
+ */
+std::size_t fieldIndex(const c::LocalRecord &record, std::u16string_view key) {
+    const auto found = std::ranges::find(record.lookups, key, &c::FieldLookup::name);
+    require(found != record.lookups.end());
+
+    return found->fieldId;
+}
+
+/** Populate independent expected values and source owners. Allocation predictions follow actual construction order.
+ * @param record Physical layout.
+ * @param cases Event-specific selected fields in output order.
+ * @param state Null, empty, SSO/non-SSO mix or all long payloads.
+ * @param expected Independently retained reference values.
+ * @return Owned source released while the projected DTO is still live.
+ */
+FieldInput fieldInput(const c::LocalRecord &record, std::span<const FieldCase> cases, InputState state,
+                      ExpectedFields &expected) {
+    const auto profile = owned::buildProfile();
+    const bool attachment = cases.front().role == FieldRole::BYTES;
+    const auto primary = owned::textRequest(profile, expected.symbol.size());
+
+    if (!attachment) {
+        expected.add(primary);
+    }
+
+    FieldInput input{expected.symbol};
+
+    for (const auto &field : record.fields) {
+        input.fields.push_back({static_cast<c::SerialFieldType>(field.serialTypeId), 0, {}, {}});
+    }
+
+    for (const auto &[key, role] : cases) {
+        auto &value = input.fields[fieldIndex(record, key)];
+
+        if (role == FieldRole::BYTES) {
+            if (state != InputState::ABSENT) {
+                const std::size_t count = state == InputState::EMPTY ? 0 : state == InputState::MIXED ? 4095 : 4097;
+                expected.bytes.emplace(count, std::byte{0x5a});
+                value.bytes = expected.bytes;
+            }
+
+            expected.add(owned::byteRequest(profile, expected.bytes ? expected.bytes->size() : 0));
+            continue;
+        }
+
+        NullableText text;
+
+        if (role == FieldRole::IGNORED_MAKER) {
+            value.raw = -1;
+        } else if (role == FieldRole::PACKED) {
+            if (state == InputState::LONG) {
+                value.raw = -1;
+                text.emplace(8, u'\xff');
+            } else if (state == InputState::MIXED) {
+                value.raw = 0x410042;
+                text = u"AB";
+            }
+        } else if (state != InputState::ABSENT) {
+            if (state == InputState::EMPTY) {
+                text.emplace();
+            } else {
+                const auto ordinal = expected.texts.size();
+                const auto count = state == InputState::MIXED && ordinal % 2 == 0 ? 4U : 2051U + ordinal * 19U;
+                text.emplace(count, static_cast<char16_t>(u'A' + ordinal));
+                (*text)[0] = 0;
+                (*text)[1] = 0xd801;
+                (*text)[2] = 0xdcff;
+                text->back() = 0xd802;
+            }
+
+            value.units = text;
+        }
+
+        expected.add(owned::textRequest(profile, text ? text->size() : 0));
+        expected.texts.push_back(std::move(text));
+    }
+
+    if (attachment) {
+        expected.add(primary);
+    }
+
+    return input;
+}
+
+/** Verify every retained backing, its exact raw request and first/last simultaneous occupancy.
+ * @param observed Active observer after the last field has been materialized.
+ * @param expected Nonzero raw requests in construction order.
+ */
+void checkTrace(const Observation &observed, std::span<const std::size_t> expected) {
+    require(observed.requests == expected.size() && observed.deletes == 0);
+    std::size_t total = 0;
+
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        require(observed.requested[i] == expected[i]);
+        require(observed.backing[i].pointer && observed.backing[i].bytes == expected[i]);
+        total += expected[i];
+    }
+
+    require(observed.totalBytes == total && observed.peakBytes == total && observed.liveBytes == total);
+}
+
+/** Check each failing allocation and the independently owned successful result.
+ * @tparam Project Native mapper operation.
+ * @tparam GetTexts Returns pointers to final nullable fields in construction order.
+ * @param project Maps either owning or borrowed input.
+ * @param getTexts Selects the actual destination fields.
+ * @param input Sole source owner, destroyed before result inspection.
+ * @param expected Independently retained output and allocation sequence.
+ * @return Observed peak bytes on qualified profiles, zero for an unmetered call.
+ */
+template <typename Project, typename GetTexts>
+std::size_t checkFields(Project project, GetTexts getTexts, FieldInput input, const ExpectedFields &expected) {
+    input.borrow();
+    const bool qualified = owned::buildProfile() != owned::Profile::UNKNOWN;
+
+    if (qualified) {
+        for (std::size_t ordinal = 1; ordinal <= expected.requests.size(); ++ordinal) {
+            Observation failed;
+            failed.failAt = ordinal;
+            active = &failed;
+            const auto refused = project(input);
+            active = nullptr;
+            require(!refused && refused.error() == e::MappingError::ALLOCATION_FAILURE);
+            require(failed.requests == ordinal && failed.deletes == ordinal - 1 && failed.liveBytes == 0);
+            require(
+                std::equal(expected.requests.begin(), expected.requests.begin() + ordinal, failed.requested.begin()));
+        }
+    }
+
+    Observation observation;
+    active = qualified ? &observation : nullptr;
+    {
+        const auto result = project(input);
+        require(result.has_value());
+
+        if (qualified) {
+            checkTrace(observation, expected.requests);
+        }
+
+        input = {};
+        const auto &owner = symbolOwner(*result);
+        require(owner.symbol == expected.symbol && owner.eventTime == EVENT_TIME);
+        const auto actual = getTexts(*result);
+        require(actual.size() == expected.texts.size());
+
+        for (std::size_t i = 0; i < actual.size(); ++i) {
+            require(*actual[i] == expected.texts[i]);
+        }
+
+        if constexpr (requires { result->attachment; }) {
+            const auto body = result->attachment.bytes();
+            require(result->attachment.wireKind() == c::SerialFieldType::SERIAL_OBJECT);
+            require(body.has_value() == expected.bytes.has_value());
+            require(!body || std::ranges::equal(*body, *expected.bytes));
+        }
+    }
+    active = nullptr;
+    require(observation.requests == observation.deletes && observation.liveBytes == 0);
+
+    return observation.peakBytes;
+}
+
+/** Exercise both owning and borrowed native projections across all presence and backing combinations.
+ * @tparam Prepared Concrete native mapper.
+ * @tparam Factory Default event-specific schema factory.
+ * @tparam GetTexts Selects nullable output fields in their construction order.
+ * @param factory Builds the real schema.
+ * @param cases Exact selected keys, including intentionally ignored projected fields.
+ * @param getTexts Selects the actual output members.
+ */
+template <typename Prepared, typename Factory, typename GetTexts>
+void secondaryCases(Factory factory, std::initializer_list<FieldCase> cases, GetTexts getTexts) {
+    constexpr std::size_t TOTAL_LIMIT = 20000;
+    auto schema = fixtureSchema(factory, {});
+
+    auto record = schema.records().front();
+
+    for (const auto &[key, role] : cases) {
+        if (std::ranges::find(record.lookups, key, &c::FieldLookup::name) == record.lookups.end()) {
+            // Some default records omit supported optional fields; include them in this real physical layout.
+            require(role == FieldRole::TEXT || role == FieldRole::IGNORED_MAKER);
+            const auto type =
+                role == FieldRole::TEXT ? c::SerialFieldType::UTF_CHAR_ARRAY : c::SerialFieldType::SHORT_STRING;
+            record.lookups.push_back({std::u16string(key), record.fields.size()});
+            record.fields.push_back({std::to_underlying(type)});
+        }
+    }
+
+    auto complete = c::LocalSchema::create(std::span(&record, 1), SCHEMA_LIMITS, schema.profile());
+    require(complete.has_value());
+    schema = std::move(*complete);
+    const auto prepared = Prepared::prepare(schema, 0, MAPPING_LIMITS);
+    require(prepared.has_value());
+
+    for (const auto state : {InputState::ABSENT, InputState::EMPTY, InputState::MIXED, InputState::LONG}) {
+        for (bool useViews : {false, true}) {
+            ExpectedFields expected;
+            auto input = fieldInput(schema.records().front(), cases, state, expected);
+            const auto map = [&](const FieldInput &source, std::size_t secondaryLimit) {
+                if (useViews) {
+                    return prepared->mapView(source.symbol, {schema.recordContext(0), source.views},
+                                             {VALUE_LIMIT, secondaryLimit, TOTAL_LIMIT}, EVENT_TIME);
+                }
+
+                return prepared->map(source.symbol, {schema.recordContext(0), source.fields},
+                                     {VALUE_LIMIT, secondaryLimit, TOTAL_LIMIT}, EVENT_TIME);
+            };
+
+            if (state == InputState::LONG) {
+                // A zero secondary limit rejects a complete real record before its primary or body can allocate.
+                auto denied = input;
+                denied.borrow();
+                Observation meter;
+                meter.failAt = 1;
+                active = owned::buildProfile() == owned::Profile::UNKNOWN ? nullptr : &meter;
+                const auto refused = map(denied, 0);
+                active = nullptr;
+                require(!refused && refused.error() == e::MappingError::RESOURCE_LIMIT && meter.requests == 0);
+            }
+
+            const auto project = [&](const FieldInput &source) {
+                return map(source, VALUE_LIMIT);
+            };
+            const auto peak = checkFields(project, getTexts, std::move(input), expected);
+
+            if (state == InputState::LONG && !expected.requests.empty()) {
+                const auto name = fixtureName(record.name);
+                std::printf("secondary=%s path=%s backings=%zu raw-peak=%zu\n", name.c_str(),
+                            useViews ? "mapView" : "map", expected.requests.size(), peak);
+            }
+        }
+    }
+}
+
+/** Independently check the selected secondary members for each of the thirteen native DTOs. */
+void checkSecondaryMappers() {
+    using enum FieldRole;
+    const auto timeSale = [](const auto &event) {
+        return std::array{&event.exchangeSaleConditions, &event.buyer, &event.seller};
+    };
+    const auto text = [](const auto &event) {
+        return std::array{&event.text};
+    };
+    const auto maker = [](const auto &event) {
+        return std::array{&symbolOwner(event).marketMaker};
+    };
+    const auto body = [](const auto &) {
+        return std::array<const NullableText *, 0>{};
+    };
+    secondaryCases<e::PreparedProfile>(e::defaultProfileSchema, {{u"Description", TEXT}, {u"StatusReason", TEXT}},
+                                       [](const auto &event) {
+                                           return std::array{&event.description, &event.statusReason};
+                                       });
+    secondaryCases<e::PreparedTextMessage>(e::defaultTextMessageSchema, {{u"Text", TEXT}}, text);
+    secondaryCases<e::PreparedTextConfiguration>(e::defaultTextConfigurationSchema, {{u"Text", TEXT}}, text);
+    secondaryCases<e::PreparedMessage>(e::defaultMessageSchema, {{u"Message", BYTES}}, body);
+    secondaryCases<e::PreparedConfiguration>(e::defaultConfigurationSchema, {{u"Configuration", BYTES}}, body);
+    const std::initializer_list<FieldCase> saleFields{
+        {u"ExchangeSaleConditions", PACKED}, {u"Buyer", TEXT}, {u"Seller", TEXT}};
+    secondaryCases<e::PreparedTimeAndSale>(e::defaultTimeAndSaleSchema, saleFields, timeSale);
+    secondaryCases<e::PreparedNuamTimeAndSale>(e::defaultNuamTimeAndSaleSchema, saleFields, timeSale);
+    secondaryCases<e::PreparedOptionSale>(e::defaultOptionSaleSchema,
+                                          {{u"ExchangeSaleConditions", PACKED}, {u"OptionSymbol", TEXT}},
+                                          [](const auto &event) {
+                                              return std::array{&event.exchangeSaleConditions, &event.optionSymbol};
+                                          });
+    secondaryCases<e::PreparedOrder>(e::defaultOrderSchema, {{u"MarketMaker", PACKED}}, maker);
+    secondaryCases<e::PreparedOtcMarketsOrder>(e::defaultOtcMarketsOrderSchema, {{u"MarketMaker", PACKED}}, maker);
+    secondaryCases<e::PreparedAnalyticOrder>(e::defaultAnalyticOrderSchema, {{u"MarketMaker", PACKED}}, maker);
+    secondaryCases<e::PreparedSpreadOrder>(e::defaultSpreadOrderSchema, {{u"SpreadSymbol", TEXT}},
+                                           [](const auto &event) {
+                                               return std::array{&event.spreadSymbol};
+                                           });
+    secondaryCases<e::PreparedNuamOrder>(e::defaultNuamOrderSchema,
+                                         {{u"MarketMaker", IGNORED_MAKER},
+                                          {u"ClientOrderId", TEXT},
+                                          {u"CustomerAccount", TEXT},
+                                          {u"CustomerInfo", TEXT},
+                                          {u"ExchangeInfo", TEXT}},
+                                         [](const auto &event) {
+                                             return std::array{&event.marketMaker, &event.clientOrderId,
+                                                               &event.customerAccount, &event.customerInfo,
+                                                               &event.exchangeInfo};
+                                         });
+}
+
+/** Verify a multi-owner group when the final request or any earlier request fails.
+ * @tparam Factory Quote or MarketMaker schema factory.
+ * @param factory Creates the real source schema.
+ * @param kind Derived physical record kind.
+ */
+template <typename Factory> void checkSecondaryDerived(Factory factory, e::DerivedOrderKind kind) {
+    const bool maker = kind == e::DerivedOrderKind::MARKET_MAKER;
+    const auto schema = fixtureSchema(factory, maker ? u"" : u"&Q");
+    const auto prepared = e::PreparedDerivedOrder::prepare(schema, 0, kind, MAPPING_LIMITS);
+    require(prepared.has_value());
+    using Role = e::DerivedOrderRole;
+    constexpr std::array ROLES{Role::BID, Role::ASK, Role::UNITARY_BID, Role::UNITARY_ASK};
+    const auto profile = owned::buildProfile();
+    const bool qualified = profile != owned::Profile::UNKNOWN;
+    const NullableText makerText = maker ? NullableText(std::in_place, 8, u'\xff') : std::nullopt;
+    const auto symbol = longSymbol();
+    ExpectedFields expected;
+
+    for (auto role : ROLES) {
+        static_cast<void>(role);
+        expected.add(owned::textRequest(profile, symbol.size()));
+        expected.add(owned::textRequest(profile, makerText ? makerText->size() : 0));
+    }
+
+    for (bool useViews : {false, true}) {
+        for (std::size_t ordinal = 0; ordinal <= expected.requests.size(); ++ordinal) {
+            FieldInput source{symbol};
+
+            for (const auto &field : schema.records().front().fields) {
+                source.fields.push_back({static_cast<c::SerialFieldType>(field.serialTypeId), 0, {}, {}});
+            }
+
+            if (maker) {
+                source.fields[fieldIndex(schema.records().front(), u"MMID")].raw = -1;
+            }
+
+            source.borrow();
+            Observation sample;
+            sample.failAt = ordinal;
+            active = qualified ? &sample : nullptr;
+            {
+                std::array<std::optional<e::Order>, ROLES.size()> outputs;
+                std::size_t complete = 0;
+                const auto requestsPerOutput = maker ? 2U : 1U;
+
+                for (const auto role : ROLES) {
+                    const auto priorLive = sample.liveBytes;
+                    auto result = useViews
+                                      ? prepared->mapView(source.symbol, {schema.recordContext(0), source.views}, role,
+                                                          {VALUE_LIMIT, VALUE_LIMIT, VALUE_LIMIT}, EVENT_TIME)
+                                      : prepared->map(source.symbol, {schema.recordContext(0), source.fields}, role,
+                                                      {VALUE_LIMIT, VALUE_LIMIT, VALUE_LIMIT}, EVENT_TIME);
+
+                    if (!result) {
+                        require(ordinal && result.error() == e::MappingError::ALLOCATION_FAILURE);
+                        require(sample.requests == ordinal && sample.liveBytes == priorLive);
+                        require(sample.deletes == ordinal - 1 - complete * requestsPerOutput);
+                        require(std::equal(expected.requests.begin(), expected.requests.begin() + ordinal,
+                                           sample.requested.begin()));
+                        break;
+                    }
+
+                    outputs[complete++].emplace(std::move(*result));
+                }
+
+                require(complete == (ordinal ? (ordinal - 1) / requestsPerOutput : ROLES.size()));
+
+                if (qualified && !ordinal) {
+                    checkTrace(sample, expected.requests);
+                }
+
+                source = {};
+
+                for (std::size_t i = 0; i < complete; ++i) {
+                    require(outputs[i]->symbol == symbol && outputs[i]->marketMaker == makerText);
+                    require(outputs[i]->getSourceId() == *prepared->sourceId(ROLES[i]));
+                }
+            }
+            active = nullptr;
+            require(sample.liveBytes == 0 && sample.deletes == sample.requests - (ordinal ? 1 : 0));
+
+            if (qualified && !ordinal) {
+                std::printf("secondary-derived=%s path=%s backings=%zu peak=%zu releases=%zu\n",
+                            maker ? "MarketMaker" : "Quote", useViews ? "mapView" : "map", sample.requests,
+                            sample.peakBytes, sample.deletes);
+            }
+        }
+    }
+}
+
+/** Test the two public value constructors and pure estimates independently of field selection. */
+void checkFieldBoundaries() {
+    const auto profile = owned::buildProfile();
+    const auto maxBytes = std::vector<std::byte>{}.max_size();
+    Observation pure;
+    pure.failAt = 1;
+    active = &pure;
+    require(!owned::textRequest(owned::Profile::UNKNOWN, 0));
+    require(!owned::byteRequest(owned::Profile::UNKNOWN, 0));
+    require(!owned::byteRequest(profile, maxBytes + 1));
+
+    if (profile != owned::Profile::UNKNOWN) {
+        require(owned::byteRequest(profile, maxBytes) == maxBytes);
+    }
+
+    active = nullptr;
+    require(pure.requests == 0);
+
+    for (auto count : {std::size_t{0}, std::size_t{1}, std::size_t{7}, std::size_t{8}}) {
+        std::uint64_t bits = 0;
+
+        for (std::size_t i = 0; i < count; ++i) {
+            bits = (bits << 8) | 0xff;
+        }
+
+        const auto price = owned::textRequest(profile, count);
+        const NullableText expected = count ? NullableText(std::in_place, count, u'\xff') : std::nullopt;
+        Observation sample;
+        active = price ? &sample : nullptr;
+        {
+            const auto value = e::decodeShortString(std::bit_cast<std::int64_t>(bits));
+            checkLive(sample, price);
+            require(value == expected);
+        }
+        active = nullptr;
+        require(!sample.liveBytes && sample.requests == sample.deletes);
+    }
+
+    for (auto count : {0U, 1U, 4095U, 4096U, 4097U}) {
+        const std::vector<std::byte> expected(count, std::byte{0xc5});
+        auto source = expected;
+        const auto price = owned::byteRequest(profile, count);
+        Observation sample;
+        active = price ? &sample : nullptr;
+        {
+            auto value = e::SerializedAttachment::create(c::SerialFieldType::BYTE_ARRAY, source, count);
+            require(value && value->wireKind() == c::SerialFieldType::BYTE_ARRAY);
+            checkLive(sample, price);
+            std::vector<std::byte>{}.swap(source);
+            require(value->bytes() && std::ranges::equal(*value->bytes(), expected));
+        }
+        active = nullptr;
+        require(!sample.liveBytes && sample.requests == sample.deletes);
+
+        if (price && count >= 4095) {
+            std::printf("attachment bytes=%u allocator=%zu raw=%zu releases=%zu\n", count, *price, sample.peakBytes,
+                        sample.deletes);
+        }
+    }
+}
+
 } // namespace
 
 /** @param bytes Raw ordinary allocation request.
@@ -526,7 +1034,10 @@ void *operator new(std::size_t bytes) {
         ++active->requests;
         active->requestBytes = bytes;
 
-        if (active->fail) {
+        require(active->requests <= active->requested.size());
+        active->requested[active->requests - 1] = bytes;
+
+        if (active->failAt == active->requests) {
             throw std::bad_alloc();
         }
     }
@@ -610,6 +1121,11 @@ int main() {
     checkProjection<e::PreparedOptionSale>(e::defaultOptionSaleSchema);
     checkDerived(e::defaultQuoteSchema, e::DerivedOrderKind::QUOTE);
     checkDerived(e::defaultMarketMakerSchema, e::DerivedOrderKind::MARKET_MAKER);
+
+    checkFieldBoundaries();
+    checkSecondaryMappers();
+    checkSecondaryDerived(e::defaultQuoteSchema, e::DerivedOrderKind::QUOTE);
+    checkSecondaryDerived(e::defaultMarketMakerSchema, e::DerivedOrderKind::MARKET_MAKER);
 
     return EXIT_SUCCESS;
 }

@@ -5,6 +5,7 @@
 #include "market_event_symbols.hpp"
 #include "market_maker_mapping.hpp"
 #include "numeric_int_projection.hpp"
+#include "owned_event_fields.hpp"
 #include "qd/events/event_flags.hpp"
 #include "qd/events/market_event_symbols.hpp"
 #include "qd/events/short_string.hpp"
@@ -108,13 +109,8 @@ projectDerivedOrder(std::u16string_view symbol, std::span<const Field> fields,
     }
 
     const auto makerRaw = maker ? static_cast<std::int64_t>(raw(1)) : 0;
-    auto makerBits = static_cast<std::uint64_t>(makerRaw);
-    std::size_t makerUnits = 0;
-
-    while (makerBits) {
-        makerUnits += (makerBits & 0xff) != 0;
-        makerBits >>= 8;
-    }
+    const events::detail::owned_fields::PackedShortString makerText(makerRaw);
+    const auto makerUnits = makerText.size();
 
     if (symbol.size() > limits.symbolUnits || symbol.size() > limits.totalUnits || makerUnits > limits.stringUnits ||
         makerUnits > limits.totalUnits - symbol.size()) {
@@ -168,7 +164,7 @@ projectDerivedOrder(std::u16string_view symbol, std::span<const Field> fields,
 
         result.flags = (static_cast<std::int32_t>(exchange) << 4) |
                        (marketEnumCode(bid ? Side::BUY : Side::SELL) << 2) | marketEnumCode(scope);
-        result.marketMaker = decodeShortString(makerRaw);
+        result.marketMaker = makerText.materialize();
         constexpr auto NAN_VALUE = std::numeric_limits<double>::quiet_NaN();
         result.businessNumericSnapshot = std::array<detail::BusinessNumericSnapshot, 5>{
             {{result.price.raw, detail::projectPresentBusinessDouble(price.type, price.raw)},

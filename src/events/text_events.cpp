@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/text_events.hpp"
 #include "market_event_symbols.hpp"
+#include "owned_event_fields.hpp"
 
 #include "decimal_projection.hpp"
 
@@ -97,9 +98,7 @@ std::expected<Event, MappingError> project(const EventMapping &mapping, std::u16
             result.version = raw(2);
         }
 
-        if (text) {
-            result.text.emplace(*text);
-        }
+        result.text = detail::owned_fields::ownNullableText(text);
 
         return result;
     } catch (const std::bad_alloc &) {
