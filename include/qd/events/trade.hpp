@@ -67,6 +67,8 @@ struct Trade {
 
 /** Immutable complete-shape Trade mapping, retaining no source values or transport. */
 class PreparedTrade {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
     char16_t recordExchange_;
 

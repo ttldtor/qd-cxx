@@ -1,6 +1,7 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/quote.hpp"
+#include "receiver_projection_fields.hpp"
 
 #include "decimal_projection.hpp"
 #include "market_event_symbols.hpp"
@@ -185,12 +186,13 @@ std::int64_t quoteTime(std::int64_t time, std::uint32_t millis) noexcept {
  * @param eventTime Explicit caller metadata milliseconds, independent of business fields.
  * @param recordExchange Syntactic regional record suffix, used for output identity and absent exchange fields.
  * @return Complete owned Quote or resource/allocation error.
+ * @tparam Price Select field pricing or construction after the same validation.
  */
-template <typename Field>
-std::expected<Quote, MappingError> projectQuoteFields(std::u16string_view symbol, std::span<const Field> fields,
-                                                      std::span<const std::optional<std::size_t>> selections,
-                                                      std::size_t symbolUnits, std::int64_t eventTime,
-                                                      char16_t recordExchange) {
+template <bool Price = false, typename Field>
+detail::ProjectionResult<Price, Quote> projectQuoteFields(std::u16string_view symbol, std::span<const Field> fields,
+                                                          std::span<const std::optional<std::size_t>> selections,
+                                                          std::size_t symbolUnits, std::int64_t eventTime,
+                                                          char16_t recordExchange) {
     const auto construction =
         market_symbols::detail::BorrowedMarketSymbolConstruction::forProjection(symbol, recordExchange, symbolUnits);
 
@@ -198,65 +200,70 @@ std::expected<Quote, MappingError> projectQuoteFields(std::u16string_view symbol
         return std::unexpected(MappingError::RESOURCE_LIMIT);
     }
 
-    constexpr unsigned SEQUENCE_BITS = 22;
-    constexpr std::uint32_t SEQUENCE_MASK = (std::uint32_t{1} << SEQUENCE_BITS) - 1;
-    const auto raw = [&](std::size_t selection) -> std::int64_t {
-        if (!selections[selection]) {
-            return 0;
+    if constexpr (Price) {
+        return detail::priceFields(*construction);
+    } else {
+        constexpr unsigned SEQUENCE_BITS = 22;
+        constexpr std::uint32_t SEQUENCE_MASK = (std::uint32_t{1} << SEQUENCE_BITS) - 1;
+        const auto raw = [&](std::size_t selection) -> std::int64_t {
+            if (!selections[selection]) {
+                return 0;
+            }
+
+            const auto &field = fields[*selections[selection]];
+
+            return detail::projectPhysicalInt(field.type, field.raw);
+        };
+        std::array<detail::BusinessNumericSnapshot, 4> businessValues{};
+        const auto decimal = [&](std::size_t selection, std::size_t numericIndex) -> core::WideDecimal {
+            const auto &field = fields[*selections[selection]];
+            const auto raw = field.raw;
+            const auto projected = detail::projectPresentDecimal(field.type, raw);
+            businessValues[numericIndex] = {projected.raw, detail::projectPresentBusinessDouble(field.type, raw)};
+
+            return projected;
+        };
+        const auto time = [&](std::size_t selection) -> std::int64_t {
+            if (!selections[selection]) {
+                return 0;
+            }
+
+            const auto &field = fields[*selections[selection]];
+
+            return field.type == core::SerialFieldType::TIME_MILLIS ? field.raw : field.raw * MILLISECONDS_PER_SECOND;
+        };
+        const auto exchange = [&](std::size_t selection) -> char16_t {
+            return selections[selection]
+                       ? static_cast<char16_t>(static_cast<std::uint64_t>(raw(selection)) & UTF16_UNIT_MASK)
+                       : recordExchange;
+        };
+        // Selection numbers follow the request order above, independently of schema field positions.
+        const auto bidTime = time(0);
+        const auto askTime = time(4);
+        const auto packedSequence = static_cast<std::uint32_t>(raw(8));
+
+        try {
+            Quote result{construction->materialize(),
+                         bidTime,
+                         exchange(1),
+                         decimal(2, 0),
+                         decimal(3, 1),
+                         askTime,
+                         exchange(5),
+                         decimal(6, 2),
+                         decimal(7, 3),
+                         quoteTime(std::max(bidTime, askTime), packedSequence >> SEQUENCE_BITS),
+                         eventTime,
+                         static_cast<std::int32_t>(packedSequence & SEQUENCE_MASK),
+                         static_cast<std::int32_t>(raw(9))};
+            result.businessNumericSnapshot = businessValues;
+
+            return result;
+        } catch (const std::bad_alloc &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
+        } catch (const std::length_error &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
         }
-
-        const auto &field = fields[*selections[selection]];
-
-        return detail::projectPhysicalInt(field.type, field.raw);
-    };
-    std::array<detail::BusinessNumericSnapshot, 4> businessValues{};
-    const auto decimal = [&](std::size_t selection, std::size_t numericIndex) -> core::WideDecimal {
-        const auto &field = fields[*selections[selection]];
-        const auto raw = field.raw;
-        const auto projected = detail::projectPresentDecimal(field.type, raw);
-        businessValues[numericIndex] = {projected.raw, detail::projectPresentBusinessDouble(field.type, raw)};
-
-        return projected;
-    };
-    const auto time = [&](std::size_t selection) -> std::int64_t {
-        if (!selections[selection]) {
-            return 0;
-        }
-
-        const auto &field = fields[*selections[selection]];
-
-        return field.type == core::SerialFieldType::TIME_MILLIS ? field.raw : field.raw * MILLISECONDS_PER_SECOND;
-    };
-    const auto exchange = [&](std::size_t selection) -> char16_t {
-        return selections[selection]
-                   ? static_cast<char16_t>(static_cast<std::uint64_t>(raw(selection)) & UTF16_UNIT_MASK)
-                   : recordExchange;
-    };
-    // Selection numbers follow the request order above, independently of schema field positions.
-    const auto bidTime = time(0);
-    const auto askTime = time(4);
-    const auto packedSequence = static_cast<std::uint32_t>(raw(8));
-    try {
-        Quote result{construction->materialize(),
-                     bidTime,
-                     exchange(1),
-                     decimal(2, 0),
-                     decimal(3, 1),
-                     askTime,
-                     exchange(5),
-                     decimal(6, 2),
-                     decimal(7, 3),
-                     quoteTime(std::max(bidTime, askTime), packedSequence >> SEQUENCE_BITS),
-                     eventTime,
-                     static_cast<std::int32_t>(packedSequence & SEQUENCE_MASK),
-                     static_cast<std::int32_t>(raw(9))};
-        result.businessNumericSnapshot = businessValues;
-
-        return result;
-    } catch (const std::bad_alloc &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
-    } catch (const std::length_error &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
     }
 }
 } // namespace
@@ -272,14 +279,37 @@ std::expected<Quote, MappingError> PreparedQuote::map(std::u16string_view symbol
     return projectQuoteFields(symbol, values.values, mapping_.selections(), symbolUnits, eventTime, recordExchange_);
 }
 
+template <> struct detail::ProjectionFieldAccess::Mapper<PreparedQuote> {
+    /** @copydetails ProjectionFieldAccess::price(const PreparedQuote &, std::u16string_view, BorrowedRecordValueView,
+     * std::size_t, std::int64_t)
+     * @tparam Price Select pricing or ordinary DTO construction.
+     * @return Owning DTO or exact field backing, preserving original mapper refusals.
+     */
+    template <bool Price>
+    static detail::ProjectionResult<Price, Quote> projectView(const PreparedQuote &prepared, std::u16string_view symbol,
+                                                              BorrowedRecordValueView values, std::size_t symbolUnits,
+                                                              std::int64_t eventTime) {
+        const auto validation = prepared.mapping_.validateView(values);
+
+        if (!validation) {
+            return std::unexpected(validation.error());
+        }
+
+        return projectQuoteFields<Price>(symbol, values.values, prepared.mapping_.selections(), symbolUnits, eventTime,
+                                         prepared.recordExchange_);
+    }
+};
+
 std::expected<Quote, MappingError> PreparedQuote::mapView(std::u16string_view symbol, BorrowedRecordValueView values,
                                                           std::size_t symbolUnits, std::int64_t eventTime) const {
-    const auto validation = mapping_.validateView(values);
+    return detail::ProjectionFieldAccess::Mapper<PreparedQuote>::projectView<false>(*this, symbol, std::move(values),
+                                                                                    symbolUnits, eventTime);
+}
 
-    if (!validation) {
-        return std::unexpected(validation.error());
-    }
-
-    return projectQuoteFields(symbol, values.values, mapping_.selections(), symbolUnits, eventTime, recordExchange_);
+detail::ProjectionFieldPrice detail::ProjectionFieldAccess::price(const PreparedQuote &prepared,
+                                                                  std::u16string_view symbol,
+                                                                  BorrowedRecordValueView values,
+                                                                  std::size_t symbolUnits, std::int64_t eventTime) {
+    return Mapper<PreparedQuote>::projectView<true>(prepared, symbol, std::move(values), symbolUnits, eventTime);
 }
 } // namespace org::ttldtor::qdcxx::events

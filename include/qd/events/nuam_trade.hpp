@@ -35,6 +35,8 @@ struct NuamTrade : Trade {
 
 /** Immutable complete-shape NuamTrade field mapping. */
 class PreparedNuamTrade {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
     char16_t recordExchange_;
 

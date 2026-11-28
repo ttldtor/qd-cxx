@@ -99,6 +99,8 @@ struct TimeAndSale {
 
 /** Immutable prepared field mapper, independent of the source schema and payload storage. */
 class PreparedTimeAndSale {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
     std::optional<core::IndexedTimeLayout> indexedTimeLayout_;
     char16_t recordExchange_;

@@ -3,6 +3,7 @@
 #include "decimal_projection.hpp"
 #include "market_event_symbols.hpp"
 #include "qd/events/configuration.hpp"
+#include "receiver_projection_fields.hpp"
 #include <array>
 #include <stdexcept>
 #include <utility>
@@ -16,10 +17,10 @@ constexpr std::array VERSION_TYPES{
     core::SerialFieldType::SEQUENCE,     core::SerialFieldType::DATE,         core::SerialFieldType::LONG,
     core::SerialFieldType::WIDE_DECIMAL, core::SerialFieldType::TIME_MILLIS};
 
-template <class Event, class Field>
-std::expected<Event, MappingError> project(std::u16string_view symbol, std::span<const Field> fields,
-                                           std::span<const std::optional<std::size_t>> selections,
-                                           AttachmentEventLimits limits, std::int64_t time) {
+template <class Event, bool Price = false, class Field>
+detail::ProjectionResult<Price, Event> project(std::u16string_view symbol, std::span<const Field> fields,
+                                               std::span<const std::optional<std::size_t>> selections,
+                                               AttachmentEventLimits limits, std::int64_t time) {
     const auto &payload = fields[*selections[0]];
     const auto bodyBytes = payload.bytes ? payload.bytes->size() : 0;
 
@@ -34,32 +35,38 @@ std::expected<Event, MappingError> project(std::u16string_view symbol, std::span
         view = std::span<const std::byte>(*payload.bytes);
     }
 
-    auto attachment = SerializedAttachment::create(payload.type, view, limits.payloadBytes);
+    const auto primary = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol);
 
-    if (!attachment) {
-        return std::unexpected(attachment.error() == AttachmentError::RESOURCE_LIMIT
-                                   ? MappingError::RESOURCE_LIMIT
-                                   : MappingError::ALLOCATION_FAILURE);
-    }
+    if constexpr (Price) {
+        return detail::priceFields(view, primary);
+    } else {
+        auto attachment = SerializedAttachment::create(payload.type, view, limits.payloadBytes);
 
-    try {
-        Event result;
-        result.symbol = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol).materialize();
-        result.eventTime = time;
-        result.attachment = std::move(*attachment);
-
-        if constexpr (std::is_same_v<Event, Configuration>) {
-            if (selections[1]) {
-                const auto &version = fields[*selections[1]];
-                result.version = detail::projectPhysicalInt(version.type, version.raw);
-            }
+        if (!attachment) {
+            return std::unexpected(attachment.error() == AttachmentError::RESOURCE_LIMIT
+                                       ? MappingError::RESOURCE_LIMIT
+                                       : MappingError::ALLOCATION_FAILURE);
         }
 
-        return result;
-    } catch (const std::bad_alloc &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
-    } catch (const std::length_error &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
+        try {
+            Event result;
+            result.symbol = primary.materialize();
+            result.eventTime = time;
+            result.attachment = std::move(*attachment);
+
+            if constexpr (std::is_same_v<Event, Configuration>) {
+                if (selections[1]) {
+                    const auto &version = fields[*selections[1]];
+                    result.version = detail::projectPhysicalInt(version.type, version.raw);
+                }
+            }
+
+            return result;
+        } catch (const std::bad_alloc &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
+        } catch (const std::length_error &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
+        }
     }
 }
 
@@ -175,17 +182,40 @@ std::expected<Message, MappingError> PreparedMessage::map(std::u16string_view sy
     return project<Message>(symbol, values.values, mapping_.selections(), limits, eventTime);
 }
 
+template <> struct detail::ProjectionFieldAccess::Mapper<PreparedMessage> {
+    /** @copydetails ProjectionFieldAccess::price(const PreparedMessage &, std::u16string_view, BorrowedRecordValueView,
+     * AttachmentEventLimits, std::int64_t)
+     * @tparam Price Select pricing or ordinary DTO construction.
+     * @return Owning DTO or exact field backing, preserving original mapper refusals.
+     */
+    template <bool Price>
+    static detail::ProjectionResult<Price, Message>
+    projectView(const PreparedMessage &prepared, std::u16string_view symbol, BorrowedRecordValueView values,
+                AttachmentEventLimits limits, std::int64_t eventTime) {
+        const auto valid = prepared.mapping_.validateView(values);
+
+        if (!valid) {
+            return std::unexpected(valid.error());
+        }
+
+        return project<Message, Price>(symbol, values.values, prepared.mapping_.selections(), limits, eventTime);
+    }
+};
+
 std::expected<Message, MappingError> PreparedMessage::mapView(std::u16string_view symbol,
                                                               BorrowedRecordValueView values,
                                                               AttachmentEventLimits limits,
                                                               std::int64_t eventTime) const {
-    const auto valid = mapping_.validateView(values);
+    return detail::ProjectionFieldAccess::Mapper<PreparedMessage>::projectView<false>(*this, symbol, std::move(values),
+                                                                                      limits, eventTime);
+}
 
-    if (!valid) {
-        return std::unexpected(valid.error());
-    }
-
-    return project<Message>(symbol, values.values, mapping_.selections(), limits, eventTime);
+detail::ProjectionFieldPrice detail::ProjectionFieldAccess::price(const PreparedMessage &prepared,
+                                                                  std::u16string_view symbol,
+                                                                  BorrowedRecordValueView values,
+                                                                  AttachmentEventLimits limits,
+                                                                  std::int64_t eventTime) {
+    return Mapper<PreparedMessage>::projectView<true>(prepared, symbol, std::move(values), limits, eventTime);
 }
 
 std::expected<Configuration, MappingError> PreparedConfiguration::map(std::u16string_view symbol,
@@ -201,16 +231,39 @@ std::expected<Configuration, MappingError> PreparedConfiguration::map(std::u16st
     return project<Configuration>(symbol, values.values, mapping_.selections(), limits, eventTime);
 }
 
+template <> struct detail::ProjectionFieldAccess::Mapper<PreparedConfiguration> {
+    /** @copydetails ProjectionFieldAccess::price(const PreparedConfiguration &, std::u16string_view,
+     * BorrowedRecordValueView, AttachmentEventLimits, std::int64_t)
+     * @tparam Price Select pricing or ordinary DTO construction.
+     * @return Owning DTO or exact field backing, preserving original mapper refusals.
+     */
+    template <bool Price>
+    static detail::ProjectionResult<Price, Configuration>
+    projectView(const PreparedConfiguration &prepared, std::u16string_view symbol, BorrowedRecordValueView values,
+                AttachmentEventLimits limits, std::int64_t eventTime) {
+        const auto valid = prepared.mapping_.validateView(values);
+
+        if (!valid) {
+            return std::unexpected(valid.error());
+        }
+
+        return project<Configuration, Price>(symbol, values.values, prepared.mapping_.selections(), limits, eventTime);
+    }
+};
+
 std::expected<Configuration, MappingError> PreparedConfiguration::mapView(std::u16string_view symbol,
                                                                           BorrowedRecordValueView values,
                                                                           AttachmentEventLimits limits,
                                                                           std::int64_t eventTime) const {
-    const auto valid = mapping_.validateView(values);
+    return detail::ProjectionFieldAccess::Mapper<PreparedConfiguration>::projectView<false>(
+        *this, symbol, std::move(values), limits, eventTime);
+}
 
-    if (!valid) {
-        return std::unexpected(valid.error());
-    }
-
-    return project<Configuration>(symbol, values.values, mapping_.selections(), limits, eventTime);
+detail::ProjectionFieldPrice detail::ProjectionFieldAccess::price(const PreparedConfiguration &prepared,
+                                                                  std::u16string_view symbol,
+                                                                  BorrowedRecordValueView values,
+                                                                  AttachmentEventLimits limits,
+                                                                  std::int64_t eventTime) {
+    return Mapper<PreparedConfiguration>::projectView<true>(prepared, symbol, std::move(values), limits, eventTime);
 }
 } // namespace org::ttldtor::qdcxx::events

@@ -122,6 +122,8 @@ struct NuamOrder : Order {
 
 /** Immutable Nuam order mapping with explicit indexed source identity. */
 class PreparedNuamOrder {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
     std::int32_t sourceId_;
     PreparedNuamOrder(EventMapping mapping, std::int32_t sourceId) noexcept;

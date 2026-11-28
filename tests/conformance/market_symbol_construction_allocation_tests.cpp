@@ -3,9 +3,11 @@
 // Standalone CTest executable; no input or files. A failed observation prints its source line and exits nonzero.
 #include "../../src/events/market_event_symbols.hpp"
 #include "../../src/events/owned_event_fields.hpp"
+#include "../../src/events/receiver_projection_fields.hpp"
 #include "qd/events/analytic_order.hpp"
 #include "qd/events/configuration.hpp"
 #include "qd/events/derived_order.hpp"
+#include "qd/events/event_flags.hpp"
 #include "qd/events/greeks.hpp"
 #include "qd/events/market_maker.hpp"
 #include "qd/events/message.hpp"
@@ -53,6 +55,7 @@ namespace e = org::ttldtor::qdcxx::events;
 namespace d = e::market_symbols::detail;
 namespace owned = e::detail::owned_fields;
 using Plan = d::BorrowedMarketSymbolConstruction;
+using Price = e::detail::ProjectionFieldAccess;
 
 /** Exit at the failed check without allocating through the observer.
  * @param condition Result of the invariant under test.
@@ -118,6 +121,42 @@ std::size_t rawRequest(std::size_t raw) {
 #endif
 
     return raw;
+}
+
+/** @tparam Compute Synchronous real price operation.
+ * @param compute Validates and prices while the first allocation is armed to fail.
+ * @return The mapper price or structured refusal, with zero allocation attempts.
+ */
+template <class Compute> e::detail::ProjectionFieldPrice noAllocationPrice(Compute compute) {
+    Observation observation;
+    observation.failAt = 1;
+    const auto previous = std::exchange(active, &observation);
+    const auto price = compute();
+    active = previous;
+    require(observation.requests == 0);
+
+    return price;
+}
+
+/** @param price Actual mapper field price.
+ * @param expected Element bytes independently compared with raw live backing, or unknown ABI.
+ */
+void checkFieldPrice(const e::detail::ProjectionFieldPrice &price, std::optional<std::size_t> expected) {
+    if (expected) {
+        require(price && *price == *expected);
+    } else {
+        require(!price && price.error() == e::detail::ProjectionFieldFailure{
+                                               e::detail::ProjectionPricingError::UNSUPPORTED_PROFILE});
+    }
+}
+
+/** @param mapped Ordinary complete mapper result.
+ * @param price Corresponding field price using the same borrowed input.
+ * @param error Expected first mapping refusal, independent of allocator geometry.
+ */
+void checkMappingFailure(const auto &mapped, const e::detail::ProjectionFieldPrice &price, e::MappingError error) {
+    require(!mapped && mapped.error() == error);
+    require(!price && price.error() == e::detail::ProjectionFieldFailure{error});
 }
 
 /** Check the peak, request count and raw size before destruction of the DTO.
@@ -427,6 +466,50 @@ void checkProjection(Factory factory, std::u16string_view suffix = {}, char16_t 
     require(prepared.has_value());
     const auto fields = fixtureFields(schema);
     const e::BorrowedRecordValueView values{schema.recordContext(0), fields};
+    const auto limits = [&](std::size_t maximum) {
+        if constexpr (std::is_same_v<Prepared, e::PreparedMessage> ||
+                      std::is_same_v<Prepared, e::PreparedConfiguration>) {
+            return e::AttachmentEventLimits{maximum, maximum, maximum};
+        } else if constexpr (requires { prepared->mapView(SHORT_SYMBOL, values, VALUE_LIMIT, EVENT_TIME); }) {
+            return maximum;
+        } else {
+            return e::EventValueLimits{maximum, maximum, maximum};
+        }
+    };
+    const auto failure = [&](e::BorrowedRecordValueView invalid, e::MappingError error) {
+        const auto price = noAllocationPrice([&] {
+            return Price::price(*prepared, SHORT_SYMBOL, invalid, limits(0), EVENT_TIME);
+        });
+        checkMappingFailure(prepared->mapView(SHORT_SYMBOL, invalid, limits(0), EVENT_TIME), price, error);
+    };
+    failure({{}, {}}, e::MappingError::WRONG_CONTEXT);
+    failure({schema.recordContext(0), {}}, e::MappingError::INVALID_VALUES);
+    failure(values, e::MappingError::RESOURCE_LIMIT);
+
+    if constexpr (requires { prepared->mapView(SHORT_SYMBOL, values, limits(VALUE_LIMIT), EVENT_TIME, 0, 0); }) {
+        const auto flags = e::indexed_event_flags::REMOVE_EVENT;
+        const auto remove = [&](e::BorrowedRecordValueView data, std::int32_t actualFlags, std::int64_t time,
+                                std::optional<e::MappingError> error) {
+            const auto price = noAllocationPrice([&] {
+                return Price::price(*prepared, SHORT_SYMBOL, data, limits(VALUE_LIMIT), EVENT_TIME, actualFlags, time);
+            });
+            const auto mapped =
+                prepared->mapView(SHORT_SYMBOL, data, limits(VALUE_LIMIT), EVENT_TIME, actualFlags, time);
+
+            if (error) {
+                checkMappingFailure(mapped, price, *error);
+            } else {
+                const auto primary = exchange ? Plan::regional(SHORT_SYMBOL, exchange) : Plan::literal(SHORT_SYMBOL);
+                require(mapped.has_value());
+                checkFieldPrice(price, primary.allocatorRequest());
+            }
+        };
+        remove({{}, {}}, 0, 0, e::MappingError::INVALID_INPUT);
+        remove({{}, {}}, flags, 0, e::MappingError::WRONG_CONTEXT);
+        remove(values, flags, 1, e::MappingError::INVALID_VALUES);
+        remove(values, flags, 0, {});
+    }
+
     const auto project = [&](std::u16string_view input) {
         if constexpr (requires { prepared->mapView(input, values, VALUE_LIMIT, EVENT_TIME); }) {
             return prepared->mapView(input, values, VALUE_LIMIT, EVENT_TIME);
@@ -446,6 +529,11 @@ void checkProjection(Factory factory, std::u16string_view suffix = {}, char16_t 
     const auto shortExpected = exchange ? u"A#B&Q{k}" : SHORT_SYMBOL;
     const auto assess = [&](std::u16string_view input, std::u16string_view expected) {
         const auto plan = exchange ? Plan::regional(input, exchange) : Plan::literal(input);
+
+        const auto price = noAllocationPrice([&] {
+            return Price::price(*prepared, input, values, limits(VALUE_LIMIT), EVENT_TIME);
+        });
+        checkFieldPrice(price, plan.allocatorRequest());
 
         return checkProjectedSymbol(project, inspect, input, expected, plan.allocatorRequest());
     };
@@ -492,6 +580,41 @@ template <typename Factory> void checkDerived(Factory factory, e::DerivedOrderKi
     const auto project = [&](std::u16string_view symbol, Role role) {
         return prepared->mapView(symbol, values, role, {VALUE_LIMIT, VALUE_LIMIT, VALUE_LIMIT}, EVENT_TIME);
     };
+    const e::EventValueLimits limits{VALUE_LIMIT, VALUE_LIMIT, VALUE_LIMIT};
+    const auto checkDerivedRow = [&](e::BorrowedRecordValueView data, Role role, e::EventValueLimits bounds,
+                                     std::int32_t flags, std::optional<std::int64_t> rawTime,
+                                     std::optional<e::MappingError> error) {
+        const auto price = noAllocationPrice([&] {
+            return Price::price(*prepared, SHORT_SYMBOL, data, role, bounds, EVENT_TIME, flags, rawTime);
+        });
+        const auto mapped = prepared->mapView(SHORT_SYMBOL, data, role, bounds, EVENT_TIME, flags, rawTime);
+
+        if (error) {
+            checkMappingFailure(mapped, price, *error);
+        } else {
+            require(mapped.has_value());
+            checkFieldPrice(price, Plan::literal(SHORT_SYMBOL).allocatorRequest());
+        }
+    };
+    checkDerivedRow({{}, {}}, static_cast<Role>(-1), {}, 0, 0, e::MappingError::INVALID_INPUT);
+    checkDerivedRow({{}, {}}, Role::BID, {}, 0, {}, e::MappingError::WRONG_CONTEXT);
+    checkDerivedRow({schema.recordContext(0), {}}, Role::ASK, {}, 0, {}, e::MappingError::INVALID_VALUES);
+    checkDerivedRow(values, Role::BID, {}, 0, {}, e::MappingError::RESOURCE_LIMIT);
+    checkDerivedRow(values, Role::BID, limits, 0, 0, e::MappingError::INVALID_INPUT);
+    const auto remove = e::indexed_event_flags::REMOVE_EVENT;
+
+    if (quote) {
+        checkDerivedRow(values, Role::BID, limits, remove, 0, e::MappingError::INVALID_INPUT);
+    } else {
+        checkDerivedRow(values, Role::BID, limits, remove, 0, {});
+        checkDerivedRow(values, Role::BID, limits, remove, 1, e::MappingError::INVALID_VALUES);
+        auto invalidExchange = fields;
+        const auto layout = std::get<c::IndexedTimePairInt32>(*schema.records().front().indexedTimeLayout);
+        invalidExchange[layout.firstField].raw = 128;
+        checkDerivedRow({schema.recordContext(0), invalidExchange}, Role::BID, {}, 0, {},
+                        e::MappingError::INVALID_VALUES);
+    }
+
     const auto inspect = [&](const e::Order &order, std::size_t i) {
         const auto index = (static_cast<std::uint64_t>(sources[i]) << 48) |
                            (static_cast<std::uint64_t>(quote ? u'Q' : 0) << 32) |
@@ -560,11 +683,13 @@ struct ExpectedFields {
     std::vector<NullableText> texts;
     std::optional<std::vector<std::byte>> bytes;
     std::vector<std::size_t> requests;
+    std::size_t allocatorBytes = 0;
     std::u16string symbol = longSymbol();
 
     /** @param elementBytes Allocator request; unqualified profiles only check the semantic result. */
     void add(std::optional<std::size_t> elementBytes) {
         if (elementBytes && *elementBytes) {
+            allocatorBytes += *elementBytes;
             requests.push_back(rawRequest(*elementBytes));
         }
     }
@@ -774,6 +899,17 @@ void secondaryCases(Factory factory, std::initializer_list<FieldCase> cases, Get
         }
     }
 
+    // Move real property positions while leaving the two retained physical time slots intact.
+    if (record.fields.size() > 3) {
+        std::reverse(record.fields.begin() + 2, record.fields.end());
+
+        for (auto &lookup : record.lookups) {
+            if (lookup.fieldId >= 2) {
+                lookup.fieldId = record.fields.size() + 1 - lookup.fieldId;
+            }
+        }
+    }
+
     auto complete = c::LocalSchema::create(std::span(&record, 1), SCHEMA_LIMITS, schema.profile());
     require(complete.has_value());
     schema = std::move(*complete);
@@ -784,6 +920,15 @@ void secondaryCases(Factory factory, std::initializer_list<FieldCase> cases, Get
         for (bool useViews : {false, true}) {
             ExpectedFields expected;
             auto input = fieldInput(schema.records().front(), cases, state, expected);
+            auto pricedInput = input;
+            pricedInput.borrow();
+            const auto price = noAllocationPrice([&] {
+                return Price::price(*prepared, pricedInput.symbol, {schema.recordContext(0), pricedInput.views},
+                                    {VALUE_LIMIT, VALUE_LIMIT, TOTAL_LIMIT}, EVENT_TIME);
+            });
+            checkFieldPrice(price, owned::buildProfile() == owned::Profile::UNKNOWN
+                                       ? std::nullopt
+                                       : std::optional(expected.allocatorBytes));
             const auto map = [&](const FieldInput &source, std::size_t secondaryLimit) {
                 if (useViews) {
                     return prepared->mapView(source.symbol, {schema.recordContext(0), source.views},
@@ -803,7 +948,12 @@ void secondaryCases(Factory factory, std::initializer_list<FieldCase> cases, Get
                 active = owned::buildProfile() == owned::Profile::UNKNOWN ? nullptr : &meter;
                 const auto refused = map(denied, 0);
                 active = nullptr;
-                require(!refused && refused.error() == e::MappingError::RESOURCE_LIMIT && meter.requests == 0);
+                const auto deniedPrice = noAllocationPrice([&] {
+                    return Price::price(*prepared, denied.symbol, {schema.recordContext(0), denied.views},
+                                        {VALUE_LIMIT, 0, TOTAL_LIMIT}, EVENT_TIME);
+                });
+                checkMappingFailure(refused, deniedPrice, e::MappingError::RESOURCE_LIMIT);
+                require(meter.requests == 0);
             }
 
             const auto project = [&](const FieldInput &source) {
@@ -813,8 +963,8 @@ void secondaryCases(Factory factory, std::initializer_list<FieldCase> cases, Get
 
             if (state == InputState::LONG && !expected.requests.empty()) {
                 const auto name = fixtureName(record.name);
-                std::printf("secondary=%s path=%s backings=%zu raw-peak=%zu\n", name.c_str(),
-                            useViews ? "mapView" : "map", expected.requests.size(), peak);
+                std::printf("secondary=%s path=%s backings=%zu allocator=%zu raw-peak=%zu\n", name.c_str(),
+                            useViews ? "mapView" : "map", expected.requests.size(), expected.allocatorBytes, peak);
             }
         }
     }
@@ -909,6 +1059,16 @@ template <typename Factory> void checkSecondaryDerived(Factory factory, e::Deriv
             }
 
             source.borrow();
+
+            for (const auto role : ROLES) {
+                const auto price = noAllocationPrice([&] {
+                    return Price::price(*prepared, source.symbol, {schema.recordContext(0), source.views}, role,
+                                        {VALUE_LIMIT, VALUE_LIMIT, VALUE_LIMIT}, EVENT_TIME);
+                });
+                checkFieldPrice(price,
+                                qualified ? std::optional(expected.allocatorBytes / ROLES.size()) : std::nullopt);
+            }
+
             Observation sample;
             sample.failAt = ordinal;
             active = qualified ? &sample : nullptr;
@@ -964,6 +1124,15 @@ template <typename Factory> void checkSecondaryDerived(Factory factory, e::Deriv
 
 /** Test the two public value constructors and pure estimates independently of field selection. */
 void checkFieldBoundaries() {
+    constexpr auto max = std::numeric_limits<std::size_t>::max();
+    require(e::detail::addFieldRequest(max - 1, 1) == max);
+
+    for (const auto request : {std::optional<std::size_t>(1), std::optional<std::size_t>()}) {
+        const auto overflow = e::detail::addFieldRequest(max, request);
+        require(!overflow && overflow.error() ==
+                                 e::detail::ProjectionFieldFailure{e::detail::ProjectionPricingError::SIZE_OVERFLOW});
+    }
+
     const auto profile = owned::buildProfile();
     const auto maxBytes = std::vector<std::byte>{}.max_size();
     Observation pure;

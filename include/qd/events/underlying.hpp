@@ -62,6 +62,8 @@ struct Underlying {
 
 /** Immutable complete-field Underlying mapping, independent of caller storage. */
 class PreparedUnderlying {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
     std::optional<core::IndexedTimeLayout> indexedTimeLayout_;
 

@@ -52,6 +52,8 @@ defaultTextConfigurationSchema(core::SchemaLimits limits);
 
 /** Immutable complete-shape TextMessage mapper. */
 class PreparedTextMessage {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
     explicit PreparedTextMessage(EventMapping mapping);
 
@@ -90,6 +92,8 @@ class PreparedTextMessage {
 
 /** Immutable complete-shape TextConfiguration mapper. */
 class PreparedTextConfiguration {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
     explicit PreparedTextConfiguration(EventMapping mapping);
 

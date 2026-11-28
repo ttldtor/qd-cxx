@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/series.hpp"
 #include "market_event_symbols.hpp"
+#include "receiver_projection_fields.hpp"
 
 #include "decimal_projection.hpp"
 #include "qd/events/time_helpers.hpp"
@@ -51,61 +52,68 @@ constexpr std::array<bool, KEYS.size()> REQUIRED{false, false, false, true,  tru
  * @param eventTime Independent FIELD milliseconds.
  * @param eventFlags Raw indexed delivery flags.
  * @return Independent owning value or resource/allocation refusal.
+ * @tparam Price Select field pricing or construction after the same validation.
  */
-template <typename Field>
-std::expected<Series, MappingError> projectSeries(std::u16string_view symbol, std::span<const Field> fields,
-                                                  std::span<const std::optional<std::size_t>> selections,
-                                                  std::size_t symbolUnits, std::int64_t eventTime,
-                                                  std::int32_t eventFlags) {
+template <bool Price = false, typename Field>
+detail::ProjectionResult<Price, Series> projectSeries(std::u16string_view symbol, std::span<const Field> fields,
+                                                      std::span<const std::optional<std::size_t>> selections,
+                                                      std::size_t symbolUnits, std::int64_t eventTime,
+                                                      std::int32_t eventFlags) {
     if (symbol.size() > symbolUnits) {
         return std::unexpected(MappingError::RESOURCE_LIMIT);
     }
 
-    const auto raw = [&](SeriesField field) -> std::int32_t {
-        const auto selected = selections[fieldIndex(field)];
+    const auto primary = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol);
 
-        if (!selected) {
-            return 0;
-        }
-
-        const auto &value = fields[*selected];
-
-        return detail::projectPhysicalInt(value.type, value.raw);
-    };
-
-    try {
-        Series result;
-        result.symbol = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol).materialize();
-        result.eventTime = eventTime;
-        result.eventFlags = eventFlags;
-        result.index = raw(SeriesField::INDEX);
-        const auto seconds = static_cast<std::uint32_t>(raw(SeriesField::TIME));
-        const auto sequence = static_cast<std::uint32_t>(raw(SeriesField::SEQUENCE));
-        result.timeSequence = std::bit_cast<std::int64_t>((std::uint64_t{seconds} << 32) | sequence);
-        result.expiration = raw(SeriesField::EXPIRATION);
-        const std::array targets{&result.volatility,   &result.callVolume, &result.putVolume, &result.putCallRatio,
-                                 &result.forwardPrice, &result.dividend,   &result.interest};
-        std::array<detail::BusinessNumericSnapshot, targets.size()> snapshots{};
-
-        for (std::size_t index = 0; index < targets.size(); ++index) {
-            const auto selected = selections[NUMERIC_START + index];
+    if constexpr (Price) {
+        return detail::priceFields(primary);
+    } else {
+        const auto raw = [&](SeriesField field) -> std::int32_t {
+            const auto selected = selections[fieldIndex(field)];
 
             if (!selected) {
-                continue;
+                return 0;
             }
 
             const auto &value = fields[*selected];
-            *targets[index] = detail::projectPresentDecimal(value.type, value.raw);
-            snapshots[index] = {targets[index]->raw, detail::projectPresentBusinessDouble(value.type, value.raw)};
+
+            return detail::projectPhysicalInt(value.type, value.raw);
+        };
+
+        try {
+            Series result;
+            result.symbol = primary.materialize();
+            result.eventTime = eventTime;
+            result.eventFlags = eventFlags;
+            result.index = raw(SeriesField::INDEX);
+            const auto seconds = static_cast<std::uint32_t>(raw(SeriesField::TIME));
+            const auto sequence = static_cast<std::uint32_t>(raw(SeriesField::SEQUENCE));
+            result.timeSequence = std::bit_cast<std::int64_t>((std::uint64_t{seconds} << 32) | sequence);
+            result.expiration = raw(SeriesField::EXPIRATION);
+            const std::array targets{&result.volatility,   &result.callVolume, &result.putVolume, &result.putCallRatio,
+                                     &result.forwardPrice, &result.dividend,   &result.interest};
+            std::array<detail::BusinessNumericSnapshot, targets.size()> snapshots{};
+
+            for (std::size_t index = 0; index < targets.size(); ++index) {
+                const auto selected = selections[NUMERIC_START + index];
+
+                if (!selected) {
+                    continue;
+                }
+
+                const auto &value = fields[*selected];
+                *targets[index] = detail::projectPresentDecimal(value.type, value.raw);
+                snapshots[index] = {targets[index]->raw, detail::projectPresentBusinessDouble(value.type, value.raw)};
+            }
+
+            result.businessNumericSnapshot = snapshots;
+
+            return result;
+        } catch (const std::bad_alloc &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
+        } catch (const std::length_error &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
         }
-
-        result.businessNumericSnapshot = snapshots;
-
-        return result;
-    } catch (const std::bad_alloc &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
-    } catch (const std::length_error &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
     }
 }
 } // namespace
@@ -240,13 +248,38 @@ std::expected<Series, MappingError> PreparedSeries::map(std::u16string_view symb
     return projectSeries(symbol, values.values, mapping_.selections(), symbolUnits, eventTime, eventFlags);
 }
 
+template <> struct detail::ProjectionFieldAccess::Mapper<PreparedSeries> {
+    /** @copydetails ProjectionFieldAccess::price(const PreparedSeries &, std::u16string_view, BorrowedRecordValueView,
+     * std::size_t, std::int64_t, std::int32_t)
+     * @tparam Price Select pricing or ordinary DTO construction.
+     * @return Owning DTO or exact field backing, preserving original mapper refusals.
+     */
+    template <bool Price>
+    static detail::ProjectionResult<Price, Series>
+    projectView(const PreparedSeries &prepared, std::u16string_view symbol, BorrowedRecordValueView values,
+                std::size_t symbolUnits, std::int64_t eventTime, std::int32_t eventFlags) {
+        if (const auto valid = prepared.mapping_.validateView(values); !valid) {
+            return std::unexpected(valid.error());
+        }
+
+        return projectSeries<Price>(symbol, values.values, prepared.mapping_.selections(), symbolUnits, eventTime,
+                                    eventFlags);
+    }
+};
+
 std::expected<Series, MappingError> PreparedSeries::mapView(std::u16string_view symbol, BorrowedRecordValueView values,
                                                             std::size_t symbolUnits, std::int64_t eventTime,
                                                             std::int32_t eventFlags) const {
-    if (const auto valid = mapping_.validateView(values); !valid) {
-        return std::unexpected(valid.error());
-    }
+    return detail::ProjectionFieldAccess::Mapper<PreparedSeries>::projectView<false>(
+        *this, symbol, std::move(values), symbolUnits, eventTime, eventFlags);
+}
 
-    return projectSeries(symbol, values.values, mapping_.selections(), symbolUnits, eventTime, eventFlags);
+detail::ProjectionFieldPrice detail::ProjectionFieldAccess::price(const PreparedSeries &prepared,
+                                                                  std::u16string_view symbol,
+                                                                  BorrowedRecordValueView values,
+                                                                  std::size_t symbolUnits, std::int64_t eventTime,
+                                                                  std::int32_t eventFlags) {
+    return Mapper<PreparedSeries>::projectView<true>(prepared, symbol, std::move(values), symbolUnits, eventTime,
+                                                     eventFlags);
 }
 } // namespace org::ttldtor::qdcxx::events

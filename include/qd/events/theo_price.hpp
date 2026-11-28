@@ -60,6 +60,8 @@ struct TheoPrice {
 
 /** Immutable complete-field TheoPrice mapping, independent of caller storage. */
 class PreparedTheoPrice {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
     std::optional<core::IndexedTimeLayout> indexedTimeLayout_;
 

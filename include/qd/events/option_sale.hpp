@@ -100,6 +100,8 @@ struct OptionSale {
 
 /** Immutable complete-field OptionSale mapping, independent of caller storage. */
 class PreparedOptionSale {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
     std::optional<core::IndexedTimeLayout> indexedTimeLayout_;
 

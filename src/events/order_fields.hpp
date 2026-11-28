@@ -8,6 +8,7 @@
 #include "owned_event_fields.hpp"
 #include "qd/events/order.hpp"
 #include "qd/events/short_string.hpp"
+#include "receiver_projection_fields.hpp"
 #include <algorithm>
 #include <bit>
 #include <new>
@@ -61,12 +62,13 @@ inline constexpr std::array NUMERIC_SELECTIONS{OrderField::PRICE, OrderField::SI
  * @param eventTime Independent FIELD milliseconds.
  * @param eventFlags Actual indexed delivery flags.
  * @return Complete owning event or atomic resource/allocation refusal.
+ * @tparam Price Select field pricing or construction after the same validation.
  */
-template <class Field>
-std::expected<Order, MappingError> projectOrder(std::u16string_view symbol, std::span<const Field> fields,
-                                                std::span<const std::optional<std::size_t>> selected,
-                                                std::int32_t sourceId, EventValueLimits limits, std::int64_t eventTime,
-                                                std::int32_t eventFlags) {
+template <bool Price = false, class Field>
+detail::ProjectionResult<Price, Order> projectOrder(std::u16string_view symbol, std::span<const Field> fields,
+                                                    std::span<const std::optional<std::size_t>> selected,
+                                                    std::int32_t sourceId, EventValueLimits limits,
+                                                    std::int64_t eventTime, std::int32_t eventFlags) {
     const auto raw = [&](OrderField field) {
         const auto i = fieldIndex(field);
 
@@ -86,51 +88,57 @@ std::expected<Order, MappingError> projectOrder(std::u16string_view symbol, std:
         return std::unexpected(MappingError::RESOURCE_LIMIT);
     }
 
-    try {
-        Order result;
-        result.symbol = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol).materialize();
-        result.eventTime = eventTime;
-        result.eventFlags = eventFlags;
-        result.index =
-            std::bit_cast<std::int64_t>((static_cast<std::uint64_t>(static_cast<std::uint32_t>(sourceId)) << 32) |
-                                        static_cast<std::uint32_t>(raw(OrderField::INDEX)));
-        result.timeSequence = std::bit_cast<std::int64_t>(
-            (static_cast<std::uint64_t>(static_cast<std::uint32_t>(raw(OrderField::TIME))) << 32) |
-            static_cast<std::uint32_t>(raw(OrderField::SEQUENCE)));
-        result.timeNanoPart = raw(OrderField::TIME_NANO_PART);
-        result.actionTime = full(OrderField::ACTION_TIME);
-        result.orderId = full(OrderField::ORDER_ID);
-        result.auxOrderId = full(OrderField::AUX_ORDER_ID);
-        result.flags = raw(OrderField::FLAGS);
-        result.tradeId = full(OrderField::TRADE_ID);
-        result.marketMaker = makerText.materialize();
+    const auto primary = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol);
 
-        if (selected[fieldIndex(OrderField::COUNT)]) {
-            const auto &f = fields[*selected[fieldIndex(OrderField::COUNT)]];
-            result.count = detail::projectPresentInt(f.type, f.raw);
-        }
+    if constexpr (Price) {
+        return detail::priceFields(primary, makerText);
+    } else {
+        try {
+            Order result;
+            result.symbol = primary.materialize();
+            result.eventTime = eventTime;
+            result.eventFlags = eventFlags;
+            result.index =
+                std::bit_cast<std::int64_t>((static_cast<std::uint64_t>(static_cast<std::uint32_t>(sourceId)) << 32) |
+                                            static_cast<std::uint32_t>(raw(OrderField::INDEX)));
+            result.timeSequence = std::bit_cast<std::int64_t>(
+                (static_cast<std::uint64_t>(static_cast<std::uint32_t>(raw(OrderField::TIME))) << 32) |
+                static_cast<std::uint32_t>(raw(OrderField::SEQUENCE)));
+            result.timeNanoPart = raw(OrderField::TIME_NANO_PART);
+            result.actionTime = full(OrderField::ACTION_TIME);
+            result.orderId = full(OrderField::ORDER_ID);
+            result.auxOrderId = full(OrderField::AUX_ORDER_ID);
+            result.flags = raw(OrderField::FLAGS);
+            result.tradeId = full(OrderField::TRADE_ID);
+            result.marketMaker = makerText.materialize();
 
-        std::array<detail::BusinessNumericSnapshot, 5> snapshots{};
-        const std::array targets{&result.price, &result.size, &result.executedSize, &result.tradePrice,
-                                 &result.tradeSize};
-
-        for (std::size_t i = 0; i < targets.size(); ++i) {
-            if (!selected[fieldIndex(NUMERIC_SELECTIONS[i])]) {
-                continue;
+            if (selected[fieldIndex(OrderField::COUNT)]) {
+                const auto &f = fields[*selected[fieldIndex(OrderField::COUNT)]];
+                result.count = detail::projectPresentInt(f.type, f.raw);
             }
 
-            const auto &f = fields[*selected[fieldIndex(NUMERIC_SELECTIONS[i])]];
-            *targets[i] = detail::projectPresentDecimal(f.type, f.raw);
-            snapshots[i] = {targets[i]->raw, detail::projectPresentBusinessDouble(f.type, f.raw)};
+            std::array<detail::BusinessNumericSnapshot, 5> snapshots{};
+            const std::array targets{&result.price, &result.size, &result.executedSize, &result.tradePrice,
+                                     &result.tradeSize};
+
+            for (std::size_t i = 0; i < targets.size(); ++i) {
+                if (!selected[fieldIndex(NUMERIC_SELECTIONS[i])]) {
+                    continue;
+                }
+
+                const auto &f = fields[*selected[fieldIndex(NUMERIC_SELECTIONS[i])]];
+                *targets[i] = detail::projectPresentDecimal(f.type, f.raw);
+                snapshots[i] = {targets[i]->raw, detail::projectPresentBusinessDouble(f.type, f.raw)};
+            }
+
+            result.businessNumericSnapshot = snapshots;
+
+            return result;
+        } catch (const std::bad_alloc &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
+        } catch (const std::length_error &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
         }
-
-        result.businessNumericSnapshot = snapshots;
-
-        return result;
-    } catch (const std::bad_alloc &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
-    } catch (const std::length_error &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
     }
 }
 

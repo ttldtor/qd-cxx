@@ -24,6 +24,8 @@ defaultNuamTimeAndSaleSchema(core::SchemaLimits limits);
 
 /** Immutable complete-shape mapper for an indexed Nuam sale report. */
 class PreparedNuamTimeAndSale {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
     std::optional<core::IndexedTimeLayout> indexedTimeLayout_;
     char16_t recordExchange_;

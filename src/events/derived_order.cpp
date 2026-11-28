@@ -10,6 +10,7 @@
 #include "qd/events/market_event_symbols.hpp"
 #include "qd/events/short_string.hpp"
 #include "qd/events/time_helpers.hpp"
+#include "receiver_projection_fields.hpp"
 #include <array>
 #include <bit>
 #include <limits>
@@ -85,9 +86,10 @@ std::expected<EventMapping, MappingError> prepareQuoteOrderMapping(const core::L
  * @param eventTime Independent FIELD milliseconds.
  * @param eventFlags Actual collector-produced cursor flags.
  * @return Whole independent Order or atomic typed refusal.
+ * @tparam Price Select field pricing or construction after the same validation.
  */
-template <class Field>
-std::expected<Order, MappingError>
+template <bool Price = false, class Field>
+detail::ProjectionResult<Price, Order>
 projectDerivedOrder(std::u16string_view symbol, std::span<const Field> fields,
                     std::span<const std::optional<std::size_t>> selected, DerivedOrderKind kind,
                     char16_t recordExchange, DerivedOrderRole role, std::int32_t sourceId, EventValueLimits limits,
@@ -117,67 +119,74 @@ projectDerivedOrder(std::u16string_view symbol, std::span<const Field> fields,
         return std::unexpected(MappingError::RESOURCE_LIMIT);
     }
 
-    std::int64_t time = 0;
+    const auto primary = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol);
 
-    if (selected[timeIndex]) {
-        const auto &f = fields[*selected[timeIndex]];
-        time = f.type == core::SerialFieldType::TIME_MILLIS ? f.raw : f.raw * 1000;
-    }
+    if constexpr (Price) {
+        return detail::priceFields(primary, makerText);
+    } else {
+        std::int64_t time = 0;
 
-    const auto &price = fields[*selected[priceIndex]];
-    const auto &size = fields[*selected[sizeIndex]];
-    auto index = static_cast<std::uint64_t>(sourceId) << 48;
-    const auto indexExchange = maker ? exchange : recordExchange;
-    index |= static_cast<std::uint64_t>(unitary ? indexExchange & 0x7fff : indexExchange) << 32;
-
-    if (unitary && bid) {
-        index |= std::uint64_t{1} << 47;
-    }
-
-    if (maker) {
-        index |= static_cast<std::uint32_t>(raw(1));
-    }
-
-    const auto scope = maker ? Scope::AGGREGATE : (recordExchange ? Scope::REGIONAL : Scope::COMPOSITE);
-    try {
-        Order result;
-        result.symbol = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol).materialize();
-        result.eventTime = eventTime;
-        result.index = std::bit_cast<std::int64_t>(index);
-        result.eventFlags = maker ? eventFlags : 0;
-
-        if (unitary) {
-            result.eventFlags =
-                bid ? (eventFlags & ~(indexed_event_flags::SNAPSHOT_END | indexed_event_flags::SNAPSHOT_SNIP)) |
-                          indexed_event_flags::TX_PENDING
-                    : eventFlags & ~indexed_event_flags::SNAPSHOT_BEGIN;
+        if (selected[timeIndex]) {
+            const auto &f = fields[*selected[timeIndex]];
+            time = f.type == core::SerialFieldType::TIME_MILLIS ? f.raw : f.raw * 1000;
         }
 
-        result.timeSequence = withTimeSequenceTime(0, time);
-        result.price = detail::projectPresentDecimal(price.type, price.raw);
-        result.size = detail::projectPresentDecimal(size.type, size.raw);
+        const auto &price = fields[*selected[priceIndex]];
+        const auto &size = fields[*selected[sizeIndex]];
+        auto index = static_cast<std::uint64_t>(sourceId) << 48;
+        const auto indexExchange = maker ? exchange : recordExchange;
+        index |= static_cast<std::uint64_t>(unitary ? indexExchange & 0x7fff : indexExchange) << 32;
 
-        if (maker && selected[timeIndex + 3]) {
-            const auto &f = fields[*selected[timeIndex + 3]];
-            result.count = detail::projectPresentInt(f.type, f.raw);
+        if (unitary && bid) {
+            index |= std::uint64_t{1} << 47;
         }
 
-        result.flags = (static_cast<std::int32_t>(exchange) << 4) |
-                       (marketEnumCode(bid ? Side::BUY : Side::SELL) << 2) | marketEnumCode(scope);
-        result.marketMaker = makerText.materialize();
-        constexpr auto NAN_VALUE = std::numeric_limits<double>::quiet_NaN();
-        result.businessNumericSnapshot = std::array<detail::BusinessNumericSnapshot, 5>{
-            {{result.price.raw, detail::projectPresentBusinessDouble(price.type, price.raw)},
-             {result.size.raw, detail::projectPresentBusinessDouble(size.type, size.raw)},
-             {0, NAN_VALUE},
-             {0, NAN_VALUE},
-             {0, NAN_VALUE}}};
+        if (maker) {
+            index |= static_cast<std::uint32_t>(raw(1));
+        }
 
-        return result;
-    } catch (const std::bad_alloc &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
-    } catch (const std::length_error &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
+        const auto scope = maker ? Scope::AGGREGATE : (recordExchange ? Scope::REGIONAL : Scope::COMPOSITE);
+
+        try {
+            Order result;
+            result.symbol = primary.materialize();
+            result.eventTime = eventTime;
+            result.index = std::bit_cast<std::int64_t>(index);
+            result.eventFlags = maker ? eventFlags : 0;
+
+            if (unitary) {
+                result.eventFlags =
+                    bid ? (eventFlags & ~(indexed_event_flags::SNAPSHOT_END | indexed_event_flags::SNAPSHOT_SNIP)) |
+                              indexed_event_flags::TX_PENDING
+                        : eventFlags & ~indexed_event_flags::SNAPSHOT_BEGIN;
+            }
+
+            result.timeSequence = withTimeSequenceTime(0, time);
+            result.price = detail::projectPresentDecimal(price.type, price.raw);
+            result.size = detail::projectPresentDecimal(size.type, size.raw);
+
+            if (maker && selected[timeIndex + 3]) {
+                const auto &f = fields[*selected[timeIndex + 3]];
+                result.count = detail::projectPresentInt(f.type, f.raw);
+            }
+
+            result.flags = (static_cast<std::int32_t>(exchange) << 4) |
+                           (marketEnumCode(bid ? Side::BUY : Side::SELL) << 2) | marketEnumCode(scope);
+            result.marketMaker = makerText.materialize();
+            constexpr auto NAN_VALUE = std::numeric_limits<double>::quiet_NaN();
+            result.businessNumericSnapshot = std::array<detail::BusinessNumericSnapshot, 5>{
+                {{result.price.raw, detail::projectPresentBusinessDouble(price.type, price.raw)},
+                 {result.size.raw, detail::projectPresentBusinessDouble(size.type, size.raw)},
+                 {0, NAN_VALUE},
+                 {0, NAN_VALUE},
+                 {0, NAN_VALUE}}};
+
+            return result;
+        } catch (const std::bad_alloc &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
+        } catch (const std::length_error &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
+        }
     }
 }
 } // namespace
@@ -267,30 +276,57 @@ std::expected<Order, MappingError> PreparedDerivedOrder::map(std::u16string_view
                                limits, eventTime, eventFlags);
 }
 
+template <> struct detail::ProjectionFieldAccess::Mapper<PreparedDerivedOrder> {
+    /** @copydetails ProjectionFieldAccess::price(const PreparedDerivedOrder &, std::u16string_view,
+     * BorrowedRecordValueView, DerivedOrderRole, EventValueLimits, std::int64_t, std::int32_t,
+     * std::optional<std::int64_t>)
+     * @tparam Price Select pricing or ordinary DTO construction.
+     * @return Owning DTO or exact field backing, preserving original mapper refusals.
+     */
+    template <bool Price>
+    static detail::ProjectionResult<Price, Order>
+    projectView(const PreparedDerivedOrder &prepared, std::u16string_view symbol, BorrowedRecordValueView values,
+                DerivedOrderRole role, EventValueLimits limits, std::int64_t eventTime, std::int32_t eventFlags,
+                std::optional<std::int64_t> indexedRemovalTime) {
+        const auto source = prepared.sourceId(role);
+
+        if (!source) {
+            return std::unexpected(MappingError::INVALID_INPUT);
+        }
+
+        if (indexedRemovalTime && (prepared.kind_ != DerivedOrderKind::MARKET_MAKER ||
+                                   !(eventFlags & indexed_event_flags::REMOVE_EVENT) || !prepared.indexedTimeLayout_)) {
+            return std::unexpected(MappingError::INVALID_INPUT);
+        }
+
+        if (const auto valid = indexedRemovalTime ? prepared.mapping_.validateIndexedRemoval(
+                                                        values, *prepared.indexedTimeLayout_, *indexedRemovalTime)
+                                                  : prepared.mapping_.validateView(values);
+            !valid) {
+            return std::unexpected(valid.error());
+        }
+
+        return projectDerivedOrder<Price>(symbol, values.values, prepared.mapping_.selections(), prepared.kind_,
+                                          prepared.recordExchange_, role, *source, limits, eventTime, eventFlags);
+    }
+};
+
 std::expected<Order, MappingError> PreparedDerivedOrder::mapView(std::u16string_view symbol,
                                                                  BorrowedRecordValueView values, DerivedOrderRole role,
                                                                  EventValueLimits limits, std::int64_t eventTime,
                                                                  std::int32_t eventFlags,
                                                                  std::optional<std::int64_t> indexedRemovalTime) const {
-    const auto source = sourceId(role);
+    return detail::ProjectionFieldAccess::Mapper<PreparedDerivedOrder>::projectView<false>(
+        *this, symbol, std::move(values), role, limits, eventTime, eventFlags, indexedRemovalTime);
+}
 
-    if (!source) {
-        return std::unexpected(MappingError::INVALID_INPUT);
-    }
-
-    if (indexedRemovalTime && (kind_ != DerivedOrderKind::MARKET_MAKER ||
-                               !(eventFlags & indexed_event_flags::REMOVE_EVENT) || !indexedTimeLayout_)) {
-        return std::unexpected(MappingError::INVALID_INPUT);
-    }
-
-    if (const auto valid = indexedRemovalTime
-                               ? mapping_.validateIndexedRemoval(values, *indexedTimeLayout_, *indexedRemovalTime)
-                               : mapping_.validateView(values);
-        !valid) {
-        return std::unexpected(valid.error());
-    }
-
-    return projectDerivedOrder(symbol, values.values, mapping_.selections(), kind_, recordExchange_, role, *source,
-                               limits, eventTime, eventFlags);
+detail::ProjectionFieldPrice detail::ProjectionFieldAccess::price(const PreparedDerivedOrder &prepared,
+                                                                  std::u16string_view symbol,
+                                                                  BorrowedRecordValueView values, DerivedOrderRole role,
+                                                                  EventValueLimits limits, std::int64_t eventTime,
+                                                                  std::int32_t eventFlags,
+                                                                  std::optional<std::int64_t> indexedRemovalTime) {
+    return Mapper<PreparedDerivedOrder>::projectView<true>(prepared, symbol, std::move(values), role, limits, eventTime,
+                                                           eventFlags, indexedRemovalTime);
 }
 } // namespace org::ttldtor::qdcxx::events

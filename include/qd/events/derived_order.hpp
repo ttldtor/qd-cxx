@@ -20,6 +20,8 @@ enum class DerivedOrderRole {
 
 /** Independently owned exact-field plan for Quote/MarketMaker-derived Order delegates. */
 class PreparedDerivedOrder {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
     std::optional<core::IndexedTimeLayout> indexedTimeLayout_; ///< Actual owning source-time facts only.
     DerivedOrderKind kind_;

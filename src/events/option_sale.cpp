@@ -3,6 +3,7 @@
 #include "qd/events/option_sale.hpp"
 #include "market_event_symbols.hpp"
 #include "owned_event_fields.hpp"
+#include "receiver_projection_fields.hpp"
 
 #include "decimal_projection.hpp"
 #include "qd/events/event_flags.hpp"
@@ -65,9 +66,10 @@ constexpr std::int32_t TYPE_MASK = 3;
  * @param eventTime Independent FIELD event time.
  * @param eventFlags Indexed-event flags.
  * @return Independent event or a resource/allocation refusal.
+ * @tparam Price Select field pricing or construction after the same validation.
  */
-template <class Value>
-std::expected<OptionSale, MappingError>
+template <bool Price = false, class Value>
+detail::ProjectionResult<Price, OptionSale>
 project(std::u16string_view symbol, std::span<const Value> values, std::span<const std::optional<std::size_t>> selected,
         EventValueLimits limits, std::int64_t eventTime, std::int32_t eventFlags) {
     const auto raw = [&](Field field) {
@@ -96,38 +98,46 @@ project(std::u16string_view symbol, std::span<const Value> values, std::span<con
         remaining -= units;
     }
 
-    try {
-        OptionSale result;
-        result.symbol = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol).materialize();
-        result.eventTime = eventTime;
-        result.eventFlags = eventFlags;
-        result.index = raw(Field::INDEX);
-        result.timeSequence = std::bit_cast<std::int64_t>(
-            (static_cast<std::uint64_t>(static_cast<std::uint32_t>(raw(Field::TIME))) << 32) |
-            static_cast<std::uint32_t>(raw(Field::SEQUENCE)));
-        result.timeNanoPart = raw(Field::TIME_NANO_PART);
-        result.exchangeCode = static_cast<char16_t>(static_cast<std::uint32_t>(raw(Field::EXCHANGE_CODE)) & 0xffff);
-        const std::array destinations{&result.price,           &result.size,       &result.bidPrice, &result.askPrice,
-                                      &result.underlyingPrice, &result.volatility, &result.delta};
-        std::array<detail::BusinessNumericSnapshot, NUMERIC_FIELDS.size()> snapshots{};
+    const auto primary = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol);
 
-        for (std::size_t index = 0; index < destinations.size(); ++index) {
-            const auto &value = values[*selected[position(NUMERIC_FIELDS[index])]];
-            *destinations[index] = detail::projectPresentDecimal(value.type, value.raw);
-            snapshots[index] = {destinations[index]->raw, detail::projectPresentBusinessDouble(value.type, value.raw)};
+    if constexpr (Price) {
+        return detail::priceFields(primary, conditions, optionSymbol);
+    } else {
+        try {
+            OptionSale result;
+            result.symbol = primary.materialize();
+            result.eventTime = eventTime;
+            result.eventFlags = eventFlags;
+            result.index = raw(Field::INDEX);
+            result.timeSequence = std::bit_cast<std::int64_t>(
+                (static_cast<std::uint64_t>(static_cast<std::uint32_t>(raw(Field::TIME))) << 32) |
+                static_cast<std::uint32_t>(raw(Field::SEQUENCE)));
+            result.timeNanoPart = raw(Field::TIME_NANO_PART);
+            result.exchangeCode = static_cast<char16_t>(static_cast<std::uint32_t>(raw(Field::EXCHANGE_CODE)) & 0xffff);
+            const std::array destinations{
+                &result.price,           &result.size,       &result.bidPrice, &result.askPrice,
+                &result.underlyingPrice, &result.volatility, &result.delta};
+            std::array<detail::BusinessNumericSnapshot, NUMERIC_FIELDS.size()> snapshots{};
+
+            for (std::size_t index = 0; index < destinations.size(); ++index) {
+                const auto &value = values[*selected[position(NUMERIC_FIELDS[index])]];
+                *destinations[index] = detail::projectPresentDecimal(value.type, value.raw);
+                snapshots[index] = {destinations[index]->raw,
+                                    detail::projectPresentBusinessDouble(value.type, value.raw)};
+            }
+
+            result.businessNumericSnapshot = snapshots;
+            result.exchangeSaleConditions = conditions.materialize();
+            result.flags = raw(Field::FLAGS);
+
+            result.optionSymbol = detail::owned_fields::ownNullableText(optionSymbol);
+
+            return result;
+        } catch (const std::bad_alloc &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
+        } catch (const std::length_error &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
         }
-
-        result.businessNumericSnapshot = snapshots;
-        result.exchangeSaleConditions = conditions.materialize();
-        result.flags = raw(Field::FLAGS);
-
-        result.optionSymbol = detail::owned_fields::ownNullableText(optionSymbol);
-
-        return result;
-    } catch (const std::bad_alloc &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
-    } catch (const std::length_error &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
     }
 }
 } // namespace
@@ -314,21 +324,45 @@ std::expected<OptionSale, MappingError> PreparedOptionSale::map(std::u16string_v
     return project(symbol, values.values, mapping_.selections(), limits, eventTime, eventFlags);
 }
 
+template <> struct detail::ProjectionFieldAccess::Mapper<PreparedOptionSale> {
+    /** @copydetails ProjectionFieldAccess::price(const PreparedOptionSale &, std::u16string_view,
+     * BorrowedRecordValueView, EventValueLimits, std::int64_t, std::int32_t, std::optional<std::int64_t>)
+     * @tparam Price Select pricing or ordinary DTO construction.
+     * @return Owning DTO or exact field backing, preserving original mapper refusals.
+     */
+    template <bool Price>
+    static detail::ProjectionResult<Price, OptionSale>
+    projectView(const PreparedOptionSale &prepared, std::u16string_view symbol, BorrowedRecordValueView values,
+                EventValueLimits limits, std::int64_t eventTime, std::int32_t eventFlags,
+                std::optional<std::int64_t> indexedRemovalTime) {
+        if (indexedRemovalTime && (!(eventFlags & indexed_event_flags::REMOVE_EVENT) || !prepared.indexedTimeLayout_)) {
+            return std::unexpected(MappingError::INVALID_INPUT);
+        }
+
+        if (const auto valid = indexedRemovalTime ? prepared.mapping_.validateIndexedRemoval(
+                                                        values, *prepared.indexedTimeLayout_, *indexedRemovalTime)
+                                                  : prepared.mapping_.validateView(values);
+            !valid) {
+            return std::unexpected(valid.error());
+        }
+
+        return project<Price>(symbol, values.values, prepared.mapping_.selections(), limits, eventTime, eventFlags);
+    }
+};
+
 std::expected<OptionSale, MappingError>
 PreparedOptionSale::mapView(std::u16string_view symbol, BorrowedRecordValueView values, EventValueLimits limits,
                             std::int64_t eventTime, std::int32_t eventFlags,
                             std::optional<std::int64_t> indexedRemovalTime) const {
-    if (indexedRemovalTime && (!(eventFlags & indexed_event_flags::REMOVE_EVENT) || !indexedTimeLayout_)) {
-        return std::unexpected(MappingError::INVALID_INPUT);
-    }
+    return detail::ProjectionFieldAccess::Mapper<PreparedOptionSale>::projectView<false>(
+        *this, symbol, std::move(values), limits, eventTime, eventFlags, indexedRemovalTime);
+}
 
-    if (const auto valid = indexedRemovalTime
-                               ? mapping_.validateIndexedRemoval(values, *indexedTimeLayout_, *indexedRemovalTime)
-                               : mapping_.validateView(values);
-        !valid) {
-        return std::unexpected(valid.error());
-    }
-
-    return project(symbol, values.values, mapping_.selections(), limits, eventTime, eventFlags);
+detail::ProjectionFieldPrice
+detail::ProjectionFieldAccess::price(const PreparedOptionSale &prepared, std::u16string_view symbol,
+                                     BorrowedRecordValueView values, EventValueLimits limits, std::int64_t eventTime,
+                                     std::int32_t eventFlags, std::optional<std::int64_t> indexedRemovalTime) {
+    return Mapper<PreparedOptionSale>::projectView<true>(prepared, symbol, std::move(values), limits, eventTime,
+                                                         eventFlags, indexedRemovalTime);
 }
 } // namespace org::ttldtor::qdcxx::events

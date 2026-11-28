@@ -69,6 +69,8 @@ struct Series {
 
 /** Immutable prepared complete-field Series mapping. It retains no caller schema or payload storage. */
 class PreparedSeries {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
 
     /** @param mapping Independently owned complete field shape and selections. */

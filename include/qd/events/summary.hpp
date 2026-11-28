@@ -63,6 +63,8 @@ struct Summary {
 
 /** Immutable complete-shape mapper; no source fields or schema containers are borrowed. */
 class PreparedSummary {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
     char16_t recordExchange_;
     /** @param mapping Complete owned immutable field selections.

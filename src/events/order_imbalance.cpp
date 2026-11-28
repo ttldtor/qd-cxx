@@ -4,6 +4,7 @@
 #include "decimal_projection.hpp"
 #include "market_event_symbols.hpp"
 #include "qd/events/time_helpers.hpp"
+#include "receiver_projection_fields.hpp"
 #include "sourced_market_record.hpp"
 #include <array>
 #include <bit>
@@ -39,52 +40,59 @@ constexpr std::size_t position(Field field) noexcept {
  * @param limits Output symbol and total UTF-16 bounds.
  * @param eventTime Independent FIELD milliseconds.
  * @return Complete event or resource/allocation refusal.
+ * @tparam Price Select field pricing or construction after the same validation.
  */
-template <class Value>
-std::expected<OrderImbalance, MappingError> project(std::u16string_view symbol, std::span<const Value> values,
-                                                    std::span<const std::optional<std::size_t>> selections,
-                                                    std::int32_t sourceId, EventValueLimits limits,
-                                                    std::int64_t eventTime) {
+template <bool Price = false, class Value>
+detail::ProjectionResult<Price, OrderImbalance> project(std::u16string_view symbol, std::span<const Value> values,
+                                                        std::span<const std::optional<std::size_t>> selections,
+                                                        std::int32_t sourceId, EventValueLimits limits,
+                                                        std::int64_t eventTime) {
     if (symbol.size() > limits.symbolUnits || symbol.size() > limits.totalUnits) {
         return std::unexpected(MappingError::RESOURCE_LIMIT);
     }
 
-    const auto raw = [&](Field field) {
-        const auto selected = selections[position(field)];
+    const auto primary = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol);
 
-        return selected ? detail::projectPhysicalInt(values[*selected].type, values[*selected].raw) : 0;
-    };
-    constexpr unsigned SECONDS_SHIFT = 32;
-    const auto high = static_cast<std::uint64_t>(static_cast<std::uint32_t>(raw(Field::TIME)));
-    const auto low = static_cast<std::uint32_t>(raw(Field::SEQUENCE));
+    if constexpr (Price) {
+        return detail::priceFields(primary);
+    } else {
+        const auto raw = [&](Field field) {
+            const auto selected = selections[position(field)];
 
-    try {
-        OrderImbalance result;
-        result.symbol = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol).materialize();
-        result.eventTime = eventTime;
-        result.sourceId = sourceId;
-        result.timeSequence = std::bit_cast<std::int64_t>((high << SECONDS_SHIFT) | low);
-        result.flags = raw(Field::FLAGS);
+            return selected ? detail::projectPhysicalInt(values[*selected].type, values[*selected].raw) : 0;
+        };
+        constexpr unsigned SECONDS_SHIFT = 32;
+        const auto high = static_cast<std::uint64_t>(static_cast<std::uint32_t>(raw(Field::TIME)));
+        const auto low = static_cast<std::uint32_t>(raw(Field::SEQUENCE));
 
-        std::array<detail::BusinessNumericSnapshot, NUMERIC_FIELDS.size()> snapshots{};
-        const std::array targets{&result.refPrice, &result.pairedSize, &result.imbalanceSize, &result.nearPrice,
-                                 &result.farPrice};
+        try {
+            OrderImbalance result;
+            result.symbol = primary.materialize();
+            result.eventTime = eventTime;
+            result.sourceId = sourceId;
+            result.timeSequence = std::bit_cast<std::int64_t>((high << SECONDS_SHIFT) | low);
+            result.flags = raw(Field::FLAGS);
 
-        for (std::size_t i = 0; i < NUMERIC_FIELDS.size(); ++i) {
-            if (const auto selected = selections[position(NUMERIC_FIELDS[i])]) {
-                const auto &value = values[*selected];
-                *targets[i] = detail::projectPresentDecimal(value.type, value.raw);
-                snapshots[i] = {targets[i]->raw, detail::projectPresentBusinessDouble(value.type, value.raw)};
+            std::array<detail::BusinessNumericSnapshot, NUMERIC_FIELDS.size()> snapshots{};
+            const std::array targets{&result.refPrice, &result.pairedSize, &result.imbalanceSize, &result.nearPrice,
+                                     &result.farPrice};
+
+            for (std::size_t i = 0; i < NUMERIC_FIELDS.size(); ++i) {
+                if (const auto selected = selections[position(NUMERIC_FIELDS[i])]) {
+                    const auto &value = values[*selected];
+                    *targets[i] = detail::projectPresentDecimal(value.type, value.raw);
+                    snapshots[i] = {targets[i]->raw, detail::projectPresentBusinessDouble(value.type, value.raw)};
+                }
             }
+
+            result.businessNumericSnapshot = snapshots;
+
+            return result;
+        } catch (const std::bad_alloc &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
+        } catch (const std::length_error &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
         }
-
-        result.businessNumericSnapshot = snapshots;
-
-        return result;
-    } catch (const std::bad_alloc &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
-    } catch (const std::length_error &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
     }
 }
 } // namespace
@@ -214,14 +222,37 @@ std::expected<OrderImbalance, MappingError> PreparedOrderImbalance::map(std::u16
     return project(symbol, values.values, mapping_.selections(), sourceId_, limits, eventTime);
 }
 
+template <> struct detail::ProjectionFieldAccess::Mapper<PreparedOrderImbalance> {
+    /** @copydetails ProjectionFieldAccess::price(const PreparedOrderImbalance &, std::u16string_view,
+     * BorrowedRecordValueView, EventValueLimits, std::int64_t)
+     * @tparam Price Select pricing or ordinary DTO construction.
+     * @return Owning DTO or exact field backing, preserving original mapper refusals.
+     */
+    template <bool Price>
+    static detail::ProjectionResult<Price, OrderImbalance>
+    projectView(const PreparedOrderImbalance &prepared, std::u16string_view symbol, BorrowedRecordValueView values,
+                EventValueLimits limits, std::int64_t eventTime) {
+        if (const auto valid = prepared.mapping_.validateView(values); !valid) {
+            return std::unexpected(valid.error());
+        }
+
+        return project<Price>(symbol, values.values, prepared.mapping_.selections(), prepared.sourceId_, limits,
+                              eventTime);
+    }
+};
+
 std::expected<OrderImbalance, MappingError> PreparedOrderImbalance::mapView(std::u16string_view symbol,
                                                                             BorrowedRecordValueView values,
                                                                             EventValueLimits limits,
                                                                             std::int64_t eventTime) const {
-    if (const auto valid = mapping_.validateView(values); !valid) {
-        return std::unexpected(valid.error());
-    }
+    return detail::ProjectionFieldAccess::Mapper<PreparedOrderImbalance>::projectView<false>(
+        *this, symbol, std::move(values), limits, eventTime);
+}
 
-    return project(symbol, values.values, mapping_.selections(), sourceId_, limits, eventTime);
+detail::ProjectionFieldPrice detail::ProjectionFieldAccess::price(const PreparedOrderImbalance &prepared,
+                                                                  std::u16string_view symbol,
+                                                                  BorrowedRecordValueView values,
+                                                                  EventValueLimits limits, std::int64_t eventTime) {
+    return Mapper<PreparedOrderImbalance>::projectView<true>(prepared, symbol, std::move(values), limits, eventTime);
 }
 } // namespace org::ttldtor::qdcxx::events

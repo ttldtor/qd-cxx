@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/otc_markets_order.hpp"
 #include "order_fields.hpp"
+#include "receiver_projection_fields.hpp"
 #include "sourced_market_record.hpp"
 #include <array>
 #include <new>
@@ -30,24 +31,29 @@ constexpr std::size_t OTC_FLAGS_SELECTION = PAYMENT_SELECTION + 1;
  * @param eventTime Independent FIELD milliseconds.
  * @param eventFlags Indexed delivery flags.
  * @return Complete owning OTC event or original refusal.
+ * @tparam Price Select field pricing or construction after the same validation.
  */
-template <class Field>
-std::expected<OtcMarketsOrder, MappingError> project(std::u16string_view symbol, std::span<const Field> fields,
-                                                     std::span<const std::optional<std::size_t>> selections,
-                                                     std::int32_t sourceId, EventValueLimits limits,
-                                                     std::int64_t eventTime, std::int32_t eventFlags) {
+template <bool Price = false, class Field>
+detail::ProjectionResult<Price, OtcMarketsOrder> project(std::u16string_view symbol, std::span<const Field> fields,
+                                                         std::span<const std::optional<std::size_t>> selections,
+                                                         std::int32_t sourceId, EventValueLimits limits,
+                                                         std::int64_t eventTime, std::int32_t eventFlags) {
     auto order =
-        detail::order_fields::projectOrder(symbol, fields, selections, sourceId, limits, eventTime, eventFlags);
+        detail::order_fields::projectOrder<Price>(symbol, fields, selections, sourceId, limits, eventTime, eventFlags);
 
-    if (!order) {
-        return std::unexpected(order.error());
+    if constexpr (Price) {
+        return order;
+    } else {
+        if (!order) {
+            return std::unexpected(order.error());
+        }
+
+        const auto &payment = fields[*selections[PAYMENT_SELECTION]];
+        const auto &flags = fields[*selections[OTC_FLAGS_SELECTION]];
+
+        return OtcMarketsOrder{std::move(*order), detail::projectPhysicalInt(payment.type, payment.raw),
+                               detail::projectPhysicalInt(flags.type, flags.raw)};
     }
-
-    const auto &payment = fields[*selections[PAYMENT_SELECTION]];
-    const auto &flags = fields[*selections[OTC_FLAGS_SELECTION]];
-
-    return OtcMarketsOrder{std::move(*order), detail::projectPhysicalInt(payment.type, payment.raw),
-                           detail::projectPhysicalInt(flags.type, flags.raw)};
 }
 } // namespace
 
@@ -174,13 +180,38 @@ PreparedOtcMarketsOrder::map(std::u16string_view symbol, RecordValueView values,
     return project(symbol, values.values, mapping_.selections(), sourceId_, limits, eventTime, eventFlags);
 }
 
+template <> struct detail::ProjectionFieldAccess::Mapper<PreparedOtcMarketsOrder> {
+    /** @copydetails ProjectionFieldAccess::price(const PreparedOtcMarketsOrder &, std::u16string_view,
+     * BorrowedRecordValueView, EventValueLimits, std::int64_t, std::int32_t)
+     * @tparam Price Select pricing or ordinary DTO construction.
+     * @return Owning DTO or exact field backing, preserving original mapper refusals.
+     */
+    template <bool Price>
+    static detail::ProjectionResult<Price, OtcMarketsOrder>
+    projectView(const PreparedOtcMarketsOrder &prepared, std::u16string_view symbol, BorrowedRecordValueView values,
+                EventValueLimits limits, std::int64_t eventTime, std::int32_t eventFlags) {
+        if (const auto valid = prepared.mapping_.validateView(values); !valid) {
+            return std::unexpected(valid.error());
+        }
+
+        return project<Price>(symbol, values.values, prepared.mapping_.selections(), prepared.sourceId_, limits,
+                              eventTime, eventFlags);
+    }
+};
+
 std::expected<OtcMarketsOrder, MappingError>
 PreparedOtcMarketsOrder::mapView(std::u16string_view symbol, BorrowedRecordValueView values, EventValueLimits limits,
                                  std::int64_t eventTime, std::int32_t eventFlags) const {
-    if (const auto valid = mapping_.validateView(values); !valid) {
-        return std::unexpected(valid.error());
-    }
+    return detail::ProjectionFieldAccess::Mapper<PreparedOtcMarketsOrder>::projectView<false>(
+        *this, symbol, std::move(values), limits, eventTime, eventFlags);
+}
 
-    return project(symbol, values.values, mapping_.selections(), sourceId_, limits, eventTime, eventFlags);
+detail::ProjectionFieldPrice detail::ProjectionFieldAccess::price(const PreparedOtcMarketsOrder &prepared,
+                                                                  std::u16string_view symbol,
+                                                                  BorrowedRecordValueView values,
+                                                                  EventValueLimits limits, std::int64_t eventTime,
+                                                                  std::int32_t eventFlags) {
+    return Mapper<PreparedOtcMarketsOrder>::projectView<true>(prepared, symbol, std::move(values), limits, eventTime,
+                                                              eventFlags);
 }
 } // namespace org::ttldtor::qdcxx::events

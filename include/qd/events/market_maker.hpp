@@ -70,6 +70,8 @@ struct MarketMaker {
 
 /** Independently owned exact-field MarketMaker plan, with no source schema or cursor borrow. */
 class PreparedMarketMaker {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
     std::optional<core::IndexedTimeLayout> indexedTimeLayout_; ///< Actual owning source-time facts only.
     /** @param mapping Validated owning field plan.

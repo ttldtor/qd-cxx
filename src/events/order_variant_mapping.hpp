@@ -7,6 +7,7 @@
 #include "owned_event_fields.hpp"
 #include "qd/events/event_flags.hpp"
 #include "qd/events/short_string.hpp"
+#include "receiver_projection_fields.hpp"
 #include "wide_integer_projection.hpp"
 #include <bit>
 #include <cmath>
@@ -110,12 +111,13 @@ inline std::int32_t variantCount(core::SerialFieldType type, std::int64_t raw) n
  * @param eventTime Independent FIELD milliseconds.
  * @param eventFlags Actual indexed delivery flags.
  * @return Complete owning event or atomic resource/allocation refusal.
+ * @tparam Price Select field pricing or construction after the same validation.
  */
-template <class Event, bool Spread, class Field>
-std::expected<Event, MappingError> projectVariant(std::u16string_view symbol, std::span<const Field> fields,
-                                                  std::span<const std::optional<std::size_t>> selected,
-                                                  std::int32_t sourceId, EventValueLimits limits,
-                                                  std::int64_t eventTime, std::int32_t eventFlags) {
+template <class Event, bool Spread, bool Price = false, class Field>
+detail::ProjectionResult<Price, Event> projectVariant(std::u16string_view symbol, std::span<const Field> fields,
+                                                      std::span<const std::optional<std::size_t>> selected,
+                                                      std::int32_t sourceId, EventValueLimits limits,
+                                                      std::int64_t eventTime, std::int32_t eventFlags) {
     const auto raw = [&](VariantField field) {
         const auto i = fieldIndex(field);
 
@@ -147,77 +149,88 @@ std::expected<Event, MappingError> projectVariant(std::u16string_view symbol, st
         return std::unexpected(MappingError::RESOURCE_LIMIT);
     }
 
-    try {
-        Event result;
-        result.symbol = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol).materialize();
-        result.eventTime = eventTime;
-        result.eventFlags = eventFlags;
-        result.index =
-            std::bit_cast<std::int64_t>((static_cast<std::uint64_t>(static_cast<std::uint32_t>(sourceId)) << 32) |
-                                        static_cast<std::uint32_t>(raw(VariantField::INDEX)));
-        result.timeSequence = std::bit_cast<std::int64_t>(
-            (static_cast<std::uint64_t>(static_cast<std::uint32_t>(raw(VariantField::TIME))) << 32) |
-            static_cast<std::uint32_t>(raw(VariantField::SEQUENCE)));
-        result.timeNanoPart = raw(VariantField::TIME_NANO_PART);
-        result.actionTime = full(VariantField::ACTION_TIME);
-        result.orderId = full(VariantField::ORDER_ID);
-        result.auxOrderId = full(VariantField::AUX_ORDER_ID);
-        result.flags = raw(VariantField::FLAGS);
-        result.tradeId = full(VariantField::TRADE_ID);
+    const auto primary = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol);
 
+    if constexpr (Price) {
         if constexpr (Spread) {
-            result.spreadSymbol = events::detail::owned_fields::ownNullableText(spreadText);
+            return detail::priceFields(primary, spreadText);
         } else {
-            result.marketMaker = makerText.materialize();
+            return detail::priceFields(primary, makerText);
         }
+    } else {
+        try {
+            Event result;
+            result.symbol = primary.materialize();
+            result.eventTime = eventTime;
+            result.eventFlags = eventFlags;
+            result.index =
+                std::bit_cast<std::int64_t>((static_cast<std::uint64_t>(static_cast<std::uint32_t>(sourceId)) << 32) |
+                                            static_cast<std::uint32_t>(raw(VariantField::INDEX)));
+            result.timeSequence = std::bit_cast<std::int64_t>(
+                (static_cast<std::uint64_t>(static_cast<std::uint32_t>(raw(VariantField::TIME))) << 32) |
+                static_cast<std::uint32_t>(raw(VariantField::SEQUENCE)));
+            result.timeNanoPart = raw(VariantField::TIME_NANO_PART);
+            result.actionTime = full(VariantField::ACTION_TIME);
+            result.orderId = full(VariantField::ORDER_ID);
+            result.auxOrderId = full(VariantField::AUX_ORDER_ID);
+            result.flags = raw(VariantField::FLAGS);
+            result.tradeId = full(VariantField::TRADE_ID);
 
-        if (selected[fieldIndex(VariantField::COUNT)]) {
-            const auto &f = fields[*selected[fieldIndex(VariantField::COUNT)]];
-            result.count = variantCount(f.type, f.raw);
-        }
-
-        std::array<detail::BusinessNumericSnapshot, 5> snapshots{};
-        const std::array targets{&result.price, &result.size, &result.executedSize, &result.tradePrice,
-                                 &result.tradeSize};
-
-        for (std::size_t i = 0; i < targets.size(); ++i) {
-            if (!selected[fieldIndex(NUMERIC_SELECTIONS[i])]) {
-                continue;
+            if constexpr (Spread) {
+                result.spreadSymbol = events::detail::owned_fields::ownNullableText(spreadText);
+            } else {
+                result.marketMaker = makerText.materialize();
             }
 
-            const auto &f = fields[*selected[fieldIndex(NUMERIC_SELECTIONS[i])]];
-            *targets[i] = detail::projectPresentDecimal(f.type, f.raw);
-            snapshots[i] = {targets[i]->raw, detail::projectPresentBusinessDouble(f.type, f.raw)};
-        }
+            if (selected[fieldIndex(VariantField::COUNT)]) {
+                const auto &f = fields[*selected[fieldIndex(VariantField::COUNT)]];
+                result.count = variantCount(f.type, f.raw);
+            }
 
-        result.businessNumericSnapshot = snapshots;
+            std::array<detail::BusinessNumericSnapshot, 5> snapshots{};
+            const std::array targets{&result.price, &result.size, &result.executedSize, &result.tradePrice,
+                                     &result.tradeSize};
 
-        if constexpr (!Spread) {
-            std::array<BusinessNumericSnapshot, 3> icebergSnapshots{};
-            const std::array icebergTargets{&result.icebergPeakSize, &result.icebergHiddenSize,
-                                            &result.icebergExecutedSize};
-            constexpr std::array icebergSelections{VariantField::ICEBERG_PEAK_SIZE, VariantField::ICEBERG_HIDDEN_SIZE,
-                                                   VariantField::ICEBERG_EXECUTED_SIZE};
-
-            for (std::size_t i = 0; i < icebergTargets.size(); ++i) {
-                if (!selected[fieldIndex(icebergSelections[i])]) {
+            for (std::size_t i = 0; i < targets.size(); ++i) {
+                if (!selected[fieldIndex(NUMERIC_SELECTIONS[i])]) {
                     continue;
                 }
 
-                const auto &f = fields[*selected[fieldIndex(icebergSelections[i])]];
-                *icebergTargets[i] = projectPresentDecimal(f.type, f.raw);
-                icebergSnapshots[i] = {icebergTargets[i]->raw, projectPresentBusinessDouble(f.type, f.raw)};
+                const auto &f = fields[*selected[fieldIndex(NUMERIC_SELECTIONS[i])]];
+                *targets[i] = detail::projectPresentDecimal(f.type, f.raw);
+                snapshots[i] = {targets[i]->raw, detail::projectPresentBusinessDouble(f.type, f.raw)};
             }
 
-            result.icebergNumericSnapshot = icebergSnapshots;
-            result.icebergFlags = raw(VariantField::ICEBERG_FLAGS);
-        }
+            result.businessNumericSnapshot = snapshots;
 
-        return result;
-    } catch (const std::bad_alloc &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
-    } catch (const std::length_error &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
+            if constexpr (!Spread) {
+                std::array<BusinessNumericSnapshot, 3> icebergSnapshots{};
+                const std::array icebergTargets{&result.icebergPeakSize, &result.icebergHiddenSize,
+                                                &result.icebergExecutedSize};
+                constexpr std::array icebergSelections{VariantField::ICEBERG_PEAK_SIZE,
+                                                       VariantField::ICEBERG_HIDDEN_SIZE,
+                                                       VariantField::ICEBERG_EXECUTED_SIZE};
+
+                for (std::size_t i = 0; i < icebergTargets.size(); ++i) {
+                    if (!selected[fieldIndex(icebergSelections[i])]) {
+                        continue;
+                    }
+
+                    const auto &f = fields[*selected[fieldIndex(icebergSelections[i])]];
+                    *icebergTargets[i] = projectPresentDecimal(f.type, f.raw);
+                    icebergSnapshots[i] = {icebergTargets[i]->raw, projectPresentBusinessDouble(f.type, f.raw)};
+                }
+
+                result.icebergNumericSnapshot = icebergSnapshots;
+                result.icebergFlags = raw(VariantField::ICEBERG_FLAGS);
+            }
+
+            return result;
+        } catch (const std::bad_alloc &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
+        } catch (const std::length_error &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
+        }
     }
 }
 

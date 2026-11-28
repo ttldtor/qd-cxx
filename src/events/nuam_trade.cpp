@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/nuam_trade.hpp"
 #include "qd/events/market_event_symbols.hpp"
+#include "receiver_projection_fields.hpp"
 #include "trade_projection.hpp"
 
 #include <array>
@@ -39,39 +40,46 @@ constexpr std::size_t NUAM_TRADE_FIELD_COUNT = fieldIndex(NuamTradeField::VWAP) 
  * @param eventTime Independent FIELD metadata.
  * @param exchange Regional exchange or zero.
  * @return Independent event or resource/allocation error.
+ * @tparam Price Select field pricing or construction after the same validation.
  */
-template <typename Field>
-std::expected<NuamTrade, MappingError> projectNuamTrade(std::u16string_view symbol, std::span<const Field> fields,
-                                                        std::span<const std::optional<std::size_t>> selections,
-                                                        std::size_t symbolUnits, std::int64_t eventTime,
-                                                        char16_t exchange) {
-    auto base = detail::projectTradeLike<Trade>(symbol, fields, selections, symbolUnits, eventTime, exchange,
-                                                detail::TRADE_LAYOUT);
+template <bool Price = false, typename Field>
+detail::ProjectionResult<Price, NuamTrade> projectNuamTrade(std::u16string_view symbol, std::span<const Field> fields,
+                                                            std::span<const std::optional<std::size_t>> selections,
+                                                            std::size_t symbolUnits, std::int64_t eventTime,
+                                                            char16_t exchange) {
+    auto base = detail::projectTradeLike<Trade, Price>(symbol, fields, selections, symbolUnits, eventTime, exchange,
+                                                       detail::TRADE_LAYOUT);
 
-    if (!base) {
-        return std::unexpected(base.error());
+    if constexpr (Price) {
+        return base;
+    } else {
+        if (!base) {
+            return std::unexpected(base.error());
+        }
+
+        NuamTrade result;
+        static_cast<Trade &>(result) = std::move(*base);
+        result.tradeStatTime = fields[*selections[fieldIndex(NuamTradeField::STAT_TIME)]].raw;
+        result.numberOfTrades =
+            detail::projectPhysicalInt(fields[*selections[fieldIndex(NuamTradeField::TRADE_COUNT)]].type,
+                                       fields[*selections[fieldIndex(NuamTradeField::TRADE_COUNT)]].raw);
+        const std::array properties{
+            std::pair{fieldIndex(NuamTradeField::SIGNIFICANT_PRICE), &result.lastSignificantPrice},
+            std::pair{fieldIndex(NuamTradeField::LAST_PRICE_FOR_ALL), &result.lastPriceForAll},
+            std::pair{fieldIndex(NuamTradeField::VWAP), &result.vwap}};
+        std::array<detail::BusinessNumericSnapshot, 3> snapshots{};
+
+        for (std::size_t index = 0; index < properties.size(); ++index) {
+            const auto &value = fields[*selections[properties[index].first]];
+            *properties[index].second = detail::projectPresentDecimal(value.type, value.raw);
+            snapshots[index] = {properties[index].second->raw,
+                                detail::projectPresentBusinessDouble(value.type, value.raw)};
+        }
+
+        result.nuamNumericSnapshot = snapshots;
+
+        return result;
     }
-
-    NuamTrade result;
-    static_cast<Trade &>(result) = std::move(*base);
-    result.tradeStatTime = fields[*selections[fieldIndex(NuamTradeField::STAT_TIME)]].raw;
-    result.numberOfTrades =
-        detail::projectPhysicalInt(fields[*selections[fieldIndex(NuamTradeField::TRADE_COUNT)]].type,
-                                   fields[*selections[fieldIndex(NuamTradeField::TRADE_COUNT)]].raw);
-    const std::array properties{std::pair{fieldIndex(NuamTradeField::SIGNIFICANT_PRICE), &result.lastSignificantPrice},
-                                std::pair{fieldIndex(NuamTradeField::LAST_PRICE_FOR_ALL), &result.lastPriceForAll},
-                                std::pair{fieldIndex(NuamTradeField::VWAP), &result.vwap}};
-    std::array<detail::BusinessNumericSnapshot, 3> snapshots{};
-
-    for (std::size_t index = 0; index < properties.size(); ++index) {
-        const auto &value = fields[*selections[properties[index].first]];
-        *properties[index].second = detail::projectPresentDecimal(value.type, value.raw);
-        snapshots[index] = {properties[index].second->raw, detail::projectPresentBusinessDouble(value.type, value.raw)};
-    }
-
-    result.nuamNumericSnapshot = snapshots;
-
-    return result;
 }
 } // namespace
 
@@ -223,14 +231,37 @@ std::expected<NuamTrade, MappingError> PreparedNuamTrade::map(std::u16string_vie
     return projectNuamTrade(symbol, values.values, mapping_.selections(), symbolUnits, eventTime, recordExchange_);
 }
 
+template <> struct detail::ProjectionFieldAccess::Mapper<PreparedNuamTrade> {
+    /** @copydetails ProjectionFieldAccess::price(const PreparedNuamTrade &, std::u16string_view,
+     * BorrowedRecordValueView, std::size_t, std::int64_t)
+     * @tparam Price Select pricing or ordinary DTO construction.
+     * @return Owning DTO or exact field backing, preserving original mapper refusals.
+     */
+    template <bool Price>
+    static detail::ProjectionResult<Price, NuamTrade>
+    projectView(const PreparedNuamTrade &prepared, std::u16string_view symbol, BorrowedRecordValueView values,
+                std::size_t symbolUnits, std::int64_t eventTime) {
+        if (const auto valid = prepared.mapping_.validateView(values); !valid) {
+            return std::unexpected(valid.error());
+        }
+
+        return projectNuamTrade<Price>(symbol, values.values, prepared.mapping_.selections(), symbolUnits, eventTime,
+                                       prepared.recordExchange_);
+    }
+};
+
 std::expected<NuamTrade, MappingError> PreparedNuamTrade::mapView(std::u16string_view symbol,
                                                                   BorrowedRecordValueView values,
                                                                   std::size_t symbolUnits,
                                                                   std::int64_t eventTime) const {
-    if (const auto valid = mapping_.validateView(values); !valid) {
-        return std::unexpected(valid.error());
-    }
+    return detail::ProjectionFieldAccess::Mapper<PreparedNuamTrade>::projectView<false>(
+        *this, symbol, std::move(values), symbolUnits, eventTime);
+}
 
-    return projectNuamTrade(symbol, values.values, mapping_.selections(), symbolUnits, eventTime, recordExchange_);
+detail::ProjectionFieldPrice detail::ProjectionFieldAccess::price(const PreparedNuamTrade &prepared,
+                                                                  std::u16string_view symbol,
+                                                                  BorrowedRecordValueView values,
+                                                                  std::size_t symbolUnits, std::int64_t eventTime) {
+    return Mapper<PreparedNuamTrade>::projectView<true>(prepared, symbol, std::move(values), symbolUnits, eventTime);
 }
 } // namespace org::ttldtor::qdcxx::events

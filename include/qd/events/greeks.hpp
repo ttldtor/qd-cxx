@@ -63,6 +63,8 @@ struct Greeks {
 
 /** Immutable prepared complete-field Greeks mapping, independent of caller storage. */
 class PreparedGreeks {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
     std::optional<core::IndexedTimeLayout> indexedTimeLayout_;
 

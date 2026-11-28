@@ -66,6 +66,8 @@ defaultOrderImbalanceSchema(core::SchemaLimits limits);
 
 /** Immutable mapper for exact source-specific auction imbalance records. */
 class PreparedOrderImbalance {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
     std::int32_t sourceId_;
     /** @param mapping Complete independently owned selection state.
