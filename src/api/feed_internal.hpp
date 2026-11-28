@@ -397,7 +397,8 @@ struct EndpointPort {
     std::uint16_t port = 0;                                    ///< Original nonzero route port.
     bool connectRequested = false;                             ///< Published once under the endpoint mutex.
     std::atomic<std::chrono::steady_clock::duration::rep> closeDeadline{0}; ///< First admitted absolute drain deadline.
-    std::mutex credentialCloseMutex;            ///< Orders TLS Basic output adoption with the monotonic close fence.
+    bool callbackAbortCutoff = false; ///< Protected by credentialCloseMutex, ordered with typed FIFO consumption.
+    std::mutex credentialCloseMutex;  ///< Orders TLS Basic output adoption with the monotonic close fence.
     std::atomic<bool> closeRequested{false};    ///< Reserved monotonic drain admission.
     std::atomic<bool> retired{false};           ///< Native owner and all captures have retired.
     std::atomic<bool> retirementClaimed{false}; ///< One execution domain exclusively owns capture retirement.
@@ -426,11 +427,17 @@ struct RuntimeControl {
     std::uint64_t wakeSequence = 0; ///< Coalesced wake hint; wrapping does not create command identities.
 };
 
+/** Publish the first drain deadline or the monotonic abort under the same fence as typed FIFO consumption. */
+void publishEndpointCutoff(const std::shared_ptr<EndpointPort> &port, bool drain) noexcept;
+/** Order the producer's close request against a prospective typed delivery. */
+void publishSubscriptionCutoff(const std::shared_ptr<SubscriptionPort> &port) noexcept;
+
 /** Create the production receiver callable, charging its actual shared control for a byte generation. */
 [[nodiscard]] std::shared_ptr<client::SubscriptionConsumer>
 makeTypedRegistrationConsumer(const std::shared_ptr<SubscriptionPort> &port, client::ReceiverProjectionWork work,
-                              core::SubscriptionFamily family,
-                              client::detail::ReceiverFixedReservation *fixed = nullptr);
+                              core::SubscriptionFamily family, client::detail::ReceiverFixedReservation *fixed,
+                              std::shared_ptr<client::detail::ReceiverPreOffer> &preparation, std::size_t fixedBytes,
+                              const mux::QueueWork &queueQuantum);
 
 /** Minimum mandatory typed-consumer and receiver controls for all selected native lanes. */
 [[nodiscard]] std::size_t typedRegistrationBytes(EventSelection selection, bool mixed, bool timeSeries);

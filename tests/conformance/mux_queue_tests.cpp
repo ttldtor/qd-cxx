@@ -8042,9 +8042,18 @@ struct PreOfferWitness : m::detail::QueuePreOffer {
     }
 };
 
+/** One predicate representation for exact callback counters across the prefix scenarios. */
+std::function<bool()> reaches(const std::size_t &counter, std::size_t value) {
+    return [&counter, value] {
+        return counter == value;
+    };
+}
+
 /** Drive the actual reseal and keep the legacy witness's complete candidate observations. */
 struct PrefixWitness : PreOfferWitness {
     std::function<std::size_t(std::size_t, m::QueueWork &)> accept;
+    bool limitReseal = false;
+    std::size_t reservedVisits = 0;
     std::vector<std::size_t> rangeCounts;
     std::vector<std::size_t> viewCounts;
 
@@ -8058,7 +8067,16 @@ struct PrefixWitness : PreOfferWitness {
         rangeCounts.push_back(selection.rangeCount());
         viewCounts.push_back(selection.records().size());
 
-        return *ready ? accept(selection.size(), work) : 0;
+        const auto rows = *ready ? accept(selection.size(), work) : 0;
+
+        if (limitReseal) {
+            const auto allowance = selection.resealWork(rows).value();
+            reservedVisits = allowance.visits;
+            work.visits = allowance.visits;
+            work.bytes = allowance.bytes;
+        }
+
+        return rows;
     }
 };
 
@@ -8277,9 +8295,7 @@ TEST_CASE("pre-offer physical prefix reseals ordinary views and shared STREAM sl
     auto source = p::detail::LocalEventOwner::create(liveLimits(), sourceWork);
     REQUIRE(source);
     submitEvent(f, flatEvent(f.schema, *source, 10, false, 10), true);
-    until(f, [&] {
-        return preparation->attempts == 1;
-    });
+    until(f, reaches(preparation->attempts, 1));
     CHECK(preparation->armed == 0);
     CHECK(preparation->aborts == 1);
     REQUIRE(preparation->candidates.front() == std::vector<std::int64_t>{10, 20});
@@ -8323,10 +8339,9 @@ TEST_CASE("pre-offer physical prefix reseals ordinary views and shared STREAM sl
     }
 
     failAllocation.reset();
+    preparation->limitReseal = true;
     preparation->current = false;
-    until(f, [&] {
-        return preparation->attempts == 6;
-    });
+    until(f, reaches(preparation->attempts, 6));
     CHECK(preparation->aborts == 6);
     CHECK(f.queue.resources(handle)->queuedRecords == 2);
     CHECK(f.queue.resources(handle)->batchBytes == 0);
@@ -8335,15 +8350,11 @@ TEST_CASE("pre-offer physical prefix reseals ordinary views and shared STREAM sl
         CHECK(statistics->snapshot().inFlightEvents == 5);
         CHECK(f.queue.resources(handle)->queuedRecords == 2 - recorder->calls);
     };
-    until(f, [&] {
-        return recorder->calls == 1;
-    });
+    until(f, reaches(recorder->calls, 1));
     CHECK(preparation->attempts == 7);
     CHECK(recorder->values == std::vector<std::int64_t>{10});
     CHECK(statistics->snapshot().pendingEvents == 5);
-    until(f, [&] {
-        return recorder->calls == 2;
-    });
+    until(f, reaches(recorder->calls, 2));
     CHECK(preparation->candidates.back() == std::vector<std::int64_t>{20});
     CHECK(preparation->masks.back() == std::vector<c::DeliveryProjectionMask>{c::ALL_DELIVERY_PROJECTIONS});
     CHECK(recorder->values == std::vector<std::int64_t>{10, 20});
@@ -8414,46 +8425,48 @@ TEST_CASE("pre-offer physical prefix crosses a fenced live row and a withdrawn c
         REQUIRE(ticket->result()->status == m::CommandStatus::APPLIED);
     };
 
+    const auto waitRows = [&](std::size_t count) {
+        pump(false, false, [&, count] {
+            return f.queue.resources(handle)->queuedRecords == count;
+        });
+    };
     addInitial(0, 1);
     send(f, {{0, u"ALPHA", 2, 11}}, true);
-    pump(false, false, [&] {
-        return f.queue.resources(handle)->queuedRecords == 2;
-    });
+    waitRows(2);
     addInitial(1, 3);
     addInitial(2, 4);
     addInitial(3, 5);
+    // This live-only update is a fenced tail after the last retained candidate.
+    send(f, {{0, u"DELTA", 2, 41}}, true);
+    waitRows(6);
     const std::array kept{keys[0], keys[2], keys[3]};
     auto removed = handle.replace(kept, submit);
     REQUIRE(removed);
     pump(true, false, [&] {
-        return removed->result().has_value() && statistics->snapshot().pendingEvents == 20;
+        return removed->result().has_value() && statistics->snapshot().pendingEvents == 25;
     });
     REQUIRE(removed->result()->status == m::CommandStatus::APPLIED);
-    REQUIRE(f.queue.resources(handle)->queuedRecords == 5);
+    REQUIRE(f.queue.resources(handle)->queuedRecords == 6);
 
     auto preparation = std::make_shared<PrefixWitness>();
     preparation->occupied = 1;
+    preparation->limitReseal = true;
     preparation->accept = [](std::size_t count, m::QueueWork &) {
         return std::min<std::size_t>(2, count);
     };
     REQUIRE(m::detail::QueueScheduleAccess::setPreOffer(f.queue, handle, preparation));
-    pump(true, true, [&] {
-        return preparation->attempts == 1;
-    });
+    pump(true, true, reaches(preparation->attempts, 1));
     CHECK(preparation->aborts == 1);
     REQUIRE(preparation->candidates.front() == std::vector<std::int64_t>{10, 30, 40});
-    CHECK(f.queue.resources(handle)->queuedRecords == 5);
+    CHECK(f.queue.resources(handle)->queuedRecords == 6);
     CHECK(statistics->snapshot().inFlightEvents == 0);
-    pump(true, true, [&] {
-        return recorder->calls == 1;
-    });
+    pump(true, true, reaches(recorder->calls, 1));
     REQUIRE(recorder->values == std::vector<std::int64_t>{10, 30});
-    CHECK(f.queue.resources(handle)->queuedRecords == 1);
-    CHECK(statistics->snapshot().pendingEvents == 5);
+    CHECK(preparation->reservedVisits == 2 * 4 + 3 * 2); // Four FIFO slots to reach two selected rows.
+    CHECK(f.queue.resources(handle)->queuedRecords == 2);
+    CHECK(statistics->snapshot().pendingEvents == 10);
     CHECK(statistics->snapshot().discardedEvents.value == 10);
-    pump(true, true, [&] {
-        return recorder->calls == 2;
-    });
+    pump(true, true, reaches(recorder->calls, 2));
     CHECK(recorder->values == std::vector<std::int64_t>{10, 30, 40});
     CHECK(preparation->armed == 2);
     CHECK(preparation->attempts == 3);
@@ -8468,7 +8481,7 @@ TEST_CASE("pre-offer physical prefix crosses a fenced live row and a withdrawn c
     });
     const auto counts = handle.terminal()->counts;
     CHECK(counts.withdrawn == 1);
-    CHECK(counts.discarded == 1);
+    CHECK(counts.discarded == 2);
     CHECK(counts.callbackCompletedRecords == 3);
 }
 

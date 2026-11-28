@@ -8,6 +8,8 @@
 
 namespace org::ttldtor::qdcxx::client::detail {
 /** Pure allowances for one logical registration. Native lanes share the same callback capacity. */
+struct ReceiverPreOffer;
+
 struct ReceiverGrants {
     std::shared_ptr<core::detail::RecordByteState> callback;
     std::shared_ptr<core::detail::RecordByteState> retained;
@@ -63,9 +65,9 @@ class ReceiverFixedReservation {
  * @param price Exact fixed/control and array backing for one selected lane.
  */
 template <class Selection, class Present, class Price>
-void reserveMissingReceiverLanes(std::optional<ReceiverFixedReservation> &fixed,
-                                 const std::shared_ptr<core::detail::RecordByteState> &child,
-                                 const std::array<Selection, 3> &selected, Present present, Price price) {
+std::size_t reserveMissingReceiverLanes(std::optional<ReceiverFixedReservation> &fixed,
+                                        const std::shared_ptr<core::detail::RecordByteState> &child,
+                                        const std::array<Selection, 3> &selected, Present present, Price price) {
     std::size_t allBytes = 0;
     std::size_t missingBytes = 0;
 
@@ -84,6 +86,8 @@ void reserveMissingReceiverLanes(std::optional<ReceiverFixedReservation> &fixed,
         throw core::detail::RecordBlockError::CAPACITY_EXCEEDED;
 
     fixed.emplace(child, missingBytes);
+
+    return allBytes;
 }
 
 /** Keep each successful native lane immediately, including on a subsequent temporary or permanent refusal.
@@ -112,6 +116,8 @@ struct ReceiverGrantOpen {
     const ReceiverGrants &grants;
     std::optional<core::detail::RecordBlockError> failure{};
     ReceiverFixedReservation *fixed = nullptr; ///< Borrowed for this synchronous open only.
+
+    std::shared_ptr<ReceiverPreOffer> preparation; ///< Same paid control as the typed consumer.
 
     template <class T, class... Args> std::shared_ptr<T> allocate(Args &&...args) const {
         if (fixed)

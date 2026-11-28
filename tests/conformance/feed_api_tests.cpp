@@ -6621,12 +6621,15 @@ TEST_CASE("MIXED registers all three byte-funded lanes before publishing a singl
     struct Output {
         std::mutex mutex;
         std::vector<std::int64_t> sequence;
+        std::vector<std::size_t> batches;
     };
 
     auto output = std::make_shared<Output>();
     auto listeners = std::make_shared<d::ListenerSnapshot>();
     api::Subscription<api::RegisteredEvent>::Listener listener = [output](std::span<const api::RegisteredEvent> batch) {
         std::lock_guard lock(output->mutex);
+
+        output->batches.push_back(batch.size());
 
         for (const auto &event : batch)
             output->sequence.push_back(std::get<events::TimeAndSale>(event).getIndex());
@@ -6650,18 +6653,26 @@ TEST_CASE("MIXED registers all three byte-funded lanes before publishing a singl
 
         return bytes;
     };
-    limits.callbackBytes = laneBytes(profiles.ticker, split.ticker) + laneBytes(profiles.stream, split.stream) +
-                           laneBytes(profiles.history, split.history);
-    bool tooSmall = false;
+    const auto fixed = laneBytes(profiles.ticker, split.ticker) + laneBytes(profiles.stream, split.stream) +
+                       laneBytes(profiles.history, split.history);
+    limits.callbackBytes = fixed;
+    // IBM is inline and the two sale strings are null. One real callback needs just this fresh vector element.
+    constexpr auto payload = sizeof(api::RegisteredEvent);
+    bool tooSmall = false, fixedOnly = false;
     SUBCASE("complete native footprint exceeds the child by one byte") {
         --limits.callbackBytes;
         tooSmall = true;
     }
-    SUBCASE("complete footprint fits after the foreign byte releases") {
+    SUBCASE("the exact native floor registers but cannot admit the first real DTO") {
+        fixedOnly = true;
+    }
+    SUBCASE("complete footprint plus one real DTO fits after the foreign bytes release") {
+        limits.callbackBytes += payload;
     }
     port->receivingGrants = d::grantTypedRegistration(*runtime.control, limits, port->eventSelection, true, false);
     auto child = port->receivingGrants.callback;
-    auto packet = d::reserveCallbackPacket(child, 1);
+    const auto foreign = tooSmall || fixedOnly ? 1 : payload + 1;
+    auto packet = d::reserveCallbackPacket(child, foreign);
     REQUIRE(packet);
     endpoint->subscriptions = {port};
     runtime.control->endpoints.front() = endpoint;
@@ -6687,7 +6698,7 @@ TEST_CASE("MIXED registers all three byte-funded lanes before publishing a singl
             CHECK(port->diagnostic.receivingResource->cause == api::ReceivingResourceCause::OVERSIZED);
             CHECK(port->revision == revision);
         }
-        CHECK(child->peak.load() == 1);
+        CHECK(child->peak.load() == foreign);
         CHECK(port->statistics->snapshot().activeSelectors == 0);
         CHECK_FALSE(source.snapshot().sessions.front().matched);
         packet.value() = {};
@@ -6714,7 +6725,7 @@ TEST_CASE("MIXED registers all three byte-funded lanes before publishing a singl
         CHECK(port->diagnostic.code == api::ErrorCode::NONE);
         CHECK(port->revision == revision);
         // Even one native lane would raise this monotonic high-water mark.
-        CHECK(child->peak.load() == 1);
+        CHECK(child->peak.load() == foreign);
         CHECK(port->statistics->snapshot().activeSelectors == 0);
     }
 
@@ -6731,8 +6742,37 @@ TEST_CASE("MIXED registers all three byte-funded lanes before publishing a singl
         CHECK(port->state == api::SubscriptionState::ACTIVE);
         CHECK(port->diagnostic.code == api::ErrorCode::NONE);
     }
-    CHECK(child->used.load() == limits.callbackBytes);
+    CHECK(child->used.load() == fixed);
+
+    if (fixedOnly) {
+        source.allowReply(0);
+        REQUIRE(eventually([&] {
+            std::lock_guard lock(port->mutex);
+
+            return port->diagnostic.receivingResource.has_value();
+        }));
+        {
+            std::lock_guard lock(port->mutex);
+            CHECK(port->diagnostic.receivingResource->domain == api::ReceivingResourceDomain::CALLBACK_DELIVERY);
+            CHECK(port->diagnostic.receivingResource->cause == api::ReceivingResourceCause::OVERSIZED);
+        }
+        CHECK(port->statistics->snapshot().deliveredEvents.value == 0);
+        runtime.shutdown();
+        CHECK(child->used.load() == 0);
+
+        return;
+    }
+
+    auto occupied = d::reserveCallbackPacket(child, 1);
+    REQUIRE(occupied);
     source.allowReply(0);
+    REQUIRE(eventually([&] {
+        return port->statistics->snapshot().pendingEvents == rows.size();
+    }));
+    CHECK(port->statistics->snapshot().inFlightEvents == 0);
+    CHECK(port->statistics->snapshot().deliveredEvents.value == 0);
+    CHECK(child->used.load() == fixed + 1);
+    occupied.value() = {};
     REQUIRE(eventually([&] {
         return port->statistics->snapshot().deliveredEvents.value == rows.size();
     }));
@@ -6740,6 +6780,7 @@ TEST_CASE("MIXED registers all three byte-funded lanes before publishing a singl
         std::lock_guard lock(output->mutex);
         const std::vector<std::int64_t> expected{17, 23};
         CHECK(output->sequence == expected);
+        CHECK(output->batches == std::vector<std::size_t>{1, 1});
     }
     runtime.shutdown();
     CHECK(port->retired.load());

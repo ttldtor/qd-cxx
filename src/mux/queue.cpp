@@ -1629,6 +1629,26 @@ std::span<const MuxRecordView> detail::QueuePreOfferSelection::records() const n
     return batch_->views;
 }
 
+std::optional<detail::QueuePreOfferWork> detail::QueuePreOfferSelection::resealWork(std::size_t rows) const noexcept {
+    if (rows > size_)
+        return std::nullopt;
+
+    if (!rows || rows == size_)
+        return QueuePreOfferWork{};
+
+    // Every selected suffix row occupies a physical FIFO row. A range scan also visits at most fifoSlots_.
+    const auto slots = std::min(fifoSlots_, fifoRows_ - (size_ - rows));
+    const auto slotSize = batch_->streamRanges.empty() ? sizeof(std::uint8_t) : sizeof(detail::StreamRange);
+    try {
+        const auto scans = product(slots, 2);
+
+        return QueuePreOfferWork{sum(scans, product(rows, 3)), 0,
+                                 sum(product(scans, slotSize), product(batch_->budget->limits.batchBytes, 2))};
+    } catch (QueueError) {
+        return std::nullopt;
+    }
+}
+
 std::size_t detail::QueuePreOfferSelection::rangeCount() const noexcept {
     return batch_->views.empty() ? batch_->streamRanges.size() : 0;
 }
@@ -3510,7 +3530,8 @@ struct MuxQueue::State {
      * @param retainedOnly Route/select only newly constructed cached initial projections for callbacks.
      * @return Whether the phase advanced, or typed rejection without fabricated completion.
      */
-    std::expected<bool, QueueFailure> callback(Client &c, QueueWork &work, bool retainedOnly);
+    std::expected<bool, QueueFailure> callback(Client &c, QueueWork &work, bool retainedOnly,
+                                               detail::QueuePreOfferWork turnStart);
     /** Apply or cancel one whole accepted ordinary command.
      * @param c Current serialized registration.
      * @param work Complete caller credits, including candidate disposal.
@@ -5525,7 +5546,8 @@ std::expected<bool, QueueFailure> MuxQueue::State::routeStreamBytes(QueueWork &w
     }
 }
 
-std::expected<bool, QueueFailure> MuxQueue::State::callback(Client &c, QueueWork &work, bool retainedOnly) {
+std::expected<bool, QueueFailure> MuxQueue::State::callback(Client &c, QueueWork &work, bool retainedOnly,
+                                                            detail::QueuePreOfferWork turnStart) {
     if ((!c.size && !c.streamRange.count) || c.sync || c.paused || !c.consumer || reset.phase != ResetPhase::NONE ||
         c.port->advertisedNotice.load() || (c.closing && c.stopMode == 2) || c.port->stop.load() == 2 ||
         (c.statistics && c.statistics->sharedCallbackInFlight.load(std::memory_order_acquire))) {
@@ -5535,6 +5557,7 @@ std::expected<bool, QueueFailure> MuxQueue::State::callback(Client &c, QueueWork
     try {
         bool snapshotDuringInterval = false;
         std::size_t selected = 0, selectedWeight = 0, prefix = 0;
+        std::size_t lastSelectedRow = 0, lastSelectedSlot = 0;
         const bool streamSelection = c.streamRange.count != 0;
         constexpr std::uint8_t WITHDRAWN = 0;
         constexpr std::uint8_t FENCED = static_cast<std::uint8_t>(core::ALL_DELIVERY_PROJECTIONS + 1);
@@ -5677,7 +5700,12 @@ std::expected<bool, QueueFailure> MuxQueue::State::callback(Client &c, QueueWork
                     }
 
                     prefix += rows;
-                    selectedRanges += rows != 0;
+
+                    if (rows) {
+                        ++selectedRanges;
+                        lastSelectedRow = prefix;
+                        lastSelectedSlot = index + 1;
+                    }
 
                     if (rows != range.count)
                         break;
@@ -5767,6 +5795,7 @@ std::expected<bool, QueueFailure> MuxQueue::State::callback(Client &c, QueueWork
                     }
 
                     ++selected;
+                    lastSelectedRow = lastSelectedSlot = prefix + 1;
                     selectedWeight = sum(selectedWeight, static_cast<std::size_t>(std::popcount(surviving)));
                 }
             }
@@ -5951,7 +5980,8 @@ std::expected<bool, QueueFailure> MuxQueue::State::callback(Client &c, QueueWork
 
             executing = true;
             const auto backingBytes = detail::selectedBackingBytes(*batch, work);
-            const auto prepared = preparation->preparePrefix({*batch, selected, backingBytes}, work);
+            const auto prepared = preparation->preparePrefix(
+                {*batch, selected, backingBytes, lastSelectedRow, lastSelectedSlot, turnStart}, work);
 
             if (!prepared) {
                 return std::unexpected(prepared.error());
@@ -6928,6 +6958,7 @@ std::expected<QueueProgress, QueueFailure> MuxQueue::progressRetainedCache(Queue
 }
 
 std::expected<QueueProgress, QueueFailure> MuxQueue::progressImpl(QueueWork &work, ProgressMode mode) {
+    const detail::QueuePreOfferWork turnStart{work.visits, work.textUnits, work.bytes};
     try {
         debit(work.operations, 1);
 
@@ -7134,7 +7165,7 @@ std::expected<QueueProgress, QueueFailure> MuxQueue::progressImpl(QueueWork &wor
             kind = QueueProgressKind::COMMAND;
         } else if (activePhase == 2) {
             if (c && mode != ProgressMode::DEFER_CALLBACKS)
-                action = s.callback(*c, work, retainedOnly);
+                action = s.callback(*c, work, retainedOnly, turnStart);
 
             kind = QueueProgressKind::CALLBACK;
         } else if (activePhase == 3) {

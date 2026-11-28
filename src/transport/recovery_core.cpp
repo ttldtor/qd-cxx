@@ -1546,7 +1546,8 @@ std::expected<mux::MuxHandle, RecoveryReceiverFailure> RecoveryCore::openSubscri
 
     auto opened = client::detail::openObservedSubscriptionReceiver(
         *queue, configuration_.endpoint.schema(), family, configuration_.options.selectors, bindings, consumer,
-        receiverLimits, clientLimits, receiverWork, queueWork, observationPlan, {}, admission);
+        receiverLimits, clientLimits, receiverWork, queueWork, observationPlan,
+        admission ? admission->preparation : nullptr, admission);
 
     if (!opened) {
         return std::unexpected(RecoveryReceiverFailure{std::move(opened.error())});

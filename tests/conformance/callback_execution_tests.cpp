@@ -261,7 +261,9 @@ TEST_CASE("typed registration shares one MIXED grant and releases the registry r
             auto receiverWork = plan.work;
             std::array<qd::client::PreparedSubscriptionBinding, detail::MAXIMUM_RECEIVING_BINDINGS> bindings{};
             REQUIRE(detail::copyReceivingBindings(profile, plan, bindings, receiverWork));
-            auto native = detail::makeTypedRegistrationConsumer(closed, plan.projectionWork, profile.family);
+            std::shared_ptr<qd::client::detail::ReceiverPreOffer> preparation;
+            auto native = detail::makeTypedRegistrationConsumer(closed, plan.projectionWork, profile.family, nullptr,
+                                                                preparation, nativeBytes, profile.queueWork);
             weakConsumer = native;
             consumerControl = closed->receivingGrants.callback->used.load();
             REQUIRE(consumerControl > 0);
@@ -271,7 +273,7 @@ TEST_CASE("typed registration shares one MIXED grant and releases the registry r
             auto handle = qd::client::detail::openObservedSubscriptionReceiver(
                 *queue, profile.schema, profile.family, profile.recoveryOptions.selectors,
                 std::span(bindings).first(plan.bindingCount), native, plan.limits, profile.clientLimits, receiverWork,
-                queueWork, &observation, {}, &admission);
+                queueWork, &observation, preparation, &admission);
             REQUIRE(handle);
             REQUIRE(observation);
             CHECK(closed->receivingGrants.callback->used.load() == nativeBytes);

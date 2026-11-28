@@ -7,6 +7,11 @@
 #include <utility>
 
 namespace org::ttldtor::qdcxx::mux::detail {
+/** Three independent owner-turn axes shared with typed projection. */
+struct QueuePreOfferWork {
+    std::size_t visits, textUnits, bytes;
+};
+
 /** Non-retainable prospective selection. Pins and all borrowed values expire after prepare/commit.
  * Complete record graphs remain paid in the queue; a generic retention adapter must separately reserve
  * backingBytes() in its own grant before commit. Typed-only preparation exposes no generic retain operation.
@@ -17,8 +22,13 @@ class QueuePreOfferSelection {
     std::size_t size_;
     std::size_t backingBytes_;
 
-    QueuePreOfferSelection(const QueueBatch &batch, std::size_t size, std::size_t bytes) noexcept
-        : batch_(&batch), size_(size), backingBytes_(bytes) {
+    std::size_t fifoRows_, fifoSlots_;
+    QueuePreOfferWork turnStart_;
+
+    QueuePreOfferSelection(const QueueBatch &batch, std::size_t size, std::size_t bytes, std::size_t fifoRows,
+                           std::size_t fifoSlots, QueuePreOfferWork turnStart) noexcept
+        : batch_(&batch), size_(size), backingBytes_(bytes), fifoRows_(fifoRows), fifoSlots_(fifoSlots),
+          turnStart_(turnStart) {
     }
 
     public:
@@ -35,6 +45,16 @@ class QueuePreOfferSelection {
     /** @return Complete transitive selected graph and composite allocator requests, shared backing once. */
     [[nodiscard]] std::size_t backingBytes() const noexcept {
         return backingBytes_;
+    }
+
+    /** Upper bound for the one rebuild after accepting a positive short prefix. Querying never debits work.
+     * A full or empty response needs no rebuild. An invalid or unrepresentable prefix has no allowance.
+     */
+    [[nodiscard]] std::optional<QueuePreOfferWork> resealWork(std::size_t rows) const noexcept;
+
+    /** Credits entering this owner progress call, before selecting the candidate. */
+    [[nodiscard]] QueuePreOfferWork turnStart() const noexcept {
+        return turnStart_;
     }
 
     /** @return Compact range count; ordinary selections expose only records(). */
