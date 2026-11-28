@@ -376,6 +376,12 @@ void validateEndpointOptions(const EndpointOptions &options) {
     const auto durationValid = [](std::chrono::milliseconds value) {
         return value.count() > 0 && value.count() <= INT_MAX;
     };
+    const auto bytePolicy = options.receivingResourcePolicy &&
+                            std::holds_alternative<ReceivingByteResourcePolicy>(*options.receivingResourcePolicy);
+    const auto receiveBytes = options.maximumReceiveMessageBytes;
+    const auto receiveBodyValid = bytePolicy ? receiveBytes != 0 && receiveBytes <= INT_MAX
+                                             : receiveBytes >= EndpointOptions::DEFAULT_RECEIVE_MESSAGE_BYTES &&
+                                                   receiveBytes <= EndpointOptions::MAXIMUM_RECEIVE_MESSAGE_BYTES;
 
     if ((options.contract != DeliveryContract::TICKER && options.contract != DeliveryContract::STREAM &&
          options.contract != DeliveryContract::HISTORY && options.contract != DeliveryContract::MIXED) ||
@@ -385,9 +391,7 @@ void validateEndpointOptions(const EndpointOptions &options) {
         (options.maximumAttempts > 1 && !durationValid(options.retryDelay)) || options.batchRecords == 0 ||
         options.batchRecords > EndpointOptions::MAXIMUM_BATCH_RECORDS || options.pendingRecords == 0 ||
         options.pendingRecords > EndpointOptions::MAXIMUM_PENDING_RECORDS ||
-        options.batchRecords > options.pendingRecords ||
-        options.maximumReceiveMessageBytes < EndpointOptions::DEFAULT_RECEIVE_MESSAGE_BYTES ||
-        options.maximumReceiveMessageBytes > EndpointOptions::MAXIMUM_RECEIVE_MESSAGE_BYTES) {
+        options.batchRecords > options.pendingRecords || !receiveBodyValid) {
         reject(ErrorCode::INVALID_ARGUMENT, "endpoint-options");
     }
 }

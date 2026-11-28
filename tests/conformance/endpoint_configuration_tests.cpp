@@ -79,6 +79,37 @@ TEST_CASE("receiving configuration distinguishes requested byte policy from an a
             static_cast<void>(api::EndpointConfiguration::create(options));
         });
     };
+
+    // Byte admission accepts the protocol body range independently of the legacy receiving envelope.
+    constexpr auto MAXIMUM_PROTOCOL_BODY_BYTES = static_cast<std::size_t>(std::numeric_limits<int>::max());
+
+    for (const auto bytes : {std::size_t{1}, api::EndpointOptions::DEFAULT_RECEIVE_MESSAGE_BYTES - 1,
+                             api::EndpointOptions::MAXIMUM_RECEIVE_MESSAGE_BYTES + 1, MAXIMUM_PROTOCOL_BODY_BYTES}) {
+        options.maximumReceiveMessageBytes = bytes;
+        const auto result = refused();
+        CHECK(result == api::ErrorCode::NONE);
+
+        if (result == api::ErrorCode::NONE) {
+            CHECK(api::EndpointConfiguration::create(options).options().maximumReceiveMessageBytes == bytes);
+        }
+
+        auto legacy = options;
+        legacy.receivingResourcePolicy = api::ReceivingLegacyCountPolicy{};
+        CHECK(error([&] {
+                  static_cast<void>(api::EndpointConfiguration::create(legacy));
+              }) == api::ErrorCode::INVALID_ARGUMENT);
+        legacy.receivingResourcePolicy.reset();
+        CHECK(error([&] {
+                  static_cast<void>(api::EndpointConfiguration::create(legacy));
+              }) == api::ErrorCode::INVALID_ARGUMENT);
+    }
+
+    for (const auto bytes : {std::size_t{0}, MAXIMUM_PROTOCOL_BODY_BYTES + 1}) {
+        options.maximumReceiveMessageBytes = bytes;
+        CHECK(refused() == api::ErrorCode::INVALID_ARGUMENT);
+    }
+
+    options.maximumReceiveMessageBytes = api::EndpointOptions::DEFAULT_RECEIVE_MESSAGE_BYTES;
     options.batchRecords = 2;
     CHECK(refused() == api::ErrorCode::INVALID_ARGUMENT);
     options.receivingResourcePolicy = api::ReceivingLegacyCountPolicy{};

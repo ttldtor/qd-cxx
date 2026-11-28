@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 #include "callback_execution.hpp"
 #include "../core/delivery_statistics.hpp"
+#include "../core/qualified_record_control.hpp"
 #include "../mux/queue_schedule.hpp"
 #include "feed_internal.hpp"
 #include "subscription_observer.hpp"
@@ -144,11 +145,20 @@ struct CallbackGrant {
     }
 };
 
-std::size_t grantCharge(std::size_t payload) {
-    const auto control =
-        core::detail::recordControlBytes<CallbackGrant>(core::detail::RecordByteReservation{}, payload);
+/** Only generic generations carry a directory for detached retained packets. */
+struct RetainedGrant : CallbackGrant {
+    mux::detail::RetainedRegistry registry;
+    using CallbackGrant::CallbackGrant;
+};
 
-    return core::detail::recordByteSum(control, payload);
+std::size_t grantCharge(std::size_t payload) {
+    constexpr auto qualified = core::detail::qualifiedRecordControlBytes<CallbackGrant>();
+
+    if constexpr (qualified.has_value())
+        return core::detail::recordByteSum(*qualified, payload);
+    else
+        return core::detail::recordByteSum(
+            core::detail::recordControlBytes<CallbackGrant>(core::detail::RecordByteReservation{}, payload), payload);
 }
 } // namespace
 
@@ -218,6 +228,11 @@ client::detail::ReceiverGrants grantReceiverGeneration(const std::shared_ptr<cor
                                                        const std::shared_ptr<core::detail::RecordByteState> &retained,
                                                        const ReceivingConsumerBytes &limits, bool exposesRetention,
                                                        std::size_t fixedCallbackBytes) {
+    constexpr auto retainedControl = core::detail::qualifiedRecordControlBytes<RetainedGrant>();
+
+    if (exposesRetention && !retainedControl)
+        refuseRegistrationBytes(ReceivingResourceDomain::RETAINED, core::detail::RecordBlockError::INVALID_RANGE);
+
     client::detail::ReceiverGrants result;
     auto grant = grantCallbackBytes(callback, limits.callbackBytes, fixedCallbackBytes);
 
@@ -227,12 +242,26 @@ client::detail::ReceiverGrants grantReceiverGeneration(const std::shared_ptr<cor
     result.callback = std::move(*grant);
 
     if (exposesRetention) {
-        grant = grantCallbackBytes(retained, limits.retainedBytes);
+        using namespace core::detail;
 
-        if (!grant)
-            refuseRegistrationBytes(ReceivingResourceDomain::RETAINED, grant.error());
+        if (!retained || !limits.retainedBytes)
+            refuseRegistrationBytes(ReceivingResourceDomain::RETAINED, RecordBlockError::INVALID_RANGE);
 
-        result.retained = std::move(*grant);
+        try {
+            const auto bytes = recordByteSum(limits.retainedBytes, *retainedControl);
+            RecordByteReservation reservation(retained, bytes);
+            auto provider = reservation.transferToAllocator(*retainedControl);
+            auto owner =
+                std::allocate_shared<RetainedGrant>(RecordBlockAllocator<RetainedGrant>{*provider, false, true},
+                                                    std::move(reservation), limits.retainedBytes);
+            result.retained = {owner, &owner->packets};
+            owner->registry.child = result.retained;
+            result.retentionRegistry = {owner, &owner->registry};
+        } catch (RecordBlockError error) {
+            refuseRegistrationBytes(ReceivingResourceDomain::RETAINED, error);
+        } catch (const std::bad_alloc &) {
+            refuseRegistrationBytes(ReceivingResourceDomain::RETAINED, RecordBlockError::ALLOCATION_FAILURE);
+        }
     }
 
     return result;

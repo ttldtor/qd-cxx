@@ -290,7 +290,8 @@ struct EndpointOptions {
     std::chrono::milliseconds aggregationPeriod{0};       ///< Local delivery cadence; zero selects immediate delivery.
     std::optional<VerifiedTlsOptions> tls; ///< Explicit verified network transport. Absence selects plain TCP.
     std::size_t maximumReceiveMessageBytes =
-        DEFAULT_RECEIVE_MESSAGE_BYTES; ///< Incoming QTP type and payload bytes, 8192..65536, excluding length prefix.
+        DEFAULT_RECEIVE_MESSAGE_BYTES; ///< Incoming QTP type and payload bytes, excluding the length prefix.
+    ///< The legacy profile accepts 8192..65536; explicit byte configuration accepts 1..INT_MAX.
     std::optional<ReceivingResourcePolicy> receivingResourcePolicy;
     ///< Omission preserves the current count profile during migration.
 };

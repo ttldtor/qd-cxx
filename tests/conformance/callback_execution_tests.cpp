@@ -483,12 +483,15 @@ TEST_CASE("runtime callback and retained parents fund live generations and trans
     auto trial = detail::grantCallbackBytes(probe.state(), limits.callbackBytes);
     REQUIRE(trial);
     const auto grantBytes = probe.usedBytes();
-    const auto control = grantBytes - limits.callbackBytes;
     trial->reset();
+    RecordByteBudget retainedProbe(65536);
+    auto genericTrial = detail::grantReceiverGeneration(probe.state(), retainedProbe.state(), limits, true);
+    const auto retainedGrantBytes = retainedProbe.usedBytes();
+    genericTrial = {};
     const auto fixed = PolicyPool::storageBytes(4);
     auto callback =
         std::make_shared<detail::RuntimeCallbackBytes>(fixed + PolicyPool::PACKET_BYTES + 2 * grantBytes, 4, 4);
-    RecordByteBudget retained(limits.retainedBytes + control);
+    RecordByteBudget retained(retainedGrantBytes);
     auto pool = PolicyPool::create(callback);
     CHECK(callback->used.load() == fixed);
     CHECK(callback->fixedBytes.load() == fixed);

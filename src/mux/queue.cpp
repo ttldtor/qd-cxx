@@ -7,11 +7,13 @@
 #include "../collectors/stream_retention.hpp"
 #include "../collectors/ticker_transaction.hpp"
 #include "../core/delivery_statistics.hpp"
+#include "../core/qualified_record_control.hpp"
 #include "../protocol/shared_record_access.hpp"
 #include "interest_transaction.hpp"
 #include "publisher_stream_batch.hpp"
 #include "qd/protocol/incoming_subscription.hpp"
 #include "queue_replace.hpp"
+#include "queue_retained_owner.hpp"
 #include "queue_schedule.hpp"
 
 #include <algorithm>
@@ -1163,8 +1165,9 @@ struct QueueCommand {
 
 /** Producer-safe finite command/control port; no callable/source/owner. */
 struct QueuePort {
-    BudgetLease budget;                               ///< Generation maxima and pure counters.
-    std::shared_ptr<const QueueOrigin> origin;        ///< Detached exact origin.
+    std::atomic<RetentionRefusal> retentionRefusal{RetentionRefusal::NONE}; ///< Published by the owner before terminal.
+    BudgetLease budget;                                                     ///< Generation maxima and pure counters.
+    std::shared_ptr<const QueueOrigin> origin;                              ///< Detached exact origin.
     std::size_t slot = 0;                             ///< Fixed internal slot, not sufficient public identity.
     std::uint64_t generation = 0;                     ///< Non-reused public generation.
     Vector<core::RecordContext> contexts;             ///< Fixed pure exact producer validation.
@@ -1533,10 +1536,40 @@ struct QueueBatch {
     }
 };
 
+// The queue implementation owns the allocated types' ABI profile, including for callers built in other TUs.
+template <class T> std::size_t retainedControl() {
+    constexpr auto bytes = core::detail::qualifiedRecordControlBytes<T>();
+
+    if (!bytes)
+        throw QueueError::RESOURCE_POLICY_CONFLICT;
+
+    return *bytes;
+}
+
+template std::size_t retainedControl<RetainedPart>();
+template std::size_t retainedControl<RetainedBatchOwner>();
+template std::size_t retainedControl<RetainedIndex>();
+template std::size_t retainedControl<RetainedSlot>();
+
+/** Queue allocations kept by the final composite, excluding the owners it references. */
+std::size_t retainedComposite(const QueueBatch &batch, std::size_t roots, std::size_t views, std::size_t ranges) {
+    const auto control = batch.budget->context->controlBytes[static_cast<std::size_t>(ControlKind::BATCH)];
+
+    return sum(control, sum(product(roots, sizeof(std::shared_ptr<const QueueRecord>)),
+                            sum(product(views, sizeof(MuxRecordView)), product(ranges, sizeof(StreamRange)))));
+}
+
+/** Complete physical arrays retained even by one selected row of a homogeneous run. */
+std::size_t retainedRunBytes(const StreamRun &run) {
+    return sum(run.budget->context->controlBytes[static_cast<std::size_t>(ControlKind::STREAM_RUN)],
+               sum(product(run.rows.capacity(), sizeof(PublisherStreamRow)),
+                   product(run.payloads.capacity(), sizeof(std::shared_ptr<ClientPayloadLease>))));
+}
+
 /** Price every selected transitive owner once while all of its backing remains paid by this client.
  * @param batch Prospective batch, without logical range ownership.
  * @param work Explicit attempted graph inspections and byte arithmetic.
- * @return Full graph liability for a separately prepaid generic retention escrow.
+ * @return Aggregate queue backing for a preparation without a separate retained-domain capability.
  */
 std::size_t selectedBackingBytes(const QueueBatch &batch, QueueWork &work) {
     struct PricingReset {
@@ -1568,10 +1601,8 @@ std::size_t selectedBackingBytes(const QueueBatch &batch, QueueWork &work) {
     } reset{batch};
 
     const auto &controls = batch.budget->context->controlBytes;
-    auto bytes = sum(controls[static_cast<std::size_t>(ControlKind::BATCH)],
-                     sum(product(batch.roots.capacity(), sizeof(std::shared_ptr<const QueueRecord>)),
-                         sum(product(batch.views.capacity(), sizeof(MuxRecordView)),
-                             product(batch.streamRanges.capacity(), sizeof(StreamRange)))));
+    auto bytes =
+        retainedComposite(batch, batch.roots.capacity(), batch.views.capacity(), batch.streamRanges.capacity());
     const auto priceLease = [&](const std::shared_ptr<ClientPayloadLease> &lease) {
         if (lease && !lease->callbackPriced) {
             bytes = sum(bytes, sum(lease->bytes, controls[static_cast<std::size_t>(ControlKind::CLIENT_PAYLOAD)]));
@@ -1613,9 +1644,7 @@ std::size_t selectedBackingBytes(const QueueBatch &batch, QueueWork &work) {
         }
 
         run->callbackPriced = true;
-        bytes = sum(bytes, sum(controls[static_cast<std::size_t>(ControlKind::STREAM_RUN)],
-                               sum(product(run->rows.capacity(), sizeof(PublisherStreamRow)),
-                                   product(run->payloads.capacity(), sizeof(std::shared_ptr<ClientPayloadLease>)))));
+        bytes = sum(bytes, retainedRunBytes(*run));
 
         for (const auto &lease : run->payloads) {
             priceLease(lease);
@@ -1625,19 +1654,171 @@ std::size_t selectedBackingBytes(const QueueBatch &batch, QueueWork &work) {
     return bytes;
 }
 
+void retainedPayload(RetainedAttempt &attempt, const ClientPayloadLease &lease) {
+    const auto &controls = lease.budget->context->controlBytes;
+    const auto &owner = *lease.owner;
+
+    if (!attempt.edge(RetainedKind::CLIENT_PAYLOAD, &lease,
+                      controls[static_cast<std::size_t>(ControlKind::CLIENT_PAYLOAD)]))
+        return;
+
+    auto bytes = sum(controls[static_cast<std::size_t>(ControlKind::SHARED_RECORD)], owner.clientBytes);
+
+    if (owner.context->payloadIndex)
+        bytes = sum(bytes, owner.context->payloadIndex->nodeRequest.bytes);
+
+    if (!attempt.edge(RetainedKind::QUEUE_PAYLOAD, &owner, bytes))
+        return;
+
+    protocol::detail::SharedRecordAccess::visitRetainedBacking(
+        *owner.payload, &attempt, [](void *context, const protocol::detail::RetainedBacking &edge) {
+            using Kind = protocol::detail::RetainedBacking::Kind;
+            RetainedKind kind;
+
+            switch (edge.kind) {
+            case Kind::BATCH:
+                kind = RetainedKind::BATCH;
+                break;
+            case Kind::CATALOG:
+                kind = RetainedKind::CATALOG;
+                break;
+            case Kind::FIXED_SOURCE:
+                kind = RetainedKind::FIXED_SOURCE;
+                break;
+            case Kind::EVENT:
+                throw QueueError::INVALID_STATE;
+            }
+
+            static_cast<RetainedAttempt *>(context)->edge(kind, edge.identity, edge.bytes);
+        });
+}
+
+void retainedRecord(RetainedAttempt &attempt, const QueueRecord &record) {
+    const auto &controls = record.budget->context->controlBytes;
+
+    if (record.slab)
+        attempt.edge(RetainedKind::SLAB, record.slab,
+                     sum(controls[static_cast<std::size_t>(ControlKind::SLAB)], record.slab->capacity));
+    else
+        attempt.edge(RetainedKind::RECORD, &record,
+                     sum(controls[static_cast<std::size_t>(ControlKind::RECORD)], record.arena ? record.arenaSize : 0));
+
+    if (record.sharedPayload)
+        retainedPayload(attempt, *record.sharedPayload);
+}
+
+void retainedRun(RetainedAttempt &attempt, const StreamRun &run) {
+    if (attempt.edge(RetainedKind::RUN, &run, retainedRunBytes(run)))
+        for (const auto &lease : run.payloads)
+            retainedPayload(attempt, *lease);
+}
+
+/** Leave the last accepted prefix enough work for its single exact reseal. */
+struct RetainedWorkHold {
+    QueueWork &work;
+    QueuePreOfferWork saved;
+
+    RetainedWorkHold(QueueWork &remaining, QueuePreOfferWork allowance) : work(remaining), saved(allowance) {
+        retainedWork(work, saved.visits, saved.bytes);
+    }
+
+    ~RetainedWorkHold() {
+        work.visits += saved.visits;
+        work.bytes += saved.bytes;
+    }
+};
+
+std::size_t priceRetainedPrefix(RetainedAttempt &attempt, const QueueBatch &batch, const QueuePreOfferSelection &full,
+                                QueueWork &work) {
+    const auto stream = !batch.streamRanges.empty();
+    std::size_t range = 0, inside = 0, acceptedInside = 0;
+    QueuePreOfferWork fallback{};
+    bool pricedAny = false;
+
+    for (std::size_t index = 0; index < full.size(); ++index) {
+        const auto rows = index + 1;
+        try {
+            {
+                RetainedWorkHold hold(work, fallback);
+                retainedWork(work, 2, sizeof(MuxRecordView));
+                attempt.beginRow();
+
+                if (stream) {
+                    if (!inside)
+                        retainedRun(attempt, *batch.streamRanges[range].owner);
+                } else {
+                    retainedRecord(attempt, *batch.roots[index]);
+                }
+            }
+
+            const auto allowance = full.resealWork(rows);
+            const bool deliverable = allowance && allowance->visits <= work.visits && allowance->bytes <= work.bytes;
+
+            const auto direct =
+                retainedComposite(batch, stream ? 0 : rows, batch.views.empty() ? 0 : rows, stream ? range + 1 : 0);
+            attempt.accept(direct, stream ? range + 1 : 0, deliverable);
+            pricedAny = true;
+
+            if (deliverable)
+                fallback = *allowance;
+
+            if (stream) {
+                ++inside;
+
+                if (deliverable)
+                    acceptedInside = inside;
+
+                if (inside == batch.streamRanges[range].count) {
+                    ++range;
+                    inside = 0;
+                }
+            }
+        } catch (RetainedScratchPressure pressure) {
+            if (!attempt.selected()) {
+                if (pricedAny && pressure.cause != RecordBlockError::WOULD_BLOCK)
+                    throw QueueError::WORK_LIMIT;
+
+                throw;
+            }
+
+            break;
+        } catch (RecordBlockError error) {
+            if (error != RecordBlockError::WOULD_BLOCK && error != RecordBlockError::CAPACITY_EXCEEDED &&
+                error != RecordBlockError::SIZE_OVERFLOW)
+                throw;
+
+            if (!attempt.selected()) {
+                if (pricedAny && error != RecordBlockError::WOULD_BLOCK)
+                    throw QueueError::WORK_LIMIT;
+
+                throw;
+            }
+
+            break;
+        } catch (QueueError error) {
+            if (error != QueueError::WORK_LIMIT || !attempt.selected())
+                throw;
+
+            break;
+        }
+    }
+
+    return acceptedInside;
+}
+
 std::span<const MuxRecordView> detail::QueuePreOfferSelection::records() const noexcept {
-    return batch_->views;
+    return std::span(batch_->views).first(std::min(size_, batch_->views.size()));
 }
 
 std::optional<detail::QueuePreOfferWork> detail::QueuePreOfferSelection::resealWork(std::size_t rows) const noexcept {
     if (rows > size_)
         return std::nullopt;
 
-    if (!rows || rows == size_)
+    if (!rows || rows == originalSize_)
         return QueuePreOfferWork{};
 
     // Every selected suffix row occupies a physical FIFO row. A range scan also visits at most fifoSlots_.
-    const auto slots = std::min(fifoSlots_, fifoRows_ - (size_ - rows));
+    const auto slots = std::min(fifoSlots_, fifoRows_ - (originalSize_ - rows));
     const auto slotSize = batch_->streamRanges.empty() ? sizeof(std::uint8_t) : sizeof(detail::StreamRange);
     try {
         const auto scans = product(slots, 2);
@@ -1650,13 +1831,14 @@ std::optional<detail::QueuePreOfferWork> detail::QueuePreOfferSelection::resealW
 }
 
 std::size_t detail::QueuePreOfferSelection::rangeCount() const noexcept {
-    return batch_->views.empty() ? batch_->streamRanges.size() : 0;
+    return batch_->views.empty() ? std::min(ranges_, batch_->streamRanges.size()) : 0;
 }
 
 detail::PublisherStreamRange detail::QueuePreOfferSelection::range(std::size_t index) const noexcept {
     const auto &range = batch_->streamRanges[index];
+    const auto count = index + 1 == ranges_ ? std::min(lastRangeRows_, range.count) : range.count;
 
-    return {range.owner->common, std::span(range.owner->rows).subspan(range.first, range.count), range.selection};
+    return {range.owner->common, std::span(range.owner->rows).subspan(range.first, count), range.selection};
 }
 
 std::optional<std::uint64_t> detail::QueuePreOfferSelection::appliedDesiredRevision() const noexcept {
@@ -2179,6 +2361,11 @@ std::size_t recordArenaBytes(std::u16string_view symbol, std::span<const std::in
 
 /** Unique execution state; every actual collector/protocol owner remains in this serialization domain. */
 struct MuxQueue::State {
+    static detail::RetentionRefusal retainedOutcome(const MuxHandle &handle) noexcept {
+        return handle.port_ ? handle.port_->retentionRefusal.load(std::memory_order_acquire)
+                            : detail::RetentionRefusal::NONE;
+    }
+
     /** Paid participation in the current borrowed source offer; never retains an operational client. */
     struct RouteClientCursor {
         std::uint64_t generation = 0;
@@ -5979,9 +6166,70 @@ std::expected<bool, QueueFailure> MuxQueue::State::callback(Client &c, QueueWork
             } scope{executing, *preparation};
 
             executing = true;
-            const auto backingBytes = detail::selectedBackingBytes(*batch, work);
-            const auto prepared = preparation->preparePrefix(
-                {*batch, selected, backingBytes, lastSelectedRow, lastSelectedSlot, turnStart}, work);
+            std::optional<detail::RetainedAttempt> retention;
+            std::size_t maximum = selected, backingBytes = 0, ranges = SIZE_MAX, lastRangeRows = SIZE_MAX;
+
+            if (const auto *funding = preparation->retention()) {
+                try {
+                    if (!funding->registry || !funding->scratch || !funding->registry->matches(funding->child))
+                        return std::unexpected(QueueFailure{QueueError::INVALID_STATE, {}});
+
+                    const auto controls = sum(detail::retainedControl<detail::RetainedIndex>(),
+                                              sum(detail::retainedControl<detail::RetainedSlot>(),
+                                                  detail::retainedControl<detail::RetainedBatchOwner>()));
+                    detail::retainedWork(work, 6, product(controls, 2));
+                    retention.emplace(*funding, work);
+                    const detail::QueuePreOfferSelection full{*batch,          selected,         0,
+                                                              lastSelectedRow, lastSelectedSlot, turnStart};
+                    lastRangeRows = detail::priceRetainedPrefix(*retention, *batch, full, work);
+                    maximum = retention->selected();
+
+                    if (maximum < selected) {
+                        retention->discardAfter(maximum);
+                        retention->cut(maximum, retention->acceptedDirect());
+                    }
+
+                    ranges = retention->ranges();
+                    backingBytes = retention->backing();
+                    c.port->retentionRefusal.store(detail::RetentionRefusal::NONE, std::memory_order_release);
+                } catch (detail::RetainedScratchPressure pressure) {
+                    if (pressure.cause == core::detail::RecordBlockError::WOULD_BLOCK) {
+                        c.port->retentionRefusal.store(detail::RetentionRefusal::SCRATCH_OCCUPIED,
+                                                       std::memory_order_release);
+
+                        return false;
+                    }
+
+                    c.port->retentionRefusal.store(detail::RetentionRefusal::SCRATCH_OVERSIZED,
+                                                   std::memory_order_release);
+                    fail(c, {QueueError::RESOURCE_LIMIT, {}});
+
+                    return true;
+                } catch (core::detail::RecordBlockError error) {
+                    if (error == core::detail::RecordBlockError::WOULD_BLOCK) {
+                        c.port->retentionRefusal.store(detail::RetentionRefusal::OCCUPIED, std::memory_order_release);
+
+                        return false;
+                    }
+
+                    if (error == core::detail::RecordBlockError::CAPACITY_EXCEEDED ||
+                        error == core::detail::RecordBlockError::SIZE_OVERFLOW) {
+                        c.port->retentionRefusal.store(detail::RetentionRefusal::OVERSIZED, std::memory_order_release);
+                        fail(c, {QueueError::RESOURCE_LIMIT, {}});
+
+                        return true;
+                    }
+
+                    return std::unexpected(QueueFailure{QueueError::INVALID_STATE, {}});
+                }
+            } else {
+                backingBytes = detail::selectedBackingBytes(*batch, work);
+            }
+
+            const auto prepared =
+                preparation->preparePrefix({*batch, maximum, backingBytes, lastSelectedRow, lastSelectedSlot, turnStart,
+                                            selected, ranges, lastRangeRows},
+                                           work);
 
             if (!prepared) {
                 return std::unexpected(prepared.error());
@@ -5991,7 +6239,7 @@ std::expected<bool, QueueFailure> MuxQueue::State::callback(Client &c, QueueWork
                 return false;
             }
 
-            if (*prepared > selected)
+            if (*prepared > maximum)
                 return std::unexpected(QueueFailure{QueueError::INVALID_STATE, {}});
 
             if (*prepared < selected) {
@@ -6026,8 +6274,24 @@ std::expected<bool, QueueFailure> MuxQueue::State::callback(Client &c, QueueWork
                 }
 
                 selected = *prepared;
+
+                if (retention)
+                    retention->cut(selected,
+                                   detail::retainedComposite(*batch, streamSelection ? 0 : selected,
+                                                             batch->views.empty() ? 0 : selected, selectedRanges));
+
                 batch.reset();
                 buildBatch();
+            } else if (retention) {
+                retention->cut(selected,
+                               detail::retainedComposite(*batch, batch->roots.capacity(), batch->views.capacity(),
+                                                         batch->streamRanges.capacity()));
+            }
+
+            if (retention) {
+                const auto direct = detail::retainedComposite(*batch, batch->roots.capacity(), batch->views.capacity(),
+                                                              batch->streamRanges.capacity());
+                retention->seal(batch, selected, direct);
             }
 
             detail::QueuePreOfferCommit token(&consume, [](void *context) noexcept {
@@ -6039,6 +6303,9 @@ std::expected<bool, QueueFailure> MuxQueue::State::callback(Client &c, QueueWork
             if (!scope.consumed) {
                 return false;
             }
+
+            if (retention)
+                retention->publish();
         } else if (!consume()) {
             return false;
         }
@@ -7593,6 +7860,10 @@ detail::QueueScheduleAccess::bindPublicationSchema(MuxQueue &queue, std::shared_
 
 std::size_t detail::QueueScheduleAccess::streamQueuedRecords(const MuxQueue &queue) noexcept {
     return queue.state_ && queue.state_->stream ? queue.state_->stream->queuedRecords() : 0;
+}
+
+detail::RetentionRefusal detail::QueueScheduleAccess::retentionRefusal(const MuxHandle &handle) noexcept {
+    return MuxQueue::State::retainedOutcome(handle);
 }
 
 std::size_t detail::QueueScheduleAccess::pendingRecords(const MuxQueue &queue) noexcept {

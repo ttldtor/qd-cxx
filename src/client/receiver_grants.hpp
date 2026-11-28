@@ -3,6 +3,7 @@
 #pragma once
 
 #include "../core/shared_record_block.hpp"
+#include "../mux/queue_retention.hpp"
 
 #include <array>
 
@@ -13,6 +14,7 @@ struct ReceiverPreOffer;
 struct ReceiverGrants {
     std::shared_ptr<core::detail::RecordByteState> callback;
     std::shared_ptr<core::detail::RecordByteState> retained;
+    std::shared_ptr<mux::detail::RetainedRegistry> retentionRegistry;
 };
 
 /** Stack-owned allowance for the controls and mapper arrays of all still-unopened native lanes. */
@@ -47,6 +49,11 @@ class ReceiverFixedReservation {
     template <class T, class... Args> std::shared_ptr<T> allocate(Args &&...args) {
         const auto bytes = core::detail::recordControlBytes<T>(std::forward<Args>(args)...);
 
+        return allocatePriced<T>(bytes, std::forward<Args>(args)...);
+    }
+
+    /** Transfer a previously qualified allocator request from the fixed registration reservation. */
+    template <class T, class... Args> std::shared_ptr<T> allocatePriced(std::size_t bytes, Args &&...args) {
         if (bytes > remaining_)
             throw core::detail::RecordBlockError::INVALID_RANGE;
 

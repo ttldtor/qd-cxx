@@ -15,6 +15,7 @@
 #include "../../src/mux/queue_schedule.hpp"
 #include "../../src/protocol/local_event_owner.hpp"
 #include "../../src/protocol/shared_record_access.hpp"
+#include "mux_retained_escrow_fixture.hpp"
 #include "qd/encoding/compact.hpp"
 #include "qd/encoding/utf_char.hpp"
 #include "qd/encoding/utf_string.hpp"
@@ -4173,6 +4174,27 @@ void *operator new(std::size_t size) {
  */
 void *operator new[](std::size_t size) {
     return ::operator new(size);
+}
+
+/** Route nothrow requests through the same fault ordinal and malloc/free family. */
+void *operator new(std::size_t bytes, const std::nothrow_t &) noexcept {
+    try {
+        return ::operator new(bytes);
+    } catch (const std::bad_alloc &) {
+        return nullptr;
+    }
+}
+
+void *operator new[](std::size_t bytes, const std::nothrow_t &value) noexcept {
+    return ::operator new(bytes, value);
+}
+
+void operator delete(void *value, const std::nothrow_t &) noexcept {
+    ::operator delete(value);
+}
+
+void operator delete[](void *value, const std::nothrow_t &) noexcept {
+    ::operator delete[](value);
 }
 
 /** Release test ordinary backing.
@@ -9713,3 +9735,49 @@ TEST_CASE("byte STREAM mixed source forms preserve local FIFO order") {
     CHECK(f.queue.resources().recordBytes == 0);
     CHECK(f.queue.resources().dataItems == 0);
 }
+
+namespace org::ttldtor::qdcxx::test {
+protocol::LiveLimits escrowLiveLimits() {
+    return liveLimits();
+}
+
+protocol::LiveWork escrowLiveWork() {
+    return liveTurn();
+}
+
+protocol::LiveEvent receiveEscrowRow(protocol::LiveSession &session, std::int32_t value) {
+    (void)admit(session, ready());
+    (void)admit(session, description(41, 0));
+    const std::array input{Input{0, u"ALPHA", 1, value}};
+
+    return admit(session, data(input, 15));
+}
+
+void withEscrowSource(const std::function<void(EscrowSource &)> &run, bool shared) {
+    auto f = byteStream();
+    auto sw = liveTurn();
+    auto owner = protocol::detail::LocalEventOwner::create(liveLimits(), sw).value();
+
+    struct SourceContext {
+        Fixture &graph;
+        protocol::detail::LocalEventOwner &owner;
+    } context{f, owner};
+
+    auto submit = [](void *opaque) {
+        auto &source = *static_cast<SourceContext *>(opaque);
+        submitEvent(source.graph, flatEvent(source.graph.schema, source.owner, 10, false, 10), true);
+    };
+    EscrowSource source{f.queue,
+                        f.schema,
+                        byteClient(4, shared),
+                        turn,
+                        submitTurn,
+                        &context,
+                        submit,
+                        allocationFault,
+                        allocationAllowance,
+                        allocationRequests,
+                        {heldDeletePointer, deleteEntered, deleteContinue}};
+    run(source);
+}
+} // namespace org::ttldtor::qdcxx::test

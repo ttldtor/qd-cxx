@@ -1,6 +1,7 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/client/subscription_receiver.hpp"
+#include "../core/qualified_record_control.hpp"
 #include "../events/candle_receiving_limits.hpp"
 #include "../events/derived_order_sources.hpp"
 #include "../events/order_index_coordinate.hpp"
@@ -265,22 +266,29 @@ class SubscriptionReceiver : public mux::MuxConsumer, public mux::detail::QueueP
      */
     std::expected<bool, mux::QueueFailure> prepare(const mux::detail::QueuePreOfferSelection &selection,
                                                    mux::QueueWork &work) override {
-        return preparation_->prepare(plan_, selection, work);
+        return preparation_ ? preparation_->prepare(plan_, selection, work)
+                            : std::expected<bool, mux::QueueFailure>{true};
     }
 
     /** Forward the borrowed no-fail token. @param token Stack-only queue commit operation. */
     std::expected<std::size_t, mux::QueueFailure> preparePrefix(const mux::detail::QueuePreOfferSelection &selection,
                                                                 mux::QueueWork &work) override {
-        return preparation_->preparePrefix(plan_, selection, work);
+        return preparation_ ? preparation_->preparePrefix(plan_, selection, work)
+                            : std::expected<std::size_t, mux::QueueFailure>{selection.size()};
     }
 
     void commit(mux::detail::QueuePreOfferCommit &token) noexcept override {
-        preparation_->commit(token);
+        if (preparation_) {
+            preparation_->commit(token);
+        } else {
+            (void)token.consume();
+        }
     }
 
     /** Release the unarmed candidate through the pure adapter. */
     void abort() noexcept override {
-        preparation_->abort();
+        if (preparation_)
+            preparation_->abort();
     }
 
     /** @return Adapter-owned plan, borrowed only while this exact queue registration is live. */
@@ -301,14 +309,19 @@ class SubscriptionReceiver : public mux::MuxConsumer, public mux::detail::QueueP
 
 /** Generic registrations keep their independent retention allowance while the native receiver is alive. */
 class RetainableReceiver final : public SubscriptionReceiver {
-    std::shared_ptr<core::detail::RecordByteState> retained_;
+    mux::detail::QueueRetention retention_;
 
     public:
     RetainableReceiver(ReceiverPlan plan, std::shared_ptr<SubscriptionConsumer> consumer,
-                       std::shared_ptr<ReceiverPreOffer> preparation,
-                       std::shared_ptr<core::detail::RecordByteState> retained)
+                       std::shared_ptr<ReceiverPreOffer> preparation, const ReceiverGrants &grants)
         : SubscriptionReceiver(std::move(plan), std::move(consumer), std::move(preparation)),
-          retained_(std::move(retained)) {
+          retention_{grants.retained, grants.retentionRegistry, grants.callback} {
+        retention_.scratchFloor = core::detail::recordByteSum(
+            observationPlan()->backing.size(), *core::detail::qualifiedRecordControlBytes<RetainableReceiver>());
+    }
+
+    const mux::detail::QueueRetention *retention() const noexcept override {
+        return &retention_;
     }
 };
 
@@ -318,9 +331,14 @@ std::size_t registrationAdapterBytes(bool retains) {
     std::shared_ptr<SubscriptionConsumer> consumer;
     std::shared_ptr<ReceiverPreOffer> preparation;
 
-    if (retains)
-        return recordControlBytes<RetainableReceiver>(std::move(plan), consumer, preparation,
-                                                      std::shared_ptr<core::detail::RecordByteState>{});
+    if (retains) {
+        constexpr auto bytes = core::detail::qualifiedRecordControlBytes<RetainableReceiver>();
+
+        if (!bytes)
+            throw core::detail::RecordBlockError::INVALID_RANGE;
+
+        return *bytes;
+    }
 
     return recordControlBytes<SubscriptionReceiver>(std::move(plan), consumer, preparation);
 }
@@ -1121,7 +1139,10 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
         auto *prepaid = admission ? admission->fixed : nullptr;
 
         if (admission) {
-            if (!admission->grants.callback)
+            if (!admission->grants.callback ||
+                (admission->grants.retained &&
+                 (!admission->grants.retentionRegistry ||
+                  !admission->grants.retentionRegistry->matches(admission->grants.retained))))
                 return std::unexpected(ReceiverFailure{ReceiverError::INVALID_INPUT, {}});
 
             std::size_t bytes = 0;
@@ -1414,13 +1435,14 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
         if (!admission) {
             adapter = std::make_shared<detail::SubscriptionReceiver>(std::move(plan), consumer, preparation);
         } else if (admission->grants.retained) {
-            adapter = prepaid->allocate<detail::RetainableReceiver>(std::move(plan), consumer, preparation,
-                                                                    admission->grants.retained);
+            adapter = prepaid->allocatePriced<detail::RetainableReceiver>(
+                detail::registrationAdapterBytes(true), std::move(plan), consumer, preparation, admission->grants);
         } else {
             adapter = prepaid->allocate<detail::SubscriptionReceiver>(std::move(plan), consumer, preparation);
         }
 
-        const std::shared_ptr<mux::detail::QueuePreOffer> queuePreparation = preparation ? adapter : nullptr;
+        const std::shared_ptr<mux::detail::QueuePreOffer> queuePreparation =
+            preparation || adapter->retention() ? adapter : nullptr;
         auto handle =
             mux::detail::QueueScheduleAccess::openPrepared(queue, clientLimits, adapter, queuePreparation, queueWork);
 

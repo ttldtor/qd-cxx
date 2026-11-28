@@ -4,6 +4,7 @@
 
 #include "publisher_stream_batch.hpp"
 #include "qd/mux/queue.hpp"
+#include "queue_retention.hpp"
 #include <utility>
 
 namespace org::ttldtor::qdcxx::mux::detail {
@@ -23,11 +24,14 @@ class QueuePreOfferSelection {
     std::size_t backingBytes_;
 
     std::size_t fifoRows_, fifoSlots_;
+    std::size_t originalSize_, ranges_, lastRangeRows_;
     QueuePreOfferWork turnStart_;
 
     QueuePreOfferSelection(const QueueBatch &batch, std::size_t size, std::size_t bytes, std::size_t fifoRows,
-                           std::size_t fifoSlots, QueuePreOfferWork turnStart) noexcept
+                           std::size_t fifoSlots, QueuePreOfferWork turnStart, std::size_t originalSize = 0,
+                           std::size_t ranges = SIZE_MAX, std::size_t lastRangeRows = SIZE_MAX) noexcept
         : batch_(&batch), size_(size), backingBytes_(bytes), fifoRows_(fifoRows), fifoSlots_(fifoSlots),
+          originalSize_(originalSize ? originalSize : size), ranges_(ranges), lastRangeRows_(lastRangeRows),
           turnStart_(turnStart) {
     }
 
@@ -103,6 +107,12 @@ class QueuePreOfferCommit {
  */
 struct QueuePreOffer {
     virtual ~QueuePreOffer() = default;
+
+    /** Return the detached generic-retention capability, when this generation exposes funded retain. */
+    virtual const QueueRetention *retention() const noexcept {
+        return nullptr;
+    }
+
     /** Prepare a fully paid candidate with completion unarmed. False means temporary occupancy.
      * @param selection Exact borrowed selection, never retained by the preparer.
      * @param work Explicit caller turn; attempted work is not refunded.
@@ -163,6 +173,8 @@ struct QueueScheduleClient {
  * Detached lease release may run concurrently; its record reservations remain atomic.
  */
 struct QueueScheduleAccess {
+    /** Observe this exact generic registration, including after terminal publication and queue destruction. */
+    static RetentionRefusal retentionRefusal(const MuxHandle &handle) noexcept;
     /** Atomically register an ordinary consumer and its prepaid private transaction.
      * @param queue Serialized queue owner.
      * @param limits Existing finite client reservations.

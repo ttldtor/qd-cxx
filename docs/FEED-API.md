@@ -108,9 +108,14 @@ maximum 128), including records selected for a callback. Both limits must be pos
 
 `EndpointOptions::maximumReceiveMessageBytes` bounds the network QTP message body
 (type and payload) independently of callback and queue limits. It ranges from
-8,192 (the default) to 65,536 bytes. The compact length prefix is outside
-this budget. Control decoding and storage for decoded records have their own
-limits.
+8,192 (the default) to 65,536 bytes in the legacy receiving profile.
+An explicit `ReceivingByteResourcePolicy` accepts a configured body size from 1 to
+`INT_MAX` bytes. Its `inputBytes` bounds overlapping physical storage, while
+`decodedFrameBytes` bounds one complete decoded representation. Configuring a large
+body does not allocate that many bytes or guarantee that its decoded contents fit.
+The compact length prefix is outside the body limit. Control decoding and storage
+for decoded records have their own limits. The byte policy remains unavailable for
+endpoint activation until the receiving migration is complete.
 
 STREAM preserves order and duplicates while capacity is available. If staging the next prefix
 exhausts a subscription's reservation, the SDK rejects that prefix for the affected subscription and

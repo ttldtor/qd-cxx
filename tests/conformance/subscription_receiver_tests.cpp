@@ -1387,8 +1387,11 @@ TEST_CASE("generation allowance funds native receiver allocation and releases af
         a::detail::ReceiverGrants grants;
         grants.callback = c::detail::RecordByteBudget(bytes - 1).state();
 
-        if (retains)
+        if (retains) {
             grants.retained = c::detail::RecordByteBudget(47).state();
+            grants.retentionRegistry = std::make_shared<m::detail::RetainedRegistry>();
+            grants.retentionRegistry->child = grants.retained;
+        }
 
         const auto retained = std::weak_ptr(grants.retained);
         a::detail::ReceiverGrantOpen open{grants};
@@ -1890,4 +1893,133 @@ TEST_CASE("record byte loan grows trims and transfers a live slice across thread
     CHECK(detached->tryGrowTo(1).error() == RecordBlockError::INVALID_RANGE);
     ticket = {};
     CHECK(child->used.load() == 0);
+}
+
+TEST_CASE("funded generic retain prepays the final FIFO prefix and releases the physical batch on its last thread") {
+    using Refusal = m::detail::RetentionRefusal;
+    constexpr std::size_t roomy = 1U << 20;
+
+    struct Probe final : a::detail::ReceiverPreOffer {
+        std::size_t rows = 0, backing = 0;
+
+        std::expected<bool, m::QueueFailure> prepare(const a::detail::ReceiverPlan &,
+                                                     const m::detail::QueuePreOfferSelection &selection,
+                                                     m::QueueWork &) override {
+            rows = selection.records().size();
+            backing = selection.backingBytes();
+
+            return true;
+        }
+
+        void commit(m::detail::QueuePreOfferCommit &token) noexcept override {
+            (void)token.consume();
+        }
+
+        void abort() noexcept override {
+        }
+    };
+
+    auto deliver = [&](std::size_t capacity, std::size_t inputRows, std::size_t expectedRows, bool occupy = false,
+                       bool observe = false) {
+        m::OwnedMuxBatch detached;
+        m::MuxHandle outcome;
+        c::detail::RecordByteBudget child(capacity);
+        auto registry = std::make_shared<m::detail::RetainedRegistry>();
+        registry->child = child.state();
+        std::size_t firstBytes = 0;
+        {
+            auto graph = fixture();
+            auto observer = std::make_shared<Observer>();
+            auto probe = observe ? std::make_shared<Probe>() : nullptr;
+            a::detail::ReceiverGrants grants{c::detail::RecordByteBudget(roomy).state(), child.state(), registry};
+            a::detail::ReceiverGrantOpen open{grants};
+            a::ReceiverWork receiverWork{100000, 1000000};
+            auto work = turn();
+            auto handle = a::detail::openObservedSubscriptionReceiver(
+                graph.queue, graph.local, graph.family, c::SubscriptionSelectorPolicy::EXACT_ONLY, {}, observer,
+                {4, 64, 128}, clientLimits(), receiverWork, work, nullptr, probe, &open);
+            REQUIRE(handle);
+            outcome = *handle;
+            activate(graph, *handle, {2});
+
+            if (inputRows == 1)
+                send(graph, {{2}});
+            else
+                send(graph, {{2}, {2}});
+
+            stageBatch(graph, *handle, inputRows);
+            observer->action = [&](const a::SubscriptionBatch &view) {
+                firstBytes = child.usedBytes();
+                REQUIRE(firstBytes > 0);
+                detached = view.retain();
+                auto copy = detached;
+                auto again = view.retain();
+                CHECK(copy.records().data() == again.records().data());
+                CHECK(child.usedBytes() == firstBytes);
+
+                return m::BatchAction::PAUSE;
+            };
+
+            if (occupy) {
+                c::detail::RecordByteReservation occupied(child.state(), 1);
+                until(graph, [&] {
+                    return m::detail::QueueScheduleAccess::retentionRefusal(*handle) == Refusal::OCCUPIED;
+                });
+                CHECK(observer->callbacks == 0);
+                CHECK(graph.queue.resources(*handle)->queuedRecords == inputRows);
+                CHECK(child.usedBytes() == 1);
+            }
+
+            if (!expectedRows) {
+                until(graph, [&] {
+                    return handle->terminal().has_value();
+                });
+                CHECK(m::detail::QueueScheduleAccess::retentionRefusal(*handle) == Refusal::OVERSIZED);
+                CHECK(observer->callbacks == 0);
+                CHECK(child.usedBytes() == 0);
+            } else {
+                until(graph, [&] {
+                    return observer->callbacks == 1;
+                });
+                REQUIRE(detached.records().size() == expectedRows);
+
+                if (probe) {
+                    CHECK(probe->rows == expectedRows);
+                    CHECK(probe->backing > 0);
+                }
+
+                CHECK(graph.queue.resources(*handle)->queuedRecords == inputRows - expectedRows);
+                CHECK(child.usedBytes() == firstBytes);
+                observer->batches.clear();
+                handle->requestStop(m::StopMode::ABORT);
+                until(graph, [&] {
+                    return handle->terminal().has_value();
+                });
+                CHECK(grants.callback->used.load() == 0);
+            }
+        }
+        CHECK(m::detail::QueueScheduleAccess::retentionRefusal(outcome) ==
+              (expectedRows ? Refusal::NONE : Refusal::OVERSIZED));
+
+        if (expectedRows) {
+            CHECK(detached.records().front().symbol == u"SYM");
+            CHECK(child.usedBytes() == firstBytes);
+            std::thread finalOwner([value = std::move(detached)]() mutable {
+                value = {};
+            });
+            finalOwner.join();
+            CHECK(child.usedBytes() == 0);
+            CHECK(registry->active.load().expired());
+        }
+
+        return firstBytes;
+    };
+    const auto single = deliver(roomy, 1, 1);
+    REQUIRE(single > 0);
+    CHECK(deliver(single, 1, 1) == single);
+    CHECK(deliver(single, 1, 1, true) == single);
+    CHECK(deliver(single - 1, 1, 0) == 0);
+    const auto full = deliver(roomy, 2, 2);
+    REQUIRE(full > single);
+    CHECK(deliver(full - 1, 2, 1, false, true) < full);
 }
