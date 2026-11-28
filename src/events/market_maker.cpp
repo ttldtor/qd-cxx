@@ -1,6 +1,7 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/market_maker.hpp"
+#include "market_event_symbols.hpp"
 #include "market_maker_mapping.hpp"
 #include "numeric_int_projection.hpp"
 #include "qd/events/event_flags.hpp"
@@ -163,7 +164,7 @@ std::expected<MarketMaker, MappingError> projectMarketMaker(std::u16string_view 
     };
     try {
         MarketMaker result;
-        result.symbol = symbol;
+        result.symbol = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol).materialize();
         result.eventTime = eventTime;
         result.eventFlags = eventFlags;
         result.index = std::bit_cast<std::int64_t>((static_cast<std::uint64_t>(static_cast<char16_t>(raw(0))) << 32) |

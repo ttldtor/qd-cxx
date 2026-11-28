@@ -1,6 +1,7 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #include "decimal_projection.hpp"
+#include "market_event_symbols.hpp"
 #include "qd/events/configuration.hpp"
 #include <array>
 #include <stdexcept>
@@ -43,7 +44,7 @@ std::expected<Event, MappingError> project(std::u16string_view symbol, std::span
 
     try {
         Event result;
-        result.symbol = symbol;
+        result.symbol = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol).materialize();
         result.eventTime = time;
         result.attachment = std::move(*attachment);
 

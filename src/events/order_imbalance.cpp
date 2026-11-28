@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/order_imbalance.hpp"
 #include "decimal_projection.hpp"
+#include "market_event_symbols.hpp"
 #include "qd/events/time_helpers.hpp"
 #include "sourced_market_record.hpp"
 #include <array>
@@ -59,7 +60,7 @@ std::expected<OrderImbalance, MappingError> project(std::u16string_view symbol, 
 
     try {
         OrderImbalance result;
-        result.symbol = symbol;
+        result.symbol = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol).materialize();
         result.eventTime = eventTime;
         result.sourceId = sourceId;
         result.timeSequence = std::bit_cast<std::int64_t>((high << SECONDS_SHIFT) | low);

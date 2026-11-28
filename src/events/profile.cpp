@@ -1,6 +1,7 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/profile.hpp"
+#include "market_event_symbols.hpp"
 
 #include "decimal_projection.hpp"
 
@@ -249,7 +250,7 @@ std::expected<Profile, MappingError> projectProfileFields(std::u16string_view sy
     };
     try {
         // Selection numbers follow the default declarations, independently of schema field positions.
-        Profile result{std::u16string(symbol),
+        Profile result{market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol).materialize(),
                        decimal(0, 0),
                        decimal(1, 1),
                        decimal(2, 2),

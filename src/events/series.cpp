@@ -1,6 +1,7 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/series.hpp"
+#include "market_event_symbols.hpp"
 
 #include "decimal_projection.hpp"
 #include "qd/events/time_helpers.hpp"
@@ -74,7 +75,7 @@ std::expected<Series, MappingError> projectSeries(std::u16string_view symbol, st
 
     try {
         Series result;
-        result.symbol = symbol;
+        result.symbol = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol).materialize();
         result.eventTime = eventTime;
         result.eventFlags = eventFlags;
         result.index = raw(SeriesField::INDEX);

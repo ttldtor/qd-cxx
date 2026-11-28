@@ -1,6 +1,7 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/option_sale.hpp"
+#include "market_event_symbols.hpp"
 
 #include "decimal_projection.hpp"
 #include "qd/events/event_flags.hpp"
@@ -111,7 +112,7 @@ project(std::u16string_view symbol, std::span<const Value> values, std::span<con
 
     try {
         OptionSale result;
-        result.symbol = symbol;
+        result.symbol = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol).materialize();
         result.eventTime = eventTime;
         result.eventFlags = eventFlags;
         result.index = raw(Field::INDEX);

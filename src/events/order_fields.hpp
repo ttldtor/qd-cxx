@@ -3,6 +3,7 @@
 #pragma once
 
 #include "decimal_projection.hpp"
+#include "market_event_symbols.hpp"
 #include "numeric_int_projection.hpp"
 #include "qd/events/order.hpp"
 #include "qd/events/short_string.hpp"
@@ -91,7 +92,7 @@ std::expected<Order, MappingError> projectOrder(std::u16string_view symbol, std:
 
     try {
         Order result;
-        result.symbol = symbol;
+        result.symbol = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol).materialize();
         result.eventTime = eventTime;
         result.eventFlags = eventFlags;
         result.index =

@@ -1,6 +1,7 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/underlying.hpp"
+#include "market_event_symbols.hpp"
 
 #include "decimal_projection.hpp"
 #include "qd/events/event_flags.hpp"
@@ -66,7 +67,7 @@ std::expected<Underlying, MappingError> projectUnderlying(std::u16string_view sy
 
     try {
         Underlying result;
-        result.symbol = symbol;
+        result.symbol = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol).materialize();
         result.eventTime = eventTime;
         result.eventFlags = eventFlags;
         const auto seconds = static_cast<std::uint32_t>(raw(UnderlyingField::TIME));

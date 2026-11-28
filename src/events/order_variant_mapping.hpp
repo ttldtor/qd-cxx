@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 #pragma once
 #include "decimal_projection.hpp"
+#include "market_event_symbols.hpp"
 #include "order_record_source.hpp"
 #include "qd/events/event_flags.hpp"
 #include "qd/events/short_string.hpp"
@@ -152,7 +153,7 @@ std::expected<Event, MappingError> projectVariant(std::u16string_view symbol, st
 
     try {
         Event result;
-        result.symbol = symbol;
+        result.symbol = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol).materialize();
         result.eventTime = eventTime;
         result.eventFlags = eventFlags;
         result.index =

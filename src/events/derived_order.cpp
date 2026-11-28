@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/derived_order.hpp"
 #include "derived_order_sources.hpp"
+#include "market_event_symbols.hpp"
 #include "market_maker_mapping.hpp"
 #include "numeric_int_projection.hpp"
 #include "qd/events/event_flags.hpp"
@@ -144,7 +145,7 @@ projectDerivedOrder(std::u16string_view symbol, std::span<const Field> fields,
     const auto scope = maker ? Scope::AGGREGATE : (recordExchange ? Scope::REGIONAL : Scope::COMPOSITE);
     try {
         Order result;
-        result.symbol = symbol;
+        result.symbol = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol).materialize();
         result.eventTime = eventTime;
         result.index = std::bit_cast<std::int64_t>(index);
         result.eventFlags = maker ? eventFlags : 0;

@@ -1,6 +1,7 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/text_events.hpp"
+#include "market_event_symbols.hpp"
 
 #include "decimal_projection.hpp"
 
@@ -88,7 +89,7 @@ std::expected<Event, MappingError> project(const EventMapping &mapping, std::u16
     const auto sequence = static_cast<std::uint32_t>(raw(1));
     try {
         Event result;
-        result.symbol = std::u16string(symbol);
+        result.symbol = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol).materialize();
         result.eventTime = eventTime;
         result.timeSequence = (static_cast<std::uint64_t>(seconds) << WORD_BITS) | sequence;
 
