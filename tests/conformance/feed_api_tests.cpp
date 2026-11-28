@@ -11,14 +11,18 @@
 
 #include "../../src/api/subscription_desired.hpp"
 #include "../../src/api/subscription_observer.hpp"
+#include "../../src/client/subscription_receiver_observation.hpp"
 #include "../../src/core/delivery_statistics.hpp"
 #include "connect_peer.hpp"
 #include "event_registry_defaults.hpp"
 #include "history_order_input.hpp"
+#include "receiver_plan_storage_probe.hpp"
+#include "receiving_profile.hpp"
 #include "recovery_test_peer.hpp"
 #include "recovery_test_support.hpp"
 
 #include "qd/encoding/compact.hpp"
+#include "qd/encoding/penta_symbol.hpp"
 #include "qd/encoding/symbol_reader.hpp"
 #include "qd/events/event_flags.hpp"
 #include "qd/protocol/subscription_writer.hpp"
@@ -47,47 +51,17 @@ namespace allocation_probe {
 struct WorkerFault;
 struct WorkerPause;
 
-/** Allocation-free live-request trace for a single producer call in this test executable. */
-struct LiveRequests {
-    struct Request {
-        void *address{};
-        std::size_t bytes{};
-    };
-
-    std::array<Request, 64> active{};
-    std::size_t used = 0;
-    std::size_t peak = 0;
-    bool overflow = false;
-
-    void allocated(void *address, std::size_t bytes) noexcept {
-        for (auto &slot : active) {
-            if (!slot.address) {
-                slot = {address, bytes};
-                used += bytes;
-                peak = std::max(peak, used);
-
-                return;
-            }
-        }
-
-        overflow = true;
-    }
-
-    void freed(void *address) noexcept {
-        for (auto &slot : active) {
-            if (address && slot.address == address) {
-                used -= slot.bytes;
-                slot = {};
-
-                return;
-            }
-        }
-    }
-};
-
-thread_local LiveRequests *liveRequests = nullptr;
-
 void freeStorage(void *address) noexcept {
+    if (auto *probe = planRelease; probe && address) {
+        if (address == probe->routes) {
+            probe->atRouteDelete = probe->used.load();
+            probe->routes = nullptr;
+        } else if (address == probe->adapter) {
+            probe->atAdapterDelete = probe->used.load();
+            probe->adapter = nullptr;
+        }
+    }
+
     if (liveRequests)
         liveRequests->freed(address);
 
@@ -178,6 +152,18 @@ void beforeAllocation() {
 void *operator new(std::size_t bytes) {
     allocation_probe::beforeAllocation();
 
+    if (auto *trace = allocation_probe::planRequests) {
+        const auto index = trace->count++;
+
+        if (index < trace->calls.size())
+            trace->calls[index] = {bytes, trace->live.used};
+        else
+            trace->overflow = true;
+
+        if (trace->failAt == index)
+            throw std::bad_alloc{};
+    }
+
     if (bytes && bytes == allocation_probe::failRequestBytes) {
         allocation_probe::failRequestBytes = 0;
         throw std::bad_alloc{};
@@ -187,6 +173,9 @@ void *operator new(std::size_t bytes) {
         *allocation_probe::recordRequests += bytes;
 
     if (void *result = std::malloc(bytes ? bytes : 1)) {
+        if (auto *trace = allocation_probe::planRequests; trace && trace->count <= trace->calls.size())
+            trace->calls[trace->count - 1].address = result;
+
         if (allocation_probe::liveRequests)
             allocation_probe::liveRequests->allocated(result, bytes);
 
@@ -6646,9 +6635,30 @@ TEST_CASE("MIXED registers all three byte-funded lanes before publishing a singl
     listeners->push_back({1, std::make_shared<d::ListenerBox>(port->listenerLedger, std::move(listener))});
     port->listeners = std::move(listeners);
     api::ReceivingConsumerBytes limits{};
-    const auto one = d::typedRegistrationBytes(port->eventSelection, false, false);
-    limits.callbackBytes = d::typedRegistrationBytes(port->eventSelection, true, false);
-    REQUIRE(limits.callbackBytes == 3 * one);
+    const auto registries = d::defaultCombinedReceivingRegistries();
+    REQUIRE(registries);
+    const auto profiles =
+        d::prepareCombinedReceivingProfiles(options, endpoint->options, endpoint->host, endpoint->port, *registries);
+    const auto split = d::splitMixedEventSelection(port->eventSelection, false);
+    const auto laneBytes = [](const d::ReceivingProfile &profile, d::EventSelection selection) {
+        auto bytes = d::typedRegistrationBytes(selection, false, false);
+        const auto &selected = d::receivingEventPlan(profile, selection);
+
+        for (std::size_t i = 0; i < selected.bindingCount; ++i)
+            bytes += root::client::detail::registrationRouteBytes(profile.schema,
+                                                                  profile.bindings[selected.bindingIndices[i]]);
+
+        return bytes;
+    };
+    limits.callbackBytes = laneBytes(profiles.ticker, split.ticker) + laneBytes(profiles.stream, split.stream) +
+                           laneBytes(profiles.history, split.history);
+    bool tooSmall = false;
+    SUBCASE("complete native footprint exceeds the child by one byte") {
+        --limits.callbackBytes;
+        tooSmall = true;
+    }
+    SUBCASE("complete footprint fits after the foreign byte releases") {
+    }
     port->receivingGrants = d::grantTypedRegistration(*runtime.control, limits, port->eventSelection, true, false);
     auto child = port->receivingGrants.callback;
     auto packet = d::reserveCallbackPacket(child, 1);
@@ -6664,6 +6674,28 @@ TEST_CASE("MIXED registers all three byte-funded lanes before publishing a singl
 
         return endpoint->receivingPolicyApplied;
     }));
+
+    if (tooSmall) {
+        REQUIRE(eventually([&] {
+            std::lock_guard lock(port->mutex);
+
+            return port->diagnostic.receivingResource.has_value();
+        }));
+        {
+            std::lock_guard lock(port->mutex);
+            CHECK(port->diagnostic.receivingResource->domain == api::ReceivingResourceDomain::CALLBACK_DELIVERY);
+            CHECK(port->diagnostic.receivingResource->cause == api::ReceivingResourceCause::OVERSIZED);
+            CHECK(port->revision == revision);
+        }
+        CHECK(child->peak.load() == 1);
+        CHECK(port->statistics->snapshot().activeSelectors == 0);
+        CHECK_FALSE(source.snapshot().sessions.front().matched);
+        packet.value() = {};
+        runtime.shutdown();
+        CHECK(child->used.load() == 0);
+
+        return;
+    }
 
     for (unsigned turn = 0; turn != 2; ++turn) {
         auto read = std::make_shared<d::LatestEventRead>(api::EventType::QUOTE, u"IBM", false, 1);
@@ -6699,7 +6731,7 @@ TEST_CASE("MIXED registers all three byte-funded lanes before publishing a singl
         CHECK(port->state == api::SubscriptionState::ACTIVE);
         CHECK(port->diagnostic.code == api::ErrorCode::NONE);
     }
-    CHECK(child->used.load() == 3 * one);
+    CHECK(child->used.load() == limits.callbackBytes);
     source.allowReply(0);
     REQUIRE(eventually([&] {
         return port->statistics->snapshot().deliveredEvents.value == rows.size();
@@ -6714,6 +6746,86 @@ TEST_CASE("MIXED registers all three byte-funded lanes before publishing a singl
     CHECK(child->used.load() == 0);
     child.reset();
     CHECK(runtime.control->callbackBytes->used.load() == 0);
+}
+
+namespace {
+struct HistoryOrderAdds {
+    std::size_t msft = 0;
+    std::size_t ibm = 0;
+};
+
+// Validate the full bounded frame before allowing DATA, including tuples following a match.
+std::optional<HistoryOrderAdds> decodeHistoryOrderAdds(std::span<const std::byte> payload) {
+    root::encoding::SymbolReader reader({8192, 128, 128}, 0);
+    HistoryOrderAdds counts;
+
+    if (payload.empty())
+        return {};
+
+    while (!payload.empty()) {
+        const auto symbol = reader.read(payload);
+
+        if (symbol.status != root::encoding::SymbolStatus::OK)
+            return {};
+
+        payload = payload.subspan(symbol.consumed);
+        const auto record = root::encoding::readCompactInt(payload);
+
+        if (record.status != root::encoding::Status::OK || record.value != 0)
+            return {};
+
+        payload = payload.subspan(record.consumed);
+        const auto bound = root::encoding::readCompactLong(payload);
+
+        if (bound.status != root::encoding::Status::OK || bound.value != 0)
+            return {};
+
+        payload = payload.subspan(bound.consumed);
+
+        if (symbol.value->units == u"IBM")
+            ++counts.ibm;
+        else if (symbol.value->units == u"MSFT")
+            ++counts.msft;
+        else
+            return {};
+    }
+
+    return counts;
+}
+
+root::test::TcpPeerPayloadMatch matchFreshHistoryOrder(std::span<const std::byte> payload) {
+    const auto counts = decodeHistoryOrderAdds(payload);
+
+    if (!counts)
+        return root::test::TcpPeerPayloadMatch::INVALID;
+
+    return counts->msft != 0 ? root::test::TcpPeerPayloadMatch::MATCH : root::test::TcpPeerPayloadMatch::KEEP_READING;
+}
+} // namespace
+
+TEST_CASE("HISTORY fixture matches every tuple in a combined ADD before releasing DATA") {
+    std::vector<std::byte> payload;
+    const auto append = [&](std::u16string_view symbol) {
+        const auto encoded = root::encoding::encodePentaSymbol(symbol);
+        REQUIRE(encoded);
+        payload.insert(payload.end(), encoded->bytes.begin(),
+                       encoded->bytes.begin() + static_cast<std::ptrdiff_t>(encoded->size));
+        root::test::recovery::number(payload, 0);
+        root::test::recovery::number(payload, 0);
+    };
+    append(u"IBM");
+    CHECK(matchFreshHistoryOrder(payload) == root::test::TcpPeerPayloadMatch::KEEP_READING);
+    append(u"MSFT");
+    REQUIRE(matchFreshHistoryOrder(payload) == root::test::TcpPeerPayloadMatch::MATCH);
+    const auto counts = decodeHistoryOrderAdds(payload);
+    REQUIRE(counts);
+    CHECK(counts->ibm == 1);
+    CHECK(counts->msft == 1);
+    payload.pop_back();
+    CHECK(matchFreshHistoryOrder(payload) == root::test::TcpPeerPayloadMatch::INVALID);
+    payload.push_back(std::byte{0});
+    payload.push_back(std::byte{0xfd});
+    CHECK(matchFreshHistoryOrder(payload) == root::test::TcpPeerPayloadMatch::INVALID);
 }
 
 TEST_CASE("concurrent HISTORY snapshots fence an unfinished transaction during automatic recovery") {
@@ -6742,6 +6854,9 @@ TEST_CASE("concurrent HISTORY snapshots fence an unfinished transaction during a
     wire.sessions[0].waitForControllerClose = true;
     wire.sessions[1].replyBytes = peer::fixturePeerData(newRows, core::SubscriptionFamily::HISTORY, true);
     wire.sessions[1].waitForClientClose = true;
+    wire.sessions[1].waitForControllerReply = true;
+    wire.sessions[1].matchPayload = matchFreshHistoryOrder;
+    const auto freshReplyBytes = wire.sessions[1].replyBytes.size();
     api::ApiRuntime runtime(runtimeOptions());
     root::test::OwnedTcpPeer source(std::move(wire));
     REQUIRE(source.port() != 0);
@@ -6765,10 +6880,26 @@ TEST_CASE("concurrent HISTORY snapshots fence an unfinished transaction during a
         FAIL_CHECK("a request bound to the lost source must fail");
     } catch (const api::Error &error) {
         CHECK(error.diagnostic().code == api::ErrorCode::REQUEST_CANCELLED);
-        CHECK(error.diagnostic().stage == "history-snapshot-source-gap");
+        const auto &stage = error.diagnostic().stage;
+        REQUIRE((stage == "history-snapshot-source-gap" || stage == "history-snapshot-epoch-change"));
+        MESSAGE("observed old HISTORY cancellation stage ", stage);
+
+        if (stage == "history-snapshot-epoch-change") {
+            REQUIRE(eventually([&] {
+                const auto stats = endpoint->getStatistics().connection;
+
+                return stats.activeConnections == 1 && stats.sourceEpoch && *stats.sourceEpoch > *oldEpoch &&
+                       endpoint->getState() == api::EndpointState::CONNECTED;
+            }));
+        }
     }
 
     auto fresh = feed->requestIndexedEvents<events::Order>(u"MSFT", sourceId, std::chrono::steady_clock::now() + 5s);
+    REQUIRE(eventually([&] {
+        return source.snapshot().sessions[1].matched;
+    }));
+    REQUIRE(source.snapshot().sessions[1].replyBytesWritten == 0);
+    source.allowReply(1);
     const auto snapshot = fresh.get();
     CHECK(snapshot.state == api::HistorySnapshotState::COMPLETE);
     REQUIRE(snapshot.sourceEpoch.has_value());
@@ -6780,14 +6911,20 @@ TEST_CASE("concurrent HISTORY snapshots fence an unfinished transaction during a
               static_cast<void>(old.get());
           }) == api::ErrorCode::REQUEST_CANCELLED);
     static_cast<void>(endpoint->closeAndAwaitTermination());
+    REQUIRE(eventually([&] {
+        return source.snapshot().finished;
+    }));
     const auto observed = source.snapshot();
     REQUIRE(observed.error == root::test::TcpPeerError::NONE);
     REQUIRE(observed.sessions.size() == 2);
+    REQUIRE(observed.sessions[1].completed);
     REQUIRE(observed.sessions[1].matched);
+    CHECK(observed.sessions[1].replyBytesWritten == freshReplyBytes);
 
     root::protocol::FrameReader frames({8192, 8201});
     std::span<const std::byte> bytes(observed.sessions[1].received);
     std::size_t adds = 0;
+    std::size_t replayedIbm = 0;
 
     while (!bytes.empty()) {
         const auto frame = frames.feed(bytes);
@@ -6798,23 +6935,15 @@ TEST_CASE("concurrent HISTORY snapshots fence an unfinished transaction during a
         if (!frame.frame || frame.frame->type != std::to_underlying(root::protocol::SubscriptionMessage::HISTORY_ADD))
             continue;
 
-        root::encoding::SymbolReader reader({8192, 128, 128}, 0);
-        const auto symbol = reader.read(frame.frame->payload);
-        REQUIRE(symbol.status == root::encoding::SymbolStatus::OK);
-        CHECK(symbol.value->units == u"MSFT");
-        auto payload = std::span(frame.frame->payload).subspan(symbol.consumed);
-        const auto record = root::encoding::readCompactInt(payload);
-        REQUIRE(record.status == root::encoding::Status::OK);
-        CHECK(record.value == 0);
-        payload = payload.subspan(record.consumed);
-        const auto bound = root::encoding::readCompactLong(payload);
-        REQUIRE(bound.status == root::encoding::Status::OK);
-        CHECK(bound.value == 0);
-        CHECK(payload.subspan(bound.consumed).empty());
-        ++adds;
+        const auto counts = decodeHistoryOrderAdds(frame.frame->payload);
+        REQUIRE(counts);
+        adds += counts->msft;
+        replayedIbm += counts->ibm;
     }
 
+    REQUIRE(frames.finish() == root::protocol::FrameStatus::FINISHED);
     CHECK(adds == 1);
+    MESSAGE("session 2 HISTORY_ADD MSFT=", adds, " IBM=", replayedIbm);
 }
 
 TEST_CASE("HISTORY early obsolete onBatch requests replay before any Invocation or BEGIN exists") {

@@ -1370,9 +1370,13 @@ TEST_CASE("generation allowance funds native receiver allocation and releases af
     for (const bool retains : {false, true}) {
         auto graph = fixture();
         auto observer = std::make_shared<Observer>();
-        const auto bytes = a::detail::registrationAdapterBytes(retains);
+        auto bytes = a::detail::registrationAdapterBytes(retains);
+
+        for (const auto &route : routes)
+            bytes += a::detail::registrationRouteBytes(graph.local, route);
+
         REQUIRE(bytes > 0);
-        MESSAGE("native registration adapter and shared control bytes ", bytes, ", generic retention ", retains);
+        MESSAGE("native registration controls and plan bytes ", bytes, ", generic retention ", retains);
         a::detail::ReceiverGrants grants;
         grants.callback = c::detail::RecordByteBudget(bytes - 1).state();
 
@@ -1485,8 +1489,12 @@ TEST_CASE("receiver atomic pre-offer registration rolls back failure and retries
         const auto cleanup = graph.queue.progress(cleanupWork);
         CHECK(cleanup);
     };
-    a::detail::ReceiverGrants grants{c::detail::RecordByteBudget(a::detail::registrationAdapterBytes(false)).state(),
-                                     {}};
+    auto bytes = a::detail::registrationAdapterBytes(false);
+
+    for (const auto &route : routes)
+        bytes += a::detail::registrationRouteBytes(graph.local, route);
+
+    a::detail::ReceiverGrants grants{c::detail::RecordByteBudget(bytes).state(), {}};
     a::detail::ReceiverGrantOpen admission{grants};
     auto failed = a::detail::openObservedSubscriptionReceiver(
         graph.queue, graph.local, graph.family, c::SubscriptionSelectorPolicy::EXACT_ONLY, routes, observer,

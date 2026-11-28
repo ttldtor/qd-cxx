@@ -229,14 +229,24 @@ TEST_CASE("typed registration shares one MIXED grant and releases the registry r
         CHECK(error.diagnostic().receivingResource->cause == api::ReceivingResourceCause::OVERSIZED);
     }
     CHECK(runtime.control->callbackBytes->used.load() == 0);
-    limits.callbackBytes = three;
+    const auto profile = detail::prepareReceivingProfile(options, endpointOptions(), "127.0.0.1", 12345, true);
+    const auto &quotePlan = detail::receivingEventPlan(profile, detail::EventSelection::QUOTE);
+    std::size_t planBytes = 0;
+
+    for (std::size_t i = 0; i < quotePlan.bindingCount; ++i)
+        planBytes +=
+            qd::client::detail::registrationRouteBytes(profile.schema, profile.bindings[quotePlan.bindingIndices[i]]);
+
+    const auto nativeBytes = one + planBytes;
+    limits.callbackBytes = three + planBytes;
     closed->receivingGrants = detail::grantTypedRegistration(*runtime.control, limits, selection, true, false);
     CHECK_FALSE(closed->receivingGrants.retained);
     SUBCASE("native lanes and inactive retirement keep only actual owners") {
         const auto whole = runtime.control->callbackBytes->used.load();
         REQUIRE(whole > three);
+        std::weak_ptr<qd::client::SubscriptionConsumer> weakConsumer;
+        std::size_t consumerControl = 0;
         {
-            const auto profile = detail::prepareReceivingProfile(options, {}, "127.0.0.1", 12345, true);
             auto queueWork = profile.queueWork;
             auto queue = detail::createReceivingQueue(profile, queueWork);
             REQUIRE(queue);
@@ -245,6 +255,9 @@ TEST_CASE("typed registration shares one MIXED grant and releases the registry r
             std::array<qd::client::PreparedSubscriptionBinding, detail::MAXIMUM_RECEIVING_BINDINGS> bindings{};
             REQUIRE(detail::copyReceivingBindings(profile, plan, bindings, receiverWork));
             auto native = detail::makeTypedRegistrationConsumer(closed, plan.projectionWork, profile.family);
+            weakConsumer = native;
+            consumerControl = closed->receivingGrants.callback->used.load();
+            REQUIRE(consumerControl > 0);
             const qd::client::detail::ReceiverPlan *observation = nullptr;
             qd::client::detail::ReceiverGrantOpen admission{closed->receivingGrants};
             queueWork = profile.queueWork;
@@ -254,10 +267,13 @@ TEST_CASE("typed registration shares one MIXED grant and releases the registry r
                 queueWork, &observation, {}, &admission);
             REQUIRE(handle);
             REQUIRE(observation);
-            CHECK(closed->receivingGrants.callback->used.load() == one);
+            CHECK(closed->receivingGrants.callback->used.load() == nativeBytes);
             native.reset();
-            CHECK(closed->receivingGrants.callback->used.load() == one);
+            CHECK(closed->receivingGrants.callback->used.load() == nativeBytes);
         }
+        CHECK(weakConsumer.expired());
+        CHECK(closed->receivingGrants.callback->used.load() == consumerControl);
+        weakConsumer.reset();
         CHECK(closed->receivingGrants.callback->used.load() == 0);
         auto oldPacket = detail::reserveCallbackPacket(closed->receivingGrants.callback, 1);
         REQUIRE(oldPacket);
@@ -297,7 +313,7 @@ TEST_CASE("typed registration shares one MIXED grant and releases the registry r
         closed->listeners = std::make_shared<const detail::ListenerSnapshot>();
         runtime.control->endpoints.front() = endpoint;
         auto child = closed->receivingGrants.callback;
-        const auto reserved = child->capacity - one + 1;
+        const auto reserved = child->capacity - nativeBytes + 1;
         auto held = detail::reserveCallbackPacket(child, reserved);
         REQUIRE(held);
         {
@@ -305,7 +321,9 @@ TEST_CASE("typed registration shares one MIXED grant and releases the registry r
             runtime.startWorker();
         }
         REQUIRE(eventually([&] {
-            return child->peak.load() > reserved;
+            std::lock_guard lock(endpoint->mutex);
+
+            return endpoint->receivingPolicyApplied;
         }));
 
         // Each completed request was consumed at the start of a distinct outer worker turn.
@@ -325,6 +343,7 @@ TEST_CASE("typed registration shares one MIXED grant and releases the registry r
             CHECK(closed->state == api::SubscriptionState::CONFIGURED);
             CHECK(closed->diagnostic.code == api::ErrorCode::NONE);
             CHECK_FALSE(closed->closeRequested.load());
+            CHECK(child->peak.load() == reserved);
         }
 
         held.value() = {};
@@ -333,7 +352,7 @@ TEST_CASE("typed registration shares one MIXED grant and releases the registry r
 
             return closed->state == api::SubscriptionState::ACTIVE;
         }));
-        CHECK(child->used.load() == one);
+        CHECK(child->used.load() == nativeBytes);
         runtime.shutdown();
         CHECK(closed->retired.load());
         CHECK(child->used.load() == 0);

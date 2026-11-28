@@ -17,6 +17,12 @@
 #include <utility>
 #include <vector>
 
+namespace org::ttldtor::qdcxx::events::detail {
+struct CandleRouteStorage {
+    static constexpr std::size_t entryBytes = sizeof(PreparedCandleRoutes::Entry);
+};
+} // namespace org::ttldtor::qdcxx::events::detail
+
 namespace org::ttldtor::qdcxx::client {
 namespace {
 /** Add finite logical counts without wrapping.
@@ -139,8 +145,98 @@ struct ReceiverRoute {
 
 /** Finite immutable adapter backing; no desired map, handle or endpoint is retained. */
 struct ReceiverPlan {
+    // Members are destroyed in reverse declaration order. Keep the backing charged until all routes are gone.
+    core::detail::RecordByteReservation backing;
+    ReceiverPlan() = default;
+    ReceiverPlan(ReceiverPlan &&) noexcept = default;
+    ReceiverPlan &operator=(ReceiverPlan &&) = delete;
     std::vector<ReceiverRoute> routes; ///< Exact unique routes, bounded before allocation/preparation.
 };
+
+/** Cardinality of the actual mapper request span, including absent optional properties. */
+std::size_t mapperSelections(const PreparedSubscriptionBinding &binding, std::u16string_view recordName) {
+    if (binding.projection == events::EventProjection::QUOTE_ORDERS)
+        return 8;
+
+    if (binding.projection == events::EventProjection::MARKET_MAKER_ORDERS)
+        return 10;
+
+    switch (binding.kind) {
+    case PreparedEventKind::QUOTE:
+        return 10;
+    case PreparedEventKind::PROFILE:
+        return 16;
+    case PreparedEventKind::TRADE:
+        return 13;
+    case PreparedEventKind::TRADE_ETH:
+        return 12;
+    case PreparedEventKind::SUMMARY:
+        return 10;
+    case PreparedEventKind::TEXT_MESSAGE:
+        return 3;
+    case PreparedEventKind::TEXT_CONFIGURATION:
+        return 4;
+    case PreparedEventKind::MESSAGE:
+        return 1;
+    case PreparedEventKind::CONFIGURATION:
+        return 2;
+    case PreparedEventKind::ORDER:
+        return 16;
+    case PreparedEventKind::MARKET_MAKER:
+        return 10;
+    case PreparedEventKind::SPREAD_ORDER:
+        return 16;
+    case PreparedEventKind::ANALYTIC_ORDER:
+        return 20;
+    case PreparedEventKind::OTC_MARKETS_ORDER:
+        return 18;
+    case PreparedEventKind::ORDER_IMBALANCE:
+        return 8;
+    case PreparedEventKind::SERIES:
+        return 11;
+    case PreparedEventKind::GREEKS:
+        return 9;
+    case PreparedEventKind::UNDERLYING:
+        return 8;
+    case PreparedEventKind::THEO_PRICE:
+        return 8;
+    case PreparedEventKind::CANDLE:
+        return recordName == u"TradeHistory" ? 4 : 13;
+    case PreparedEventKind::TIME_AND_SALE:
+        return 13;
+    case PreparedEventKind::OPTION_SALE:
+        return 15;
+    case PreparedEventKind::NUAM_TRADE:
+        return 18;
+    case PreparedEventKind::NUAM_TIME_AND_SALE:
+        return 14;
+    case PreparedEventKind::NUAM_ORDER:
+        return 34;
+    }
+
+    throw core::detail::RecordBlockError::INVALID_RECORD;
+}
+
+std::size_t registrationRouteBytes(const core::LocalSchema &schema, const PreparedSubscriptionBinding &binding) {
+    using core::detail::recordByteSum;
+
+    if (binding.localId < 0 || static_cast<std::size_t>(binding.localId) >= schema.records().size())
+        throw core::detail::RecordBlockError::INVALID_RECORD;
+
+    const auto &record = schema.records()[static_cast<std::size_t>(binding.localId)];
+    const auto fields = record.fields.size();
+
+    if (fields > std::numeric_limits<std::size_t>::max() / sizeof(core::SerialFieldType))
+        throw core::detail::RecordBlockError::SIZE_OVERFLOW;
+
+    auto bytes = recordByteSum(sizeof(ReceiverRoute), fields * sizeof(core::SerialFieldType));
+    bytes = recordByteSum(bytes, mapperSelections(binding, record.name) * sizeof(std::optional<std::size_t>));
+
+    if (binding.kind == PreparedEventKind::CANDLE && binding.projection == events::EventProjection::NATIVE)
+        bytes = recordByteSum(bytes, events::detail::CandleRouteStorage::entryBytes);
+
+    return bytes;
+}
 
 /** Delegate the existing whole-batch callback boundary without internally dispatching individual records. */
 class SubscriptionReceiver : public mux::MuxConsumer, public mux::detail::QueuePreOffer {
@@ -1024,7 +1120,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 }
             }
 
-            const auto fields = schema.records()[static_cast<std::size_t>(binding.localId)].fields.size();
+            const auto fields = record.fields.size();
 
             if (fields > receiverLimits.shapeFields || binding.mappingLimits.selections > receiverLimits.selections)
                 return std::unexpected(ReceiverFailure{ReceiverError::RESOURCE_LIMIT, i});
@@ -1034,6 +1130,28 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
         }
 
         detail::ReceiverPlan plan;
+        std::optional<ReceiverFixedReservation> standalone;
+        auto *prepaid = admission ? admission->fixed : nullptr;
+
+        if (admission) {
+            if (!admission->grants.callback)
+                return std::unexpected(ReceiverFailure{ReceiverError::INVALID_INPUT, {}});
+
+            std::size_t bytes = 0;
+
+            for (const auto &binding : bindings)
+                bytes = core::detail::recordByteSum(bytes, registrationRouteBytes(schema, binding));
+
+            if (!prepaid) {
+                standalone.emplace(admission->grants.callback,
+                                   core::detail::recordByteSum(
+                                       bytes, registrationAdapterBytes(static_cast<bool>(admission->grants.retained))));
+                prepaid = &*standalone;
+            }
+
+            plan.backing = prepaid->takePlan(bytes);
+        }
+
         plan.routes.reserve(bindings.size());
 
         for (std::size_t i = 0; i < bindings.size(); ++i) {
@@ -1041,7 +1159,12 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
             debit(receiverWork.visits, 1);
             const auto &binding = bindings[i];
             debit(receiverWork.preparationWork, preparationAllowance(binding.mappingLimits));
-            const auto fields = schema.records()[static_cast<std::size_t>(binding.localId)].fields.size();
+            const auto &record = schema.records()[static_cast<std::size_t>(binding.localId)];
+            const auto fields = record.fields.size();
+            auto mapperLimits = binding.mappingLimits;
+
+            if (admission)
+                mapperLimits.selections = std::min(mapperLimits.selections, mapperSelections(binding, record.name));
 
             if (binding.projection != events::EventProjection::NATIVE) {
                 auto prepared =
@@ -1049,7 +1172,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                                                           binding.projection == events::EventProjection::QUOTE_ORDERS
                                                               ? events::DerivedOrderKind::QUOTE
                                                               : events::DerivedOrderKind::MARKET_MAKER,
-                                                          binding.mappingLimits);
+                                                          mapperLimits);
 
                 if (!prepared) {
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1058,7 +1181,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 plan.routes.push_back({schema.recordContext(binding.localId), std::move(*prepared), binding.valueLimits,
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections});
             } else if (binding.kind == PreparedEventKind::MARKET_MAKER) {
-                auto prepared = events::PreparedMarketMaker::prepare(schema, binding.localId, binding.mappingLimits);
+                auto prepared = events::PreparedMarketMaker::prepare(schema, binding.localId, mapperLimits);
 
                 if (!prepared) {
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1067,7 +1190,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 plan.routes.push_back({schema.recordContext(binding.localId), std::move(*prepared), binding.valueLimits,
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections});
             } else if (binding.kind == PreparedEventKind::QUOTE) {
-                auto prepared = events::PreparedQuote::prepare(schema, binding.localId, binding.mappingLimits);
+                auto prepared = events::PreparedQuote::prepare(schema, binding.localId, mapperLimits);
 
                 if (!prepared)
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1075,7 +1198,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 plan.routes.push_back({schema.recordContext(binding.localId), std::move(*prepared), binding.valueLimits,
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections});
             } else if (binding.kind == PreparedEventKind::TRADE) {
-                auto prepared = events::PreparedTrade::prepare(schema, binding.localId, binding.mappingLimits);
+                auto prepared = events::PreparedTrade::prepare(schema, binding.localId, mapperLimits);
 
                 if (!prepared)
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1083,7 +1206,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 plan.routes.push_back({schema.recordContext(binding.localId), std::move(*prepared), binding.valueLimits,
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections});
             } else if (binding.kind == PreparedEventKind::TRADE_ETH) {
-                auto prepared = events::PreparedTradeETH::prepare(schema, binding.localId, binding.mappingLimits);
+                auto prepared = events::PreparedTradeETH::prepare(schema, binding.localId, mapperLimits);
 
                 if (!prepared) {
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1092,7 +1215,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 plan.routes.push_back({schema.recordContext(binding.localId), std::move(*prepared), binding.valueLimits,
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections});
             } else if (binding.kind == PreparedEventKind::ORDER) {
-                auto prepared = events::PreparedOrder::prepare(schema, binding.localId, binding.mappingLimits);
+                auto prepared = events::PreparedOrder::prepare(schema, binding.localId, mapperLimits);
 
                 if (!prepared) {
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1101,7 +1224,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 plan.routes.push_back({schema.recordContext(binding.localId), std::move(*prepared), binding.valueLimits,
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections});
             } else if (binding.kind == PreparedEventKind::SPREAD_ORDER) {
-                auto prepared = events::PreparedSpreadOrder::prepare(schema, binding.localId, binding.mappingLimits);
+                auto prepared = events::PreparedSpreadOrder::prepare(schema, binding.localId, mapperLimits);
 
                 if (!prepared) {
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1110,7 +1233,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 plan.routes.push_back({schema.recordContext(binding.localId), std::move(*prepared), binding.valueLimits,
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections});
             } else if (binding.kind == PreparedEventKind::ANALYTIC_ORDER) {
-                auto prepared = events::PreparedAnalyticOrder::prepare(schema, binding.localId, binding.mappingLimits);
+                auto prepared = events::PreparedAnalyticOrder::prepare(schema, binding.localId, mapperLimits);
 
                 if (!prepared) {
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1119,7 +1242,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 plan.routes.push_back({schema.recordContext(binding.localId), std::move(*prepared), binding.valueLimits,
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections});
             } else if (binding.kind == PreparedEventKind::NUAM_ORDER) {
-                auto prepared = events::PreparedNuamOrder::prepare(schema, binding.localId, binding.mappingLimits);
+                auto prepared = events::PreparedNuamOrder::prepare(schema, binding.localId, mapperLimits);
 
                 if (!prepared) {
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1128,8 +1251,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 plan.routes.push_back({schema.recordContext(binding.localId), std::move(*prepared), binding.valueLimits,
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections});
             } else if (binding.kind == PreparedEventKind::OTC_MARKETS_ORDER) {
-                auto prepared =
-                    events::PreparedOtcMarketsOrder::prepare(schema, binding.localId, binding.mappingLimits);
+                auto prepared = events::PreparedOtcMarketsOrder::prepare(schema, binding.localId, mapperLimits);
 
                 if (!prepared) {
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1138,7 +1260,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 plan.routes.push_back({schema.recordContext(binding.localId), std::move(*prepared), binding.valueLimits,
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections});
             } else if (binding.kind == PreparedEventKind::SERIES) {
-                auto prepared = events::PreparedSeries::prepare(schema, binding.localId, binding.mappingLimits);
+                auto prepared = events::PreparedSeries::prepare(schema, binding.localId, mapperLimits);
 
                 if (!prepared) {
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1147,7 +1269,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 plan.routes.push_back({schema.recordContext(binding.localId), std::move(*prepared), binding.valueLimits,
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections});
             } else if (binding.kind == PreparedEventKind::NUAM_TRADE) {
-                auto prepared = events::PreparedNuamTrade::prepare(schema, binding.localId, binding.mappingLimits);
+                auto prepared = events::PreparedNuamTrade::prepare(schema, binding.localId, mapperLimits);
 
                 if (!prepared) {
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1156,7 +1278,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 plan.routes.push_back({schema.recordContext(binding.localId), std::move(*prepared), binding.valueLimits,
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections});
             } else if (binding.kind == PreparedEventKind::OPTION_SALE) {
-                auto prepared = events::PreparedOptionSale::prepare(schema, binding.localId, binding.mappingLimits);
+                auto prepared = events::PreparedOptionSale::prepare(schema, binding.localId, mapperLimits);
 
                 if (!prepared) {
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1165,7 +1287,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 plan.routes.push_back({schema.recordContext(binding.localId), std::move(*prepared), binding.valueLimits,
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections});
             } else if (binding.kind == PreparedEventKind::GREEKS) {
-                auto prepared = events::PreparedGreeks::prepare(schema, binding.localId, binding.mappingLimits);
+                auto prepared = events::PreparedGreeks::prepare(schema, binding.localId, mapperLimits);
 
                 if (!prepared) {
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1174,7 +1296,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 plan.routes.push_back({schema.recordContext(binding.localId), std::move(*prepared), binding.valueLimits,
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections});
             } else if (binding.kind == PreparedEventKind::UNDERLYING) {
-                auto prepared = events::PreparedUnderlying::prepare(schema, binding.localId, binding.mappingLimits);
+                auto prepared = events::PreparedUnderlying::prepare(schema, binding.localId, mapperLimits);
 
                 if (!prepared) {
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1183,7 +1305,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 plan.routes.push_back({schema.recordContext(binding.localId), std::move(*prepared), binding.valueLimits,
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections});
             } else if (binding.kind == PreparedEventKind::THEO_PRICE) {
-                auto prepared = events::PreparedTheoPrice::prepare(schema, binding.localId, binding.mappingLimits);
+                auto prepared = events::PreparedTheoPrice::prepare(schema, binding.localId, mapperLimits);
 
                 if (!prepared) {
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1192,8 +1314,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 plan.routes.push_back({schema.recordContext(binding.localId), std::move(*prepared), binding.valueLimits,
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections});
             } else if (binding.kind == PreparedEventKind::NUAM_TIME_AND_SALE) {
-                auto prepared =
-                    events::PreparedNuamTimeAndSale::prepare(schema, binding.localId, binding.mappingLimits);
+                auto prepared = events::PreparedNuamTimeAndSale::prepare(schema, binding.localId, mapperLimits);
 
                 if (!prepared) {
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1202,7 +1323,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 plan.routes.push_back({schema.recordContext(binding.localId), std::move(*prepared), binding.valueLimits,
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections});
             } else if (binding.kind == PreparedEventKind::TIME_AND_SALE) {
-                auto prepared = events::PreparedTimeAndSale::prepare(schema, binding.localId, binding.mappingLimits);
+                auto prepared = events::PreparedTimeAndSale::prepare(schema, binding.localId, mapperLimits);
 
                 if (!prepared) {
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1211,12 +1332,11 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 plan.routes.push_back({schema.recordContext(binding.localId), std::move(*prepared), binding.valueLimits,
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections});
             } else if (binding.kind == PreparedEventKind::CANDLE) {
-                const auto &record = schema.records()[static_cast<std::size_t>(binding.localId)];
                 debit(receiverWork.preparationWork, preparationAllowance(binding.mappingLimits));
                 debit(receiverWork.visits, record.lookups.size());
                 auto routes = events::PreparedCandleRoutes::prepare(
                     schema, std::span(&binding.localId, 1),
-                    {1, binding.mappingLimits.nameUnits, binding.valueLimits.symbolUnits, binding.mappingLimits});
+                    {1, binding.mappingLimits.nameUnits, binding.valueLimits.symbolUnits, mapperLimits});
 
                 if (!routes) {
                     return std::visit(
@@ -1228,7 +1348,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
 
                 const auto kind = record.name == u"TradeHistory" ? events::CandleRecordKind::TRADE_HISTORY
                                                                  : events::CandleRecordKind::CANDLE;
-                auto mapper = events::PreparedCandle::prepare(schema, binding.localId, kind, binding.mappingLimits);
+                auto mapper = events::PreparedCandle::prepare(schema, binding.localId, kind, mapperLimits);
 
                 if (!mapper)
                     return std::unexpected(ReceiverFailure{mapper.error(), i});
@@ -1237,7 +1357,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 plan.routes.push_back({schema.recordContext(binding.localId), std::move(prepared), binding.valueLimits,
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections});
             } else if (binding.kind == PreparedEventKind::ORDER_IMBALANCE) {
-                auto prepared = events::PreparedOrderImbalance::prepare(schema, binding.localId, binding.mappingLimits);
+                auto prepared = events::PreparedOrderImbalance::prepare(schema, binding.localId, mapperLimits);
 
                 if (!prepared) {
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1246,7 +1366,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 plan.routes.push_back({schema.recordContext(binding.localId), std::move(*prepared), binding.valueLimits,
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections});
             } else if (binding.kind == PreparedEventKind::SUMMARY) {
-                auto prepared = events::PreparedSummary::prepare(schema, binding.localId, binding.mappingLimits);
+                auto prepared = events::PreparedSummary::prepare(schema, binding.localId, mapperLimits);
 
                 if (!prepared)
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1254,7 +1374,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 plan.routes.push_back({schema.recordContext(binding.localId), std::move(*prepared), binding.valueLimits,
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections});
             } else if (binding.kind == PreparedEventKind::MESSAGE) {
-                auto prepared = events::PreparedMessage::prepare(schema, binding.localId, binding.mappingLimits);
+                auto prepared = events::PreparedMessage::prepare(schema, binding.localId, mapperLimits);
 
                 if (!prepared) {
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1264,7 +1384,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections,
                                        binding.attachmentBytes});
             } else if (binding.kind == PreparedEventKind::CONFIGURATION) {
-                auto prepared = events::PreparedConfiguration::prepare(schema, binding.localId, binding.mappingLimits);
+                auto prepared = events::PreparedConfiguration::prepare(schema, binding.localId, mapperLimits);
 
                 if (!prepared) {
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1274,7 +1394,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections,
                                        binding.attachmentBytes});
             } else if (binding.kind == PreparedEventKind::TEXT_MESSAGE) {
-                auto prepared = events::PreparedTextMessage::prepare(schema, binding.localId, binding.mappingLimits);
+                auto prepared = events::PreparedTextMessage::prepare(schema, binding.localId, mapperLimits);
 
                 if (!prepared)
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1282,8 +1402,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 plan.routes.push_back({schema.recordContext(binding.localId), std::move(*prepared), binding.valueLimits,
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections});
             } else if (binding.kind == PreparedEventKind::TEXT_CONFIGURATION) {
-                auto prepared =
-                    events::PreparedTextConfiguration::prepare(schema, binding.localId, binding.mappingLimits);
+                auto prepared = events::PreparedTextConfiguration::prepare(schema, binding.localId, mapperLimits);
 
                 if (!prepared)
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1291,7 +1410,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 plan.routes.push_back({schema.recordContext(binding.localId), std::move(*prepared), binding.valueLimits,
                                        binding.eventTimePolicy, fields, binding.mappingLimits.selections});
             } else {
-                auto prepared = events::PreparedProfile::prepare(schema, binding.localId, binding.mappingLimits);
+                auto prepared = events::PreparedProfile::prepare(schema, binding.localId, mapperLimits);
 
                 if (!prepared)
                     return std::unexpected(ReceiverFailure{prepared.error(), i});
@@ -1306,23 +1425,11 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
 
         if (!admission) {
             adapter = std::make_shared<detail::SubscriptionReceiver>(std::move(plan), consumer, preparation);
+        } else if (admission->grants.retained) {
+            adapter = prepaid->allocate<detail::RetainableReceiver>(std::move(plan), consumer, preparation,
+                                                                    admission->grants.retained);
         } else {
-            const auto &grants = admission->grants;
-
-            if (!grants.callback)
-                return std::unexpected(ReceiverFailure{ReceiverError::INVALID_INPUT, {}});
-
-            try {
-                if (grants.retained)
-                    adapter = admission->allocate<detail::RetainableReceiver>(std::move(plan), consumer, preparation,
-                                                                              grants.retained);
-                else
-                    adapter = admission->allocate<detail::SubscriptionReceiver>(std::move(plan), consumer, preparation);
-            } catch (core::detail::RecordBlockError error) {
-                admission->failure = error;
-
-                return std::unexpected(ReceiverFailure{ReceiverError::RESOURCE_LIMIT, {}});
-            }
+            adapter = prepaid->allocate<detail::SubscriptionReceiver>(std::move(plan), consumer, preparation);
         }
 
         const std::shared_ptr<mux::detail::QueuePreOffer> queuePreparation = preparation ? adapter : nullptr;
@@ -1336,6 +1443,11 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
             *observationPlan = adapter->observationPlan();
 
         return std::move(*handle);
+    } catch (core::detail::RecordBlockError error) {
+        if (admission)
+            admission->failure = error;
+
+        return std::unexpected(ReceiverFailure{ReceiverError::RESOURCE_LIMIT, bindingIndex});
     } catch (ReceiverError error) {
         return std::unexpected(ReceiverFailure{error, bindingIndex});
     } catch (const std::bad_alloc &) {

@@ -4495,6 +4495,19 @@ std::unique_ptr<NativeEndpoint> activate(const transport::detail::BootstrapLease
     return native;
 }
 
+/** Sum the two native controls and actual arrays of every selected binding before opening this lane. */
+std::size_t typedLaneBytes(const ReceivingProfile &profile, EventSelection selection) {
+    const auto &plan = receivingEventPlan(profile, selection);
+    auto bytes = typedRegistrationBytes(selection, false, false);
+
+    for (std::size_t i = 0; i < plan.bindingCount; ++i) {
+        const auto &binding = profile.bindings[plan.bindingIndices[i]];
+        bytes = core::detail::recordByteSum(bytes, client::detail::registrationRouteBytes(profile.schema, binding));
+    }
+
+    return bytes;
+}
+
 /** Register one actual independent existing receiver on the adopted family queue.
  * @param endpoint Sole worker-owned native endpoint.
  * @param port Detached logical producer state.
@@ -4510,10 +4523,21 @@ std::unique_ptr<NativeSubscription> registerSubscription(NativeEndpoint &endpoin
         throw Error({ErrorCode::UNSUPPORTED_PROFILE, "subscription-unregistered-event"});
     }
 
+    const auto &grants = port->receivingGrants;
+    std::optional<client::detail::ReceiverFixedReservation> single;
+
+    if (grants.callback && !fixed) {
+        try {
+            single.emplace(grants.callback, typedLaneBytes(profile, selection));
+            fixed = &*single;
+        } catch (core::detail::RecordBlockError error) {
+            refuseRegistrationBytes(ReceivingResourceDomain::CALLBACK_DELIVERY, error);
+        }
+    }
+
     auto result = std::make_unique<NativeSubscription>();
     result->port = port;
     result->selection = selection;
-    const auto &grants = port->receivingGrants;
     client::detail::ReceiverGrantOpen admission{grants, {}, fixed};
     result->consumer = makeTypedRegistrationConsumer(port, plan.projectionWork, profile.family, fixed);
     auto receiverWork = plan.work;
@@ -4613,16 +4637,15 @@ void registerMixedSubscription(NativeEndpoint &endpoint, const std::shared_ptr<S
         return; // The ordinary terminal path below observes its cause before any logical activation.
 
     if (port->receivingGrants.callback) {
-        std::size_t missingBytes = 0;
-
-        for (std::size_t family = 0; family < selections.size(); ++family) {
-            if (static_cast<unsigned>(selections[family]) && (!result || !result->lanes[family]))
-                missingBytes =
-                    core::detail::recordByteSum(missingBytes, typedRegistrationBytes(selections[family], false, false));
-        }
-
         try {
-            fixed.emplace(port->receivingGrants.callback, missingBytes);
+            client::detail::reserveMissingReceiverLanes(
+                fixed, port->receivingGrants.callback, selections,
+                [&](std::size_t family) {
+                    return result && result->lanes[family];
+                },
+                [&](std::size_t family) {
+                    return typedLaneBytes(*profiles[family], selections[family]);
+                });
         } catch (core::detail::RecordBlockError error) {
             refuseRegistrationBytes(ReceivingResourceDomain::CALLBACK_DELIVERY, error);
         }
@@ -4634,21 +4657,18 @@ void registerMixedSubscription(NativeEndpoint &endpoint, const std::shared_ptr<S
         result->openingMixed = true;
     }
 
+    const auto ready = client::detail::continueReceiverLaneOpens(selections, result->lanes, [&](std::size_t family) {
+        return registerSubscription(endpoint, port, *profiles[family], selections[family], fixed ? &*fixed : nullptr);
+    });
+
+    if (!ready)
+        return;
+
     std::size_t capacity = 0;
 
     for (std::size_t family = 0; family < selections.size(); ++family) {
-        if (static_cast<unsigned>(selections[family]) == 0)
-            continue;
-
-        if (!result->lanes[family]) {
-            result->lanes[family] =
-                registerSubscription(endpoint, port, *profiles[family], selections[family], fixed ? &*fixed : nullptr);
-
-            if (!result->lanes[family])
-                return;
-        }
-
-        capacity += profiles[family]->clientLimits.dataItems;
+        if (static_cast<bool>(selections[family]))
+            capacity += profiles[family]->clientLimits.dataItems;
     }
 
     if (result->lanes[0])

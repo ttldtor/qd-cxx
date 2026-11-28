@@ -1180,7 +1180,7 @@ if(BUILD_TESTING)
             endif()
             add_test(NAME callback_execution COMMAND qdcxx_callback_execution_tests)
             set_tests_properties(callback_execution PROPERTIES TIMEOUT 90)
-            add_executable(qdcxx_feed_api_tests tests/conformance/feed_api_tests.cpp tests/conformance/connect_peer.cpp tests/conformance/recovery_test_peer.cpp)
+            add_executable(qdcxx_feed_api_tests tests/conformance/feed_api_tests.cpp tests/conformance/receiver_plan_storage_tests.cpp tests/conformance/connect_peer.cpp tests/conformance/recovery_test_peer.cpp)
             target_include_directories(qdcxx_feed_api_tests PRIVATE src/api)
             target_compile_definitions(qdcxx_feed_api_tests PRIVATE
                 ORG_TTLDTOR_QDCXX_SUBSCRIPTION_OBSERVER_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/subscription-observer/oracle.tsv")

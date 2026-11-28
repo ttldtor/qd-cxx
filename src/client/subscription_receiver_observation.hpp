@@ -32,6 +32,14 @@ struct ReceiverPreOffer {
     virtual void abort() noexcept = 0;
 };
 
+/** Requested route, mapper and descriptor array backing for one validated binding.
+ * @param schema Immutable schema for this native lane.
+ * @param binding Selected binding, including its physical record ID and projection.
+ * @return Checked allocator request bytes, excluding separately owned schema and shared controls.
+ */
+[[nodiscard]] std::size_t registrationRouteBytes(const core::LocalSchema &schema,
+                                                 const PreparedSubscriptionBinding &binding);
+
 /** Exact allocator request for the charged native adapter, including its shared control. */
 [[nodiscard]] std::size_t registrationAdapterBytes(bool retains);
 

@@ -7,9 +7,13 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace org::ttldtor::qdcxx::test {
+
+/** Payload result for a complete frame of the selected type, interpreted by the test which owns the script. */
+enum class TcpPeerPayloadMatch { KEEP_READING, MATCH, INVALID };
 
 /** One finite TCP exchange, with exact bytes or an explicit frame-type read boundary, closed before the next. */
 struct TcpPeerScript {
@@ -24,6 +28,7 @@ struct TcpPeerScript {
     bool finishWrites = false;       ///< Send FIN after the response; pair with waitForClientClose to drain input.
     std::vector<std::vector<std::byte>> stagedBytes;
     ///< At most 16 complete owned segments, each held until its numbered controller permit.
+    TcpPeerPayloadMatch (*matchPayload)(std::span<const std::byte>) = nullptr; ///< Optional complete-frame matcher.
 };
 
 /** Finite resource limits validated before a native listener is created. */

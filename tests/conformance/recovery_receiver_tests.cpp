@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 // Internal CTest runner: adopted recovery receiver registration; controlled backend, no SDK/native calls.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "../../src/client/subscription_receiver_observation.hpp"
 #include "qd/events/quote.hpp"
 #include "qd/transport/tls_recovery.hpp"
 
@@ -822,6 +823,166 @@ TEST_CASE("recovery receiver pause excludes queued live and prequeued initial of
         CHECK(chosen->batches.back().records()[0].typedValues[2].raw == 17);
         CHECK(chosen->batches.back().epoch().matches(originalEpoch));
     }
+}
+
+TEST_CASE("MIXED receiver lanes retain their original plan across a real later-family reset refusal") {
+    namespace grant = d::detail;
+    const auto quote = q::defaultQuoteSchema({4, 128, 256, 128, 16384});
+    REQUIRE(quote);
+    auto physical = quote->records().front();
+    physical.id = 1;
+    const std::array records{r::schema().records().front(), std::move(physical)};
+    auto schema = c::LocalSchema::create(records, {4, 128, 256, 128, 16384}, c::LocalProfile::BINARY_FIELDS_V1);
+    REQUIRE(schema);
+    Fixture fixture(std::move(*schema));
+    auto existing = fixture.open(c::SubscriptionFamily::STREAM, std::make_shared<Consumer>());
+    REQUIRE(existing);
+    std::optional<m::MuxHandle> blocker(std::move(*existing));
+    fixture.start();
+    fixture.backend.failureValue = {
+        {t::RecoveryError::TRANSPORT_FAILURE, "controlled-peer-end"}, detail::RecoveryCause::TRANSPORT, true};
+    fixture.backend.actual.connected = false;
+    fixture.backend.actual.terminal = true;
+    fixture.until([&] {
+        return fixture.owner->status().phase == t::RecoveryPhase::RESETTING && blocker->resetNotice().has_value();
+    });
+    REQUIRE(fixture.backend.ticker->resetStatus().globalAcknowledged);
+    REQUIRE(fixture.backend.ticker->resetStatus().phase == m::ResetPhase::NONE);
+    REQUIRE(fixture.backend.stream->resetStatus().phase != m::ResetPhase::NONE);
+    const auto notice = *blocker->resetNotice();
+
+    const std::array bindings{
+        d::PreparedSubscriptionBinding{1, d::PreparedEventKind::QUOTE, MAPPING_LIMITS, {16, 128, 256}}};
+    const auto consumerBytes = c::detail::recordControlBytes<Consumer>();
+    const auto planBytes = grant::registrationRouteBytes(fixture.schema, bindings.front());
+    REQUIRE(planBytes > 0);
+    const auto one = consumerBytes + grant::registrationAdapterBytes(false) + planBytes;
+    grant::ReceiverGrants grants{c::detail::RecordByteBudget(3 * one).state(), {}};
+    const std::array families{c::SubscriptionFamily::TICKER, c::SubscriptionFamily::STREAM,
+                              c::SubscriptionFamily::HISTORY};
+    constexpr std::array selected{true, true, true};
+
+    struct Lane {
+        m::MuxHandle handle;
+        std::shared_ptr<Consumer> consumer;
+        const grant::ReceiverPlan *plan;
+    };
+
+    std::array<std::unique_ptr<Lane>, 3> lanes;
+    std::array<unsigned, 3> calls{};
+    auto attempt = [&] {
+        std::optional<grant::ReceiverFixedReservation> prepaid;
+        grant::reserveMissingReceiverLanes(
+            prepaid, grants.callback, selected,
+            [&](std::size_t i) {
+                return static_cast<bool>(lanes[i]);
+            },
+            [&](std::size_t) {
+                return one;
+            });
+
+        return grant::continueReceiverLaneOpens(selected, lanes, [&](std::size_t i) -> std::unique_ptr<Lane> {
+            ++calls[i];
+            auto consumer = prepaid->allocate<Consumer>();
+            grant::ReceiverGrantOpen admission{grants, {}, &*prepaid};
+            d::ReceiverWork work{100000, 1000000};
+            auto queueWork = r::queueWork();
+            const grant::ReceiverPlan *plan = nullptr;
+            auto handle = fixture.owner->openSubscriptionReceiver(families[i], bindings, consumer, {1, 64, 64},
+                                                                  clientLimits(), work, queueWork, &plan, &admission);
+            REQUIRE_FALSE(admission.failure);
+
+            if (!handle) {
+                REQUIRE(i == 1);
+                REQUIRE_FALSE(plan);
+                REQUIRE(fixture.owner->status().phase == t::RecoveryPhase::RESETTING);
+                REQUIRE(fixture.backend.stream->resetStatus().phase != m::ResetPhase::NONE);
+                REQUIRE(std::holds_alternative<d::ReceiverFailure>(handle.error()));
+                const auto &failure = std::get<d::ReceiverFailure>(handle.error());
+                REQUIRE(std::holds_alternative<m::QueueFailure>(failure.cause));
+                CHECK(std::get<m::QueueFailure>(failure.cause).error == m::QueueError::CLOSING);
+
+                return {};
+            }
+
+            REQUIRE(plan);
+
+            return std::make_unique<Lane>(Lane{std::move(*handle), std::move(consumer), plan});
+        });
+    };
+
+    REQUIRE_FALSE(attempt());
+    REQUIRE(lanes[0]);
+    auto *const ticker = lanes[0].get();
+    auto *const originalPlan = ticker->plan;
+    std::weak_ptr<Consumer> weakTicker = ticker->consumer;
+    const auto checkPartial = [&] {
+        REQUIRE(lanes[0].get() == ticker);
+        CHECK(lanes[0]->plan == originalPlan);
+        CHECK(fixture.backend.ticker->resources(ticker->handle));
+        CHECK_FALSE(ticker->handle.terminal());
+        CHECK_FALSE(lanes[1]);
+        CHECK_FALSE(lanes[2]);
+        CHECK(grants.callback->used.load() == one);
+        CHECK(grants.callback->peak.load() == 3 * one);
+        CHECK(fixture.backend.ticker->resources().generations == 1);
+        CHECK(fixture.backend.stream->resources().generations == 1);
+        CHECK(fixture.backend.history->resources().generations == 0);
+
+        for (const auto *queue : {fixture.backend.ticker, fixture.backend.stream, fixture.backend.history})
+            CHECK(queue->aggregateEntries().empty());
+    };
+    CHECK((calls == std::array<unsigned, 3>{1, 1, 0}));
+    checkPartial();
+    auto blockedTurn = r::turn();
+    REQUIRE(fixture.owner->poll(blockedTurn));
+    REQUIRE_FALSE(attempt());
+    CHECK((calls == std::array<unsigned, 3>{1, 2, 0}));
+    checkPartial();
+
+    SUBCASE("release the reset notice and open exactly the two missing owners") {
+        REQUIRE(blocker->acknowledgeReset(notice.sequence) != m::ControlAdmission::CLOSED);
+        fixture.until([&] {
+            return fixture.owner->status().phase == t::RecoveryPhase::BACKOFF;
+        });
+        REQUIRE(attempt());
+        CHECK((calls == std::array<unsigned, 3>{1, 3, 1}));
+        CHECK(lanes[0].get() == ticker);
+        CHECK(lanes[0]->plan == originalPlan);
+        CHECK(grants.callback->used.load() == 3 * one);
+    }
+    SUBCASE("close the partial registration with STREAM still fenced") {
+        REQUIRE(ticker->handle.requestStop(m::StopMode::ABORT) != m::ControlAdmission::CLOSED);
+        CHECK_FALSE(ticker->handle.terminal());
+        CHECK(grants.callback->used.load() == one);
+        REQUIRE(blocker->acknowledgeReset(notice.sequence) != m::ControlAdmission::CLOSED);
+    }
+
+    for (const auto &lane : lanes)
+        if (lane)
+            lane->handle.requestStop(m::StopMode::ABORT);
+
+    blocker->requestStop(m::StopMode::ABORT);
+    fixture.until([&] {
+        return blocker->terminal() && std::ranges::all_of(lanes, [](const auto &lane) {
+                   return !lane || lane->handle.terminal().has_value();
+               });
+    });
+
+    for (const auto &lane : lanes)
+        if (lane)
+            CHECK_FALSE(lane->handle.terminal()->primary);
+
+    lanes = {};
+    blocker.reset();
+    REQUIRE(weakTicker.expired());
+    CHECK(grants.callback->used.load() == consumerBytes);
+    weakTicker.reset();
+    CHECK(grants.callback->used.load() == 0);
+    REQUIRE(fixture.owner->requestStop());
+    fixture.until([&] {
+        return fixture.owner->status().terminal.has_value();
+    });
 }
 
 TEST_CASE("recovery receiver distinct completed offline clears require fresh reset epochs and acknowledgements") {
