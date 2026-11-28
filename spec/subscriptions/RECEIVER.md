@@ -117,3 +117,13 @@ Ordinary aggregate initialization, member access and spans retain their source f
 consumers when updating: C++ type identity/mangled names change. Code forward-declaring the
 old standalone `struct mux::MuxFieldValueView` must include the public declaration and use
 its alias instead. Wire encoding and decoded values are unchanged.
+
+## Private prospective projection
+
+The internal receiver preparation helper projects every selected delegate of one prospective
+record through the same immutable plan and whole-group work prepayment as `projectAll`. It returns
+an owning fixed group and performs no consumer callback, completion retirement or host executor
+post. The input retains the exact queue epoch, desired revision and projection mask. The caller
+prepays its output storage and must still revalidate delivery fences at the queue's no-fail commit;
+a successful projection alone neither consumes the FIFO nor authorizes delivery. Generic retention
+is not implied by preparing typed output. Ordinary lazy projection remains unchanged.

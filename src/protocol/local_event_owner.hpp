@@ -18,10 +18,25 @@ struct LocalStreamRow {
     std::optional<std::int64_t> removalTime; ///< Explicit raw removal key; logical fields are absent.
 };
 
+/** Exact requested storage of one compact local event; aliased backing overlaps its original owner's domain. */
+struct LocalStreamStorage {
+    std::size_t ownerBytes;    ///< Complete serialized State allocation, including its embedded control.
+    std::size_t arenaBytes;    ///< Actual view/shared-reference arrays, copied payloads and alignment.
+    std::size_t retainedBytes; ///< Complete aliased backing reservation, independent of selected-row work.
+    std::size_t totalBytes;    ///< Checked sum admitted by the source epoch.
+};
+
+/** Source event capacity after its once-held epoch/binding, and currently unreserved bytes. */
+struct LocalStreamCapacity {
+    std::size_t capacityBytes;  ///< Largest event in an otherwise empty source epoch.
+    std::size_t availableBytes; ///< Current atomic headroom; detached release can only increase it during selection.
+};
+
 /** One private synthetic source epoch with the usual counted event backing. */
 class LocalEventOwner {
     LiveSnapshot epoch_;
     std::size_t eventBytes_;
+    std::size_t fixedBytes_;
 
     LocalEventOwner(LiveSnapshot epoch, std::size_t eventBytes) noexcept;
 
@@ -59,6 +74,24 @@ class LocalEventOwner {
      */
     [[nodiscard]] static std::expected<LocalEventOwner, LiveError>
     create(LiveLimits limits, LiveWork &work, std::shared_ptr<const core::detail::RecordBlockBinding> binding = {});
+
+    /** Measure the same requests used by compact construction without allocation or input traversal.
+     * @param rows Complete record-view count.
+     * @param fields Complete logical field-view count.
+     * @param textUnits UTF16 units actually copied; shared payloads contribute zero.
+     * @param opaqueBytes Opaque bytes actually copied; shared payloads contribute zero.
+     * @param shared Whether the event needs its shared-payload reference array.
+     * @param retainedBytes Complete aliased backing reservation.
+     * @return Exact checked source-domain requests or representability failure.
+     */
+    [[nodiscard]] static std::expected<LocalStreamStorage, LiveError>
+    compactStorage(std::size_t rows, std::size_t fields, std::size_t textUnits, std::size_t opaqueBytes, bool shared,
+                   std::size_t retainedBytes) noexcept;
+
+    /** Inspect the actual source-domain hard limits; this is not a service quantum or process RSS.
+     * @return Empty-epoch event capacity and current headroom, excluding once-held epoch/binding storage.
+     */
+    [[nodiscard]] LocalStreamCapacity streamCapacity() const noexcept;
 
     /** Project an ordered selection into one ordinary event, retaining matching shared payloads.
      * @param rows Borrowed rows with exact owning payload aliases, if supplied.

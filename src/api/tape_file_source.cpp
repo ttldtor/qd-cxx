@@ -17,11 +17,11 @@ constexpr std::int32_t HISTORY_DATA = 20;
 constexpr std::size_t SNAPSHOT_UNIT_FACTOR = 4;
 
 /** Keep envelope admission atomic. Its latest FIELD or inherited MESSAGE time sets its deadline. */
-std::optional<std::int64_t> playbackTimestamp(const protocol::TapeFeedResult &event) noexcept {
-    const auto message = event.timing ? event.timing->timestampMs : std::nullopt;
+template <class Rows>
+std::optional<std::int64_t> playbackTimestamp(const Rows &rows, std::optional<std::int64_t> message) noexcept {
     std::optional<std::int64_t> latest;
 
-    for (const auto &record : event.records) {
+    for (const auto &record : rows) {
         const auto time = record.fieldTime ? std::optional{record.fieldTime->eventTimeMs()} : message;
 
         if (time && (!latest || *time > *latest)) {
@@ -84,6 +84,35 @@ protocol::TapeLimits readerLimits(protocol::LiveLimits limits, TapeSourceOptions
             checkedProduct(limits.snapshotBytes, SNAPSHOT_UNIT_FACTOR)};
 }
 
+protocol::TapeReader fixedReader(const core::LocalSchema &schema, protocol::LiveLimits limits,
+                                 TapeSourceOptions options, bool byteFrames) {
+    if (byteFrames) {
+        const auto body = limits.frame.maximumBodyBytes;
+        const auto payload = body == 0 ? 0 : body - 1;
+        const auto rows = payload / 2;
+        const auto attempts = rows + 1; // A trailing byte can begin an incomplete record.
+        std::size_t maximumFields = 0;
+
+        for (const auto &record : schema.records())
+            maximumFields = std::max(maximumFields, record.fields.size());
+
+        auto &data = limits.data;
+        data.payloadBytes = data.symbol.inputBytes = payload;
+        data.processedRecords = attempts;
+        data.emittedRecords = data.ownedFieldTimeRecords = rows;
+        // Tape accepts complete wire descriptions under this bound, including unmapped and zero-width fields.
+        data.wireFields = checkedProduct(attempts, limits.context.bindings.fields);
+        data.emittedValues = checkedProduct(rows, maximumFields);
+        data.ownedSymbolUnits = checkedProduct(rows, data.symbol.codeUnits);
+        data.fieldBytes = data.fieldUnits = data.payloadEncodedBytes = data.payloadWorkBytes = payload;
+        data.ownedFieldUnits = std::max(data.ownedFieldUnits, payload);
+        data.ownedPayloadBytes = std::max(data.ownedPayloadBytes, payload);
+    }
+
+    return protocol::detail::TapeEventBridge::makeFixedSchemaReader(schema, readerLimits(limits, options), limits.data,
+                                                                    limits.fieldTime);
+}
+
 Diagnostic bridgeFailure(protocol::LiveError error) noexcept {
     const auto code = error == protocol::LiveError::WORK_LIMIT           ? ErrorCode::WORK_LIMIT
                       : error == protocol::LiveError::RESOURCE_LIMIT     ? ErrorCode::RESOURCE_LIMIT
@@ -115,11 +144,11 @@ protocol::detail::TapeEventBridge makeBridge(protocol::LiveLimits limits, protoc
 
 TapeFileSource::TapeFileSource(const std::filesystem::path &path, TapeSourceOptions options,
                                const core::LocalSchema &schema, protocol::LiveLimits limits,
-                               core::SubscriptionFamily family, protocol::LiveWork &work)
+                               core::SubscriptionFamily family, protocol::LiveWork &work,
+                               std::optional<std::size_t> decodedFrameBytes)
     : file_(openFile(path, options.maximumFileBytes)),
-      reader_(protocol::detail::TapeEventBridge::makeFixedSchemaReader(schema, readerLimits(limits, options),
-                                                                       limits.data, limits.fieldTime)),
-      bridge_(makeBridge(limits, work)), clock_(options), maximumBytes_(options.maximumFileBytes),
+      reader_(fixedReader(schema, limits, options, decodedFrameBytes.has_value())), bridge_(makeBridge(limits, work)),
+      clock_(options), decodedFrameBytes_(decodedFrameBytes), maximumBytes_(options.maximumFileBytes),
       familyMessage_(family == core::SubscriptionFamily::TICKER    ? TICKER_DATA
                      : family == core::SubscriptionFamily::HISTORY ? HISTORY_DATA
                                                                    : STREAM_DATA) {
@@ -165,7 +194,7 @@ TapeFileSource::next(protocol::LiveWork &work, std::chrono::steady_clock::time_p
         return std::optional<protocol::LiveEvent>{};
     }
 
-    if (!pending_) {
+    if (!pending_ && !framed_ && !decoded_) {
         if (first_ == last_) {
             const auto filled = read(work);
 
@@ -190,30 +219,78 @@ TapeFileSource::next(protocol::LiveWork &work, std::chrono::steady_clock::time_p
         }
 
         --work.operations;
-        auto decoded = reader_.feed(std::span(bytes_).subspan(first_, last_ - first_));
-        first_ += decoded.accepted;
-        work.bytes -= decoded.accepted;
+        auto input = bridge_.frame(reader_, std::span(bytes_).subspan(first_, last_ - first_));
+        first_ += input.accepted;
+        work.bytes -= input.accepted;
 
-        if (decoded.status == protocol::TapeStatus::FAILED) {
+        if (input.status == protocol::TapeStatus::FAILED) {
             return std::unexpected(readerFailure(reader_.diagnostic()));
         }
 
-        if (decoded.status != protocol::TapeStatus::EVENT || !decoded.frame || decoded.records.empty() ||
-            (decoded.frame->type != RAW_DATA && decoded.frame->type != familyMessage_)) {
+        if (!input.frame) {
             return std::optional<protocol::LiveEvent>{};
         }
 
-        pending_.emplace(std::move(decoded));
+        framed_.emplace(std::move(input));
+    }
+
+    if (framed_) {
+        const auto type = framed_->frame->type;
+        const bool data = type == RAW_DATA || type == TICKER_DATA || type == STREAM_DATA || type == HISTORY_DATA;
+        const bool selected = type == RAW_DATA || type == familyMessage_;
+
+        if (decodedFrameBytes_ && data) {
+            auto event = bridge_.decodeData(reader_, *framed_->frame, type == RAW_DATA ? familyMessage_ : *type,
+                                            *decodedFrameBytes_, work);
+
+            if (!event) {
+                if (reader_.diagnostic().error != protocol::TapeError::NONE)
+                    return std::unexpected(readerFailure(reader_.diagnostic()));
+
+                auto failure = bridgeFailure(event.error().error);
+
+                if (failure.code == ErrorCode::RESOURCE_LIMIT || failure.code == ErrorCode::WORK_LIMIT) {
+                    const auto cause = failure.code == ErrorCode::WORK_LIMIT ? ReceivingResourceCause::WORK_EXHAUSTED
+                                       : event.error().occupied              ? ReceivingResourceCause::OCCUPIED
+                                                                             : ReceivingResourceCause::OVERSIZED;
+                    failure.receivingResource = ReceivingResourceRefusal{ReceivingResourceDomain::INPUT, cause};
+                }
+
+                return std::unexpected(failure);
+            }
+
+            if (selected && !event->records().empty())
+                decoded_.emplace(std::move(*event));
+        } else {
+            bridge_.dispatchFramed(reader_, *framed_);
+
+            if (framed_->status == protocol::TapeStatus::FAILED)
+                return std::unexpected(readerFailure(reader_.diagnostic()));
+
+            if (selected && !framed_->records.empty())
+                pending_.emplace(std::move(*framed_));
+        }
+
+        framed_.reset();
+
+        if (!pending_ && !decoded_)
+            return std::optional<protocol::LiveEvent>{};
     }
 
     if (clock_.paced() && !pendingTimingPlanned_) {
-        if (pending_->records.size() > work.visits) {
+        const auto rows = decoded_ ? decoded_->records().size() : pending_->records.size();
+
+        if (rows > work.visits) {
             return std::unexpected(Diagnostic{ErrorCode::WORK_LIMIT, "tape-playback-time"});
         }
 
-        work.visits -= pending_->records.size();
+        work.visits -= rows;
 
-        if (!clock_.schedule(playbackTimestamp(*pending_), now)) {
+        const auto messageTime = reader_.timing().timestampMs;
+        const auto timestamp = decoded_ ? playbackTimestamp(decoded_->records(), messageTime)
+                                        : playbackTimestamp(pending_->records, messageTime);
+
+        if (!clock_.schedule(timestamp, now)) {
             return std::unexpected(Diagnostic{ErrorCode::TAPE_TIMING_RANGE, "tape-playback-time"});
         }
 
@@ -222,6 +299,15 @@ TapeFileSource::next(protocol::LiveWork &work, std::chrono::steady_clock::time_p
 
     if (!clock_.ready(now)) {
         return std::optional<protocol::LiveEvent>{};
+    }
+
+    if (decoded_) {
+        auto event = std::move(decoded_);
+        decoded_.reset();
+        pendingTimingPlanned_ = false;
+        clock_.delivered();
+
+        return event;
     }
 
     auto event = bridge_.copy(*pending_, familyMessage_, work);
@@ -254,6 +340,8 @@ bool TapeFileSource::finished() const noexcept {
 }
 
 void TapeFileSource::stop() noexcept {
+    framed_.reset();
+    decoded_.reset();
     pending_.reset();
 
     if (file_.is_open()) {

@@ -19,6 +19,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -43,7 +44,7 @@ constexpr std::int64_t DECIMAL_RANK = 128;
 
 constexpr std::string_view HELP =
     "Usage: qdcxx-quote-stream-nettest PORT COUNT RATE BATCH [--stream-bytes TARGET "
-    "HARD] [--clients N] [--pending-records N] [--delivery-bytes N]\n"
+    "HARD] [--clients N] [--pending-records N | --byte-resources INPUT SOURCE] [--delivery-bytes N]\n"
     "Publish synthetic IBM Quote/STREAM records over TCP to QD consumers.\n"
     "PORT is 0..65535 (0 chooses an ephemeral port), COUNT is 1..10000000,\n"
     "RATE is 0..10000000 records/s (0 is unpaced), BATCH is 1..8.\n"
@@ -52,6 +53,10 @@ constexpr std::string_view HELP =
     "Without this option the existing batch-based mode is used.\n"
     "--clients selects 1..8 receivers (default 1); --pending-records selects\n"
     "1..1024 input slots (default 1024), at least as many as BATCH.\n"
+    "--byte-resources selects byte admission. INPUT bounds all pending publication storage.\n"
+    "SOURCE is the source service quantum. Both are positive byte counts. This mode requires\n"
+    "--stream-bytes and excludes --pending-records. BATCH still sizes each generator call.\n"
+    "POLICY reports the selected admission mode and budgets before the first probe.\n"
     "--delivery-bytes sets the per-peer delivery window in bytes and requires\n"
     "--stream-bytes (default 262144, maximum 8388608).\n"
     "Prints PORT, waits for matching subscription, publishes a sequence-0 probe,\n"
@@ -66,7 +71,7 @@ constexpr std::string_view HELP =
 
 constexpr std::string_view HELP_RU =
     "Использование: qdcxx-quote-stream-nettest ПОРТ КОЛИЧЕСТВО СКОРОСТЬ ПАКЕТ [--stream-bytes ЦЕЛЬ ПРЕДЕЛ]\n"
-    "  [--clients ЧИСЛО] [--pending-records ЧИСЛО] [--delivery-bytes БАЙТЫ]\n"
+    "  [--clients ЧИСЛО] [--pending-records ЧИСЛО | --byte-resources ВХОД ПОРЦИЯ] [--delivery-bytes БАЙТЫ]\n"
     "Публикует записи IBM Quote/STREAM по TCP получателям QD.\n"
     "ПОРТ 0..65535 (0 выбирает свободный), КОЛИЧЕСТВО 1..10000000,\n"
     "СКОРОСТЬ 0..10000000 записей/с (0 без ограничителя), ПАКЕТ 1..8.\n"
@@ -74,6 +79,10 @@ constexpr std::string_view HELP_RU =
     "и ПРЕДЕЛ размера полного кадра. Без параметра используется прежний режим.\n"
     "--clients задаёт 1..8 получателей (по умолчанию 1), --pending-records\n"
     "задаёт 1..1024 входных ячеек (по умолчанию 1024), не меньше ПАКЕТ.\n"
+    "--byte-resources включает допуск по байтам. ВХОД ограничивает память ожидающих публикаций,\n"
+    "ПОРЦИЯ задаёт объём работы источника за шаг. Оба значения положительны и заданы в байтах.\n"
+    "Режим требует --stream-bytes и несовместим с --pending-records. ПАКЕТ задаёт порцию генератора.\n"
+    "До первой пробы строка POLICY сообщает выбранный режим допуска и бюджеты.\n"
     "--delivery-bytes задаёт окно выдачи в байтах для каждого получателя и\n"
     "требует --stream-bytes (по умолчанию 262144, максимум 8388608).\n"
     "Печатает PORT, ждёт подписку и отправляет пробную запись с номером 0,\n"
@@ -117,8 +126,14 @@ Fields makeFields(std::uint64_t ordinal) {
     return result;
 }
 
+struct ByteResources {
+    std::size_t inputBytes;
+    std::size_t sourceWorkBytes;
+};
+
 void run(std::uint16_t port, std::uint64_t count, std::uint64_t rate, std::size_t batch,
-         std::optional<api::PublisherStreamByteLimits> streamBytes, std::size_t clients, std::size_t pendingRecords) {
+         std::optional<api::PublisherStreamByteLimits> streamBytes, std::size_t clients, std::size_t pendingRecords,
+         std::optional<ByteResources> resources) {
     core::LocalRecord record{0, u"Quote", false, {}, {}};
     std::vector<std::u16string> names;
     names.reserve(events::QUOTE_FIELD_NAMES.size());
@@ -145,9 +160,16 @@ void run(std::uint16_t port, std::uint64_t count, std::uint64_t rate, std::size_
     api::PublisherOptions options;
     options.listener.port = port;
     options.listener.maxConnections = clients;
-    options.pendingQuotes = pendingRecords;
-    options.recordLimits.pendingBytes = api::PublisherRecordLimits::MAX_PENDING_BYTES;
-    options.streamBatchRecords = batch;
+
+    if (resources) {
+        options.recordLimits.pendingBytes = resources->inputBytes;
+        options.resourcePolicy = api::PublisherByteResourcePolicy{resources->sourceWorkBytes};
+    } else {
+        options.pendingQuotes = pendingRecords;
+        options.recordLimits.pendingBytes = api::PublisherRecordLimits::MAX_PENDING_BYTES;
+        options.streamBatchRecords = batch;
+    }
+
     options.streamBytes = streamBytes;
     options.catalog.emplace(*schema, wireNames);
     auto endpoint = api::PublisherEndpoint::create(*bootstrap, options);
@@ -156,6 +178,24 @@ void run(std::uint16_t port, std::uint64_t count, std::uint64_t rate, std::size_
         throw std::runtime_error(std::string(endpoint.error().stage));
 
     std::cout << "PORT " << (*endpoint)->port() << std::endl;
+
+    const auto effective = (*endpoint)->getResourcePolicy();
+    const auto *bytePolicy = std::get_if<api::PublisherByteResourcePolicy>(&effective.selection);
+    const std::string_view pendingStage = bytePolicy ? "publisher-input-bytes" : "publisher-pending-records";
+    std::cout << "POLICY admission=" << (bytePolicy ? "bytes" : "legacy")
+              << " inputBytes=" << effective.inputByteCapacity;
+
+    if (bytePolicy)
+        std::cout << " sourceWorkBytes=" << bytePolicy->sourceWorkBytes;
+    else
+        std::cout << " pendingRecords=" << options.pendingQuotes;
+
+    if (streamBytes)
+        std::cout << " deliveryBytes=" << streamBytes->deliveryWindowBytes
+                  << " targetPayloadBytes=" << streamBytes->targetPayloadBytes
+                  << " maxFrameBytes=" << streamBytes->maxFrameBytes;
+
+    std::cout << " generatorBatch=" << batch << std::endl;
 
     if (!std::cout)
         throw std::runtime_error("Cannot report listener port");
@@ -197,8 +237,7 @@ void run(std::uint16_t port, std::uint64_t count, std::uint64_t rate, std::size_
             if (result)
                 break;
 
-            if (result.error().code != api::ErrorCode::RESOURCE_LIMIT ||
-                result.error().stage != "publisher-pending-records")
+            if (result.error().code != api::ErrorCode::RESOURCE_LIMIT || result.error().stage != pendingStage)
                 throw std::runtime_error(std::string(result.error().stage));
 
             if (Clock::now() >= deadline)
@@ -263,8 +302,7 @@ void run(std::uint16_t port, std::uint64_t count, std::uint64_t rate, std::size_
             if (accepted)
                 break;
 
-            if (accepted.error().code != api::ErrorCode::RESOURCE_LIMIT ||
-                accepted.error().stage != "publisher-pending-records")
+            if (accepted.error().code != api::ErrorCode::RESOURCE_LIMIT || accepted.error().stage != pendingStage)
                 throw std::runtime_error(std::string(accepted.error().stage));
 
             if (Clock::now() - lastProgress >= OPERATION_TIMEOUT)
@@ -348,6 +386,7 @@ int main(int argc, char **argv) {
         bool clientsSet = false;
         bool pendingSet = false;
         std::optional<std::size_t> deliveryBytes;
+        std::optional<ByteResources> resources;
 
         for (int i = 5; i < argc;) {
             const std::string_view option = argv[i++];
@@ -362,6 +401,11 @@ int main(int argc, char **argv) {
             } else if (option == "--pending-records" && !pendingSet && i < argc) {
                 pendingRecords = static_cast<std::size_t>(parseNumber(argv[i++], 1, MAX_PENDING_RECORDS));
                 pendingSet = true;
+            } else if (option == "--byte-resources" && !resources && i + 1 < argc) {
+                constexpr auto MAX_BYTES = std::numeric_limits<std::size_t>::max();
+                const auto input = static_cast<std::size_t>(parseNumber(argv[i++], 1, MAX_BYTES));
+                const auto source = static_cast<std::size_t>(parseNumber(argv[i++], 1, MAX_BYTES));
+                resources.emplace(input, source);
             } else if (option == "--delivery-bytes" && !deliveryBytes && i < argc) {
                 deliveryBytes = static_cast<std::size_t>(
                     parseNumber(argv[i++], 1, api::PublisherStreamByteLimits::MAX_DELIVERY_WINDOW_BYTES));
@@ -377,11 +421,14 @@ int main(int argc, char **argv) {
             streamBytes->deliveryWindowBytes = *deliveryBytes;
         }
 
-        if (pendingRecords < batch)
+        if (resources && (!streamBytes || pendingSet))
+            throw std::invalid_argument("--byte-resources requires --stream-bytes and excludes --pending-records");
+
+        if (!resources && pendingRecords < batch)
             throw std::invalid_argument("--pending-records must be at least BATCH");
 
         run(static_cast<std::uint16_t>(port), count, rate, static_cast<std::size_t>(batch), streamBytes, clients,
-            pendingRecords);
+            pendingRecords, resources);
     } catch (const std::invalid_argument &error) {
         std::cerr << error.what() << '\n';
 

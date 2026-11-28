@@ -647,7 +647,16 @@ auto decodeDataPayload(std::span<const std::byte> payload, const Context &contex
 
                 if (typed) {
                     const auto shape = context.defaults(*plan->binding.localRecordId);
-                    typedValues.assign(shape.begin(), shape.end());
+
+                    if constexpr (Pmr && std::is_same_v<Context, StreamDataContext>) {
+                        // The immutable tape context builds exact tags with raw zero and absent payloads.
+                        typedValues.reserve(shape.size());
+
+                        for (const auto &field : shape)
+                            typedValues.emplace_back(field.type, field.raw);
+                    } else {
+                        typedValues.assign(shape.begin(), shape.end());
+                    }
                 } else {
                     values.resize(plan->localFieldCount, 0);
                 }
@@ -883,5 +892,11 @@ detail::PmrStreamDataResult detail::decodePmrStreamData(std::span<const std::byt
                                                         DataEventPolicy policy, std::pmr::memory_resource &resource,
                                                         bool growRecords) {
     return decodeDataPayload<true>(payload, context, limits, policy, &resource, growRecords);
+}
+
+detail::PmrStreamDataResult detail::decodePmrStreamData(std::span<const std::byte> payload,
+                                                        const StreamDataContext &context, StreamDataLimits limits,
+                                                        DataEventPolicy policy, std::pmr::memory_resource &resource) {
+    return decodeDataPayload<true>(payload, context, limits, policy, &resource, true);
 }
 } // namespace org::ttldtor::qdcxx::protocol

@@ -9,11 +9,17 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 
 namespace org::ttldtor::qdcxx::api {
+namespace detail {
+struct SelectorStorageAccess;
+}
+
 /** Explicit logical identity; textual punctuation never creates a decorator. */
 enum class SubscriptionSymbolKind {
     PLAIN,       ///< Exact event symbol, with no explicit indexed source.
@@ -28,7 +34,14 @@ enum class SubscriptionSymbolKind {
  */
 class SubscriptionSelector final {
     SubscriptionSymbolKind kind_;
-    std::u16string symbol_;
+    friend struct detail::SelectorStorageAccess;
+
+    struct BankText {
+        std::shared_ptr<const char16_t> data;
+        std::size_t units;
+    };
+
+    std::variant<std::u16string, BankText> symbol_;
     std::int32_t sourceId_ = 0;
     std::int64_t fromTime_ = 0;
 
@@ -45,7 +58,7 @@ class SubscriptionSelector final {
     /** Copy exact owned state; input text is never borrowed after construction.
      * @param other Independent source value; allocation exceptions propagate before construction completes.
      */
-    SubscriptionSelector(const SubscriptionSelector &other) = default;
+    SubscriptionSelector(const SubscriptionSelector &other);
     /** Transfer owned text without throwing.
      * @param other Source remains valid with unspecified text after the move.
      */

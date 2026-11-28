@@ -98,6 +98,13 @@ class LiveStorage {
         return true;
     }
 
+    /** Inspect candidate slots remaining after all currently retained owners.
+     * @return Available distinct owner slots in this serialized epoch.
+     */
+    [[nodiscard]] std::size_t availableOwners() const noexcept {
+        return maximumOwners_ - owners_;
+    }
+
     /** Release a destroyed owner after its separately counted backing has been released. */
     void relinquishOwner() noexcept {
         assert(owners_ != 0);
@@ -1744,7 +1751,9 @@ struct LiveEvent::State {
 };
 
 detail::TapeEventBridge::TapeEventBridge(LiveSnapshot epoch, std::size_t eventBytes) noexcept
-    : epoch_(std::move(epoch)), eventBytes_(eventBytes) {
+    : epoch_(std::move(epoch)), eventBytes_(eventBytes),
+      fixedEpochBytes_(epoch_.state_->ledger.lease.get()->resident()),
+      dataOwnerFits_(epoch_.state_->ledger.lease.get()->availableOwners() != 0) {
 }
 
 TapeReader detail::TapeEventBridge::makeFixedSchemaReader(const core::LocalSchema &schema, TapeLimits limits,
@@ -1776,6 +1785,92 @@ std::expected<detail::TapeEventBridge, LiveError> detail::TapeEventBridge::creat
         return std::unexpected(Error::RESOURCE_LIMIT);
     } catch (const std::bad_alloc &) {
         return std::unexpected(Error::ALLOCATION_FAILURE);
+    }
+}
+
+std::expected<LiveEvent, detail::TapeDecodeFailure>
+detail::TapeEventBridge::decodeData(TapeReader &reader, const Frame &frame, std::int32_t messageType,
+                                    std::size_t frameBytes, LiveWork &work) const {
+    constexpr std::int32_t RAW_DATA = 5;
+
+    if (!epoch_.state_ || reader.mode_ != TapeMode::BINARY_CATALOG_V1 || !reader.context_ ||
+        reader.status_ != TapeStatus::EVENT || frame.kind != FrameKind::MESSAGE ||
+        (messageType != TICKER_DATA && messageType != STREAM_DATA && messageType != HISTORY_DATA) ||
+        (frame.type != RAW_DATA && frame.type != messageType)) {
+        return std::unexpected(TapeDecodeFailure{Error::INVALID_CONFIGURATION});
+    }
+
+    auto &storage = *epoch_.state_->ledger.lease.get();
+    const auto capacity = storage.physical().state()->capacity;
+
+    if (!dataOwnerFits_ || frameBytes <= sizeof(LiveEvent::State) || frameBytes > capacity - fixedEpochBytes_)
+        return std::unexpected(TapeDecodeFailure{Error::RESOURCE_LIMIT});
+
+    if (storage.availableOwners() == 0 || frameBytes > capacity - storage.resident())
+        return std::unexpected(TapeDecodeFailure{Error::RESOURCE_LIMIT, true});
+
+    reader.diagnostic_ = {};
+    reader.diagnostic_.frameStart = frame.startOffset;
+    reader.diagnostic_.payloadStart = frame.endOffset - frame.payload.size();
+
+    if (reader.timingEvents_ == reader.limits_.timingEvents) {
+        reader.fail(TapeError::RESOURCE_LIMIT, "timing");
+
+        return std::unexpected(TapeDecodeFailure{Error::RESOURCE_LIMIT});
+    }
+
+    reader.diagnostic_.stage = "data";
+    const auto limits = reader.dataBudget();
+    bool allocatingOwner = false;
+
+    try {
+        debit(1, work.operations);
+        chargeData(limits, reader.descriptions_.size(), frame.payload.size(), work, true);
+        debit(frameBytes, work.bytes);
+        allocatingOwner = true;
+        auto event =
+            makeOwner<LiveEvent::State>(storage, frameBytes - sizeof(LiveEvent::State), epoch_, LiveEventKind::DATA);
+        allocatingOwner = false;
+        event->messageType = messageType;
+        auto &decoded = event->decoded;
+        decoded = decodePmrStreamData(frame.payload, *reader.context_, limits, DataEventPolicy::BINARY_CATALOG_V1,
+                                      *event->arena.resource());
+
+        if (decoded.status != StreamDataStatus::OK) {
+            if (decoded.status != StreamDataStatus::ALLOCATION_FAILURE)
+                reader.dataStatus(decoded);
+
+            return std::unexpected(TapeDecodeFailure{dataError(decoded.status)});
+        }
+
+        std::size_t values = 0;
+        std::size_t symbolUnits = 0;
+
+        for (auto &row : decoded.records) {
+            if (row.fieldTime)
+                row.fieldTime->sourceOrdinal += static_cast<std::uint64_t>(reader.records_);
+
+            values += row.values.size() + row.typedValues.size();
+            symbolUnits += row.symbol.units.size();
+        }
+
+        const auto time = reader.timing_.timestampMs ? std::optional{reader.timing_.eventTimeMs()} : std::nullopt;
+        event->complete(work, time);
+        reader.commitData(decoded, decoded.records.size(), values, symbolUnits);
+        ++reader.timingEvents_;
+        reader.dataStatus(decoded);
+
+        return LiveEvent(std::move(event));
+    } catch (Error error) {
+        return std::unexpected(TapeDecodeFailure{error});
+    } catch (const LiveStorageLimit &) {
+        // The whole fixed arena fit this serialized physical domain. Failure before its construction means the
+        // distinct live-owner control is occupied; later failure exhausted the single frame's arena.
+        return std::unexpected(TapeDecodeFailure{Error::RESOURCE_LIMIT, allocatingOwner});
+    } catch (const std::bad_alloc &) {
+        return std::unexpected(TapeDecodeFailure{Error::ALLOCATION_FAILURE});
+    } catch (const std::length_error &) {
+        return std::unexpected(TapeDecodeFailure{Error::RESOURCE_LIMIT});
     }
 }
 
@@ -1852,7 +1947,14 @@ std::expected<LiveEvent, LiveError> detail::TapeEventBridge::copy(const TapeFeed
 }
 
 detail::LocalEventOwner::LocalEventOwner(LiveSnapshot epoch, std::size_t eventBytes) noexcept
-    : epoch_(std::move(epoch)), eventBytes_(eventBytes) {
+    : epoch_(std::move(epoch)), eventBytes_(eventBytes), fixedBytes_(epoch_.state_->ledger.lease.get()->resident()) {
+}
+
+detail::LocalStreamCapacity detail::LocalEventOwner::streamCapacity() const noexcept {
+    const auto &storage = *epoch_.state_->ledger.lease.get();
+    const auto maximum = storage.physical().state()->capacity;
+
+    return {maximum - fixedBytes_, maximum - storage.resident()};
 }
 
 std::expected<detail::LocalEventOwner, LiveError>
@@ -1956,6 +2058,27 @@ void detail::LocalEventOwner::appendRecord(LiveEvent::State &event, std::int32_t
     event.decoded.records.push_back(std::move(record));
 }
 
+std::expected<detail::LocalStreamStorage, LiveError>
+detail::LocalEventOwner::compactStorage(std::size_t rows, std::size_t fields, std::size_t textUnits,
+                                        std::size_t opaqueBytes, bool shared, std::size_t retainedBytes) noexcept {
+    try {
+        constexpr auto padding = alignof(LiveRecordView) + alignof(LiveFieldValueView) + alignof(char16_t) - 3;
+        auto arena = sum(sum(product(rows, sizeof(LiveRecordView)), product(fields, sizeof(LiveFieldValueView))),
+                         sum(sum(product(textUnits, sizeof(char16_t)), opaqueBytes), padding));
+
+        if (shared) {
+            arena = sum(arena, sum(product(rows, sizeof(std::shared_ptr<const core::detail::SharedRecordPayload>)),
+                                   alignof(std::shared_ptr<const core::detail::SharedRecordPayload>) - 1));
+        }
+
+        const auto owner = sizeof(LiveEvent::State);
+
+        return LocalStreamStorage{owner, arena, retainedBytes, sum(sum(owner, arena), retainedBytes)};
+    } catch (LiveError error) {
+        return std::unexpected(error);
+    }
+}
+
 std::expected<LiveEvent, LiveError> detail::LocalEventOwner::stream(std::span<const LocalStreamRow> rows,
                                                                     LiveWork &work, bool compact,
                                                                     LiveDataMessage type) const {
@@ -2006,18 +2129,13 @@ std::expected<LiveEvent, LiveError> detail::LocalEventOwner::stream(std::span<co
                 }
             }
 
-            // The arena contains exactly two view arrays and two payload ranges.
-            constexpr auto padding = alignof(LiveRecordView) + alignof(LiveFieldValueView) + alignof(char16_t) - 3;
-            auto bytes =
-                sum(sum(product(rows.size(), sizeof(LiveRecordView)), product(fields, sizeof(LiveFieldValueView))),
-                    sum(sum(product(units, sizeof(char16_t)), opaque), padding));
+            const auto measured = compactStorage(rows.size(), fields, units, opaque, retained != 0, retained);
 
-            if (retained)
-                bytes = sum(bytes,
-                            sum(product(rows.size(), sizeof(std::shared_ptr<const core::detail::SharedRecordPayload>)),
-                                alignof(std::shared_ptr<const core::detail::SharedRecordPayload>) - 1));
+            if (!measured)
+                throw measured.error();
 
-            debit(sum(sizeof(LiveEvent::State), bytes), work.bytes);
+            const auto bytes = measured->arenaBytes;
+            debit(sum(measured->ownerBytes, bytes), work.bytes);
             debit(sum(fields, rows.size()), work.visits);
             debit(units, work.textUnits);
             auto event =

@@ -32,21 +32,19 @@ void initializeSubscriptionObservers(const std::shared_ptr<SubscriptionPort> &po
  * @return Independent complete owning value; allocation exceptions propagate before publication.
  */
 [[nodiscard]] SubscriptionSnapshot subscriptionSnapshotLocked(const SubscriptionPort &port);
-/** Reserve and publish complete notification backing before the nonthrowing desired-state swap.
- * @param port Owner protected by both its change-domain mutex and subscription mutex, in that order.
- * @param symbols Complete validated candidate, borrowed until the synchronous copy finishes.
- * @param revision Checked next desired identity.
- */
-void prepareSubscriptionChangeLocked(SubscriptionPort &port, const std::vector<SubscriptionSelector> &symbols,
-                                     std::uint64_t revision);
+/** Count each allocation held by the accepted set and latest observer frame once. */
+std::size_t unavoidableDesiredBytes(const SubscriptionPort &port);
+/** Measure a frame control, normalized event types and exact descriptor array requests. */
+std::size_t desiredObserverBytes(std::size_t current, std::size_t added, std::size_t removed, std::size_t eventTypes);
 /** Prepare one range-qualified candidate before any accepted desired state changes.
  * @param port Owner protected by change-domain then subscription mutex.
  * @param symbols Complete effective candidate, copied before publication.
  * @param revision Checked next accepted identity.
  * @param fromTime Candidate range property, absent in ordinary mode.
  */
-void prepareSubscriptionRangeChangeLocked(SubscriptionPort &port, const std::vector<SubscriptionSelector> &symbols,
-                                          std::uint64_t revision, std::optional<std::int64_t> fromTime);
+void prepareSubscriptionRangeChangeLocked(SubscriptionPort &port, const DesiredSelectors &symbols,
+                                          std::uint64_t revision, std::optional<std::int64_t> fromTime,
+                                          std::size_t added, std::size_t removed, DesiredCredit &credit);
 /** Drain admitted local changes without native/network progress or waiting on another callback owner.
  * @param domain Detached shared owner; reentry/concurrent calls leave delivery to its existing claimant.
  */

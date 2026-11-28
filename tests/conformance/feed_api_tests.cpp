@@ -46,6 +46,56 @@
 namespace allocation_probe {
 struct WorkerFault;
 struct WorkerPause;
+
+/** Allocation-free live-request trace for a single producer call in this test executable. */
+struct LiveRequests {
+    struct Request {
+        void *address{};
+        std::size_t bytes{};
+    };
+
+    std::array<Request, 64> active{};
+    std::size_t used = 0;
+    std::size_t peak = 0;
+    bool overflow = false;
+
+    void allocated(void *address, std::size_t bytes) noexcept {
+        for (auto &slot : active) {
+            if (!slot.address) {
+                slot = {address, bytes};
+                used += bytes;
+                peak = std::max(peak, used);
+
+                return;
+            }
+        }
+
+        overflow = true;
+    }
+
+    void freed(void *address) noexcept {
+        for (auto &slot : active) {
+            if (address && slot.address == address) {
+                used -= slot.bytes;
+                slot = {};
+
+                return;
+            }
+        }
+    }
+};
+
+thread_local LiveRequests *liveRequests = nullptr;
+
+void freeStorage(void *address) noexcept {
+    if (liveRequests)
+        liveRequests->freed(address);
+
+    std::free(address);
+}
+
+thread_local std::size_t *recordRequests = nullptr;
+thread_local std::size_t failRequestBytes = 0;
 thread_local bool failNext = false;         ///< One creator-thread owned-storage refusal, reset before throwing.
 std::atomic<WorkerFault *> worker{nullptr}; ///< Explicit one-worker scenario, never armed during ordinary tests.
 std::atomic<WorkerPause *> pause{nullptr};  ///< One deterministic actual queued-record/early-selection scenario.
@@ -128,7 +178,18 @@ void beforeAllocation() {
 void *operator new(std::size_t bytes) {
     allocation_probe::beforeAllocation();
 
+    if (bytes && bytes == allocation_probe::failRequestBytes) {
+        allocation_probe::failRequestBytes = 0;
+        throw std::bad_alloc{};
+    }
+
+    if (allocation_probe::recordRequests)
+        *allocation_probe::recordRequests += bytes;
+
     if (void *result = std::malloc(bytes ? bytes : 1)) {
+        if (allocation_probe::liveRequests)
+            allocation_probe::liveRequests->allocated(result, bytes);
+
         return result;
     }
 
@@ -139,7 +200,7 @@ void *operator new(std::size_t bytes) {
  * @param address Owning allocation, or null.
  */
 void operator delete(void *address) noexcept {
-    std::free(address);
+    allocation_probe::freeStorage(address);
 }
 
 /** Release sized scalar storage through the same malloc/free pair.
@@ -148,7 +209,7 @@ void operator delete(void *address) noexcept {
  */
 void operator delete(void *address, std::size_t bytes) noexcept {
     (void)bytes;
-    std::free(address);
+    allocation_probe::freeStorage(address);
 }
 
 /** Allocate array storage with the same explicit test fault boundary.
@@ -163,7 +224,7 @@ void *operator new[](std::size_t bytes) {
  * @param address Owning array allocation, or null.
  */
 void operator delete[](void *address) noexcept {
-    std::free(address);
+    allocation_probe::freeStorage(address);
 }
 
 /** Release sized array storage through the same malloc/free pair.
@@ -172,7 +233,7 @@ void operator delete[](void *address) noexcept {
  */
 void operator delete[](void *address, std::size_t bytes) noexcept {
     (void)bytes;
-    std::free(address);
+    allocation_probe::freeStorage(address);
 }
 
 /** Allocate nothrow scalar storage through the matching throwing replacement.
@@ -211,7 +272,7 @@ void *operator new[](std::size_t bytes, const std::nothrow_t &tag) noexcept {
  */
 void operator delete(void *address, const std::nothrow_t &tag) noexcept {
     (void)tag;
-    std::free(address);
+    allocation_probe::freeStorage(address);
 }
 
 /** Release nothrow array storage after construction failure.
@@ -220,7 +281,7 @@ void operator delete(void *address, const std::nothrow_t &tag) noexcept {
  */
 void operator delete[](void *address, const std::nothrow_t &tag) noexcept {
     (void)tag;
-    std::free(address);
+    allocation_probe::freeStorage(address);
 }
 
 namespace {
@@ -5661,6 +5722,289 @@ TEST_CASE("statistics rates retain positive elapsed ticks across clock origins a
     CHECK_FALSE(api::statisticsEpochRate(first, second, &api::SubscriptionStatistics::callbackDurationTotal));
 }
 
+namespace {
+namespace desired = api::detail;
+
+struct DesiredTestPort {
+    desired::SubscriptionPort port;
+
+    explicit DesiredTestPort(std::size_t capacity) {
+        port.maximumSymbols = 1;
+        port.desiredBytes = root::core::detail::RecordByteBudget(capacity).state();
+        port.statistics = std::make_shared<root::core::detail::DeliveryStatisticsState>();
+        port.eventTypes = {api::EventType::QUOTE};
+        port.changes = std::make_shared<desired::SubscriptionChangeDomain>();
+        port.changes->maximumWork = 16;
+        port.observers.listeners = std::make_shared<const desired::ListenerSnapshot>(1);
+        port.observers.phases.resize(8);
+    }
+
+    bool apply(std::span<const api::SubscriptionSelector> inputs,
+               desired::SymbolMutation mutation = desired::SymbolMutation::REPLACE) {
+        desired::SubscriptionObserverAdmission admission(port.changes);
+        std::lock_guard lock(port.mutex);
+
+        return desired::mutateSubscriptionDesiredLocked(
+            port, desired::desiredInputs<api::SubscriptionSelector, desired::DesiredInput::from>(inputs), mutation, {});
+    }
+};
+
+std::vector<api::SubscriptionSelector> catalog(std::size_t count) {
+    std::vector<api::SubscriptionSelector> values;
+    values.reserve(count + 1);
+
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto number = std::to_string(i);
+        std::u16string text = u"LongSymbolForDesiredBank/";
+        text.append(number.begin(), number.end());
+        values.push_back(api::SubscriptionSelector::timeSeries(std::move(text), 5));
+    }
+
+    values.push_back(api::SubscriptionSelector::timeSeries(std::u16string(values.front().eventSymbol()), 42));
+
+    return values;
+}
+} // namespace
+
+TEST_CASE("public count-mode duplicate input releases parsing storage before the candidate bank") {
+    namespace detail = api::detail;
+    auto options = runtimeOptions();
+    options.maximumSymbolsPerSubscription = 16;
+    options.maximumSymbolUnits = 1;
+    api::ApiRuntime runtime(options);
+    auto endpoint = runtime.createEndpoint();
+    auto subscription = endpoint->getFeed()->createSubscription<events::Quote>();
+    subscription->setSymbols({"A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O"});
+    const auto old = subscription->getSnapshot();
+    REQUIRE(old.symbols.size() == 15);
+
+    const auto controls = core::detail::recordControlBytes<detail::SelectorBank>() +
+                          core::detail::recordControlBytes<detail::SelectorTextBank>();
+    const auto oldArrays =
+        old.symbols.size() * (sizeof(api::SubscriptionSelector) + sizeof(std::size_t) + sizeof(char16_t));
+    const auto logicalBound = 4 * options.maximumSymbolsPerSubscription *
+                              (sizeof(api::SubscriptionSelector) + (options.maximumSymbolUnits + 1) * sizeof(char16_t));
+    allocation_probe::LiveRequests trace;
+    {
+        struct Reset {
+            ~Reset() {
+                allocation_probe::liveRequests = nullptr;
+            }
+        } reset;
+
+        allocation_probe::liveRequests = &trace;
+        subscription->addSymbols({"A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "A"});
+    }
+    // The accepted arrays coexist with the traced candidate. Its two fixed controls have a separate lifetime.
+    REQUIRE_FALSE(trace.overflow);
+    REQUIRE(trace.peak >= controls);
+    const auto simultaneousArrays = oldArrays + trace.peak - controls;
+    CHECK(simultaneousArrays <= logicalBound);
+    const auto next = subscription->getSnapshot();
+    REQUIRE(next.symbols.size() == 16);
+    CHECK(next.symbols.front().eventSymbol() == u"A");
+    CHECK(next.symbols.back().eventSymbol() == u"P");
+    CHECK(next.revision == old.revision + 1);
+}
+
+TEST_CASE("subscription byte catalog keeps insertion and observer order with indexed lookup") {
+    for (const auto count : {std::size_t{257}, std::size_t{10000}}) {
+        auto inputs = catalog(count);
+        DesiredTestPort setup(64 * 1024 * 1024);
+        REQUIRE(setup.apply(inputs));
+        auto &port = setup.port;
+        REQUIRE(port.symbols.size() == count);
+        REQUIRE(port.observers.latest->added.size() == count);
+
+        for (std::size_t i = 0; i < count; ++i) {
+            REQUIRE(port.symbols[i] == inputs[i]);
+            REQUIRE(port.observers.latest->added[i] == inputs[i]);
+        }
+
+        CHECK(port.symbols[0].fromTime() == 42);
+        CHECK(port.observers.latest->snapshot.symbols[0].fromTime() == 42);
+        REQUIRE(port.symbols[0].eventSymbol().data() == port.observers.latest->added[0].eventSymbol().data());
+        auto copy = port.observers.latest->added[0];
+        CHECK(copy.eventSymbol().data() != port.symbols[0].eventSymbol().data());
+        inputs.front() = inputs.back();
+        inputs.pop_back();
+        std::ranges::reverse(inputs);
+        const auto accepted = port.symbols.bank;
+        const auto latest = port.observers.latest;
+        CHECK_FALSE(setup.apply(inputs));
+        CHECK(port.symbols.bank == accepted);
+        CHECK(port.revision == 1);
+        CHECK(port.observers.latest == latest);
+        CHECK(port.observers.count == 1);
+
+        const std::array drop{inputs.front(), inputs.back()};
+        REQUIRE(setup.apply(drop, desired::SymbolMutation::REMOVE));
+        REQUIRE(port.observers.latest->removed.size() == 2);
+        CHECK(port.observers.latest->removed[0] == drop[1]);
+        CHECK(port.observers.latest->removed[1] == drop[0]);
+        REQUIRE(setup.apply(drop, desired::SymbolMutation::ADD));
+        CHECK(port.symbols[count - 2] == drop[0]);
+        CHECK(port.symbols[count - 1] == drop[1]);
+        CHECK(copy.fromTime() == 42);
+    }
+}
+
+TEST_CASE("subscription byte overlap distinguishes permanent shortfall from external ownership") {
+    const auto old = catalog(8);
+    const auto next = catalog(17);
+    const std::array oldOnly{api::SubscriptionSelector::plain(u"retained old symbol from an earlier revision")};
+    const auto seed = [&](DesiredTestPort &setup) {
+        REQUIRE(setup.apply(oldOnly));
+        REQUIRE(setup.apply(old));
+
+        // Finish both notifications: the old removed text still belongs to the latest observer snapshot.
+        for (auto &phase : setup.port.observers.phases)
+            phase = {};
+
+        setup.port.observers.count = 0;
+    };
+
+    DesiredTestPort measured(64 * 1024 * 1024);
+    seed(measured);
+    const auto before = measured.port.desiredBytes->used.load();
+    std::size_t requests = 0;
+    allocation_probe::recordRequests = &requests;
+    const auto changed = measured.apply(next);
+    allocation_probe::recordRequests = nullptr;
+    REQUIRE(changed);
+    // These short vectors make the independent global-new probe coincide with allocator requests.
+    const auto exact = before + requests;
+    REQUIRE(measured.port.desiredBytes->peak.load() == exact);
+
+    const auto refusal = [&](DesiredTestPort &setup, api::ReceivingResourceCause cause) {
+        const auto accepted = setup.port.symbols.bank;
+        const auto latest = setup.port.observers.latest;
+        const auto used = setup.port.desiredBytes->used.load();
+        try {
+            static_cast<void>(setup.apply(next));
+            FAIL("a refused candidate must not publish");
+        } catch (const api::Error &e) {
+            REQUIRE(e.diagnostic().receivingResource);
+            CHECK(e.diagnostic().receivingResource->domain == api::ReceivingResourceDomain::DESIRED_SUBSCRIPTION);
+            CHECK(e.diagnostic().receivingResource->cause == cause);
+        }
+        CHECK(setup.port.symbols.bank == accepted);
+        CHECK(setup.port.revision == 2);
+        CHECK(setup.port.statistics->snapshot().desiredRevision == 2);
+        CHECK(setup.port.observers.latest == latest);
+        CHECK(setup.port.observers.count == 0);
+        CHECK(setup.port.desiredBytes->used.load() == used);
+    };
+
+    DesiredTestPort shortfall(exact - 1);
+    seed(shortfall);
+    {
+        const auto &domain = shortfall.port.desiredBytes;
+        root::core::detail::RecordByteReservation pinned(domain, domain->capacity - domain->used.load());
+        refusal(shortfall, api::ReceivingResourceCause::OCCUPIED);
+    }
+    refusal(shortfall, api::ReceivingResourceCause::OVERSIZED);
+
+    DesiredTestPort occupied(exact);
+    seed(occupied);
+    {
+        root::core::detail::RecordByteReservation pinned(occupied.port.desiredBytes, 1);
+        refusal(occupied, api::ReceivingResourceCause::OCCUPIED);
+    }
+    REQUIRE(occupied.apply(next));
+    CHECK(occupied.port.desiredBytes->peak.load() == exact);
+}
+
+TEST_CASE(
+    "subscription byte initial observer publishes the current ordered bank and rolls back a refused initial frame") {
+    const auto values = catalog(257);
+    const auto run = [&](std::size_t capacity, bool shortfall) {
+        auto endpoint = std::make_shared<desired::EndpointPort>();
+        auto control = std::make_shared<desired::RuntimeControl>();
+        auto port = std::make_shared<desired::SubscriptionPort>();
+        port->endpoint = endpoint;
+        port->control = control;
+        port->maximumSymbols = 1;
+        port->desiredBytes = root::core::detail::RecordByteBudget(capacity).state();
+        port->statistics = std::make_shared<root::core::detail::DeliveryStatisticsState>();
+        port->eventTypes = {api::EventType::QUOTE};
+        control->changes = std::make_shared<desired::SubscriptionChangeDomain>();
+        control->changes->maximumWork = 8;
+        control->changes->ports.resize(1);
+        desired::initializeSubscriptionObservers(port, api::RuntimeOptions{});
+        {
+            desired::SubscriptionObserverAdmission admission(port->changes);
+            std::lock_guard lock(port->mutex);
+            REQUIRE(desired::mutateSubscriptionDesiredLocked(
+                *port, desired::desiredInputs<api::SubscriptionSelector, desired::DesiredInput::from>(values),
+                desired::SymbolMutation::REPLACE, {}));
+        }
+
+        std::size_t added = 0;
+        const auto listener = [&](const api::SubscriptionChange &change) {
+            if (change.kind != api::SubscriptionChangeKind::ADDED)
+                return;
+
+            ++added;
+            CHECK(change.snapshot.revision == 1);
+            REQUIRE(change.symbols.size() == 257);
+            REQUIRE(change.snapshot.symbols.size() == 257);
+
+            for (std::size_t i = 0; i < change.symbols.size(); ++i) {
+                REQUIRE(change.symbols[i] == values[i]);
+                REQUIRE(change.symbols[i].eventSymbol().data() == change.snapshot.symbols[i].eventSymbol().data());
+            }
+
+            CHECK(change.symbols[0].fromTime() == 42);
+        };
+
+        if (shortfall) {
+            try {
+                static_cast<void>(desired::addSubscriptionObserver(port, listener));
+                FAIL("initial observer frame exceeds the configured grant");
+            } catch (const api::Error &error) {
+                REQUIRE(error.diagnostic().receivingResource);
+                CHECK(error.diagnostic().receivingResource->cause == api::ReceivingResourceCause::OVERSIZED);
+            }
+            CHECK(added == 0);
+            CHECK(port->observers.listeners->empty());
+            CHECK_FALSE(port->observers.latest);
+            CHECK(port->revision == 1);
+            CHECK(port->observers.nextListener == 1);
+        } else {
+            const auto id = desired::addSubscriptionObserver(port, listener);
+            CHECK(added == 1);
+            CHECK(port->observers.count == 0);
+            desired::removeSubscriptionObserver(port, id);
+        }
+
+        return port->desiredBytes->peak.load();
+    };
+    const auto exact = run(4 * 1024 * 1024, false);
+    CHECK(run(exact, false) == exact);
+    CHECK(run(exact - 1, true) < exact);
+}
+
+TEST_CASE("subscription byte bank aliases retain backing and weak owners retain only control") {
+    auto setup = std::make_unique<DesiredTestPort>(1024 * 1024);
+    auto inputs = catalog(257);
+    REQUIRE(setup->apply(inputs));
+    const auto budget = setup->port.desiredBytes;
+    auto alias = desired::SelectorStorageAccess::share(setup->port.symbols[0]);
+    auto independent = alias;
+    std::weak_ptr<const desired::SelectorTextBank> weak = setup->port.symbols.bank->text;
+    const auto bankBytes = setup->port.symbols.bank->text->bytes();
+    setup.reset();
+    CHECK(alias.eventSymbol() == independent.eventSymbol());
+    CHECK(alias.eventSymbol().data() != independent.eventSymbol().data());
+    CHECK(budget->used.load() == bankBytes);
+    alias = api::SubscriptionSelector::all();
+    CHECK(weak.expired());
+    CHECK(budget->used.load() == root::core::detail::recordControlBytes<desired::SelectorTextBank>());
+    weak.reset();
+    CHECK(budget->used.load() == 0);
+}
+
 TEST_CASE("live fromTime observer allocation refusal preserves the accepted property set and revision") {
     namespace detail = api::detail;
     detail::SubscriptionPort port;
@@ -5669,8 +6013,10 @@ TEST_CASE("live fromTime observer allocation refusal preserves the accepted prop
     port.changes->maximumWork = 8;
     port.timeSeries = true;
     port.fromTime = 2000;
-    port.revision = 5;
-    port.symbols = {api::SubscriptionSelector::timeSeries(std::u16string(128, u'A'), 2000)};
+    port.revision = 4;
+    port.maximumSymbols = 1;
+    REQUIRE(detail::commitSubscriptionDesiredLocked(
+        port, {api::SubscriptionSelector::timeSeries(std::u16string(128, u'A'), 2000)}, 2000));
     port.observers.listeners = std::make_shared<const detail::ListenerSnapshot>(1);
     port.observers.phases.resize(1);
     std::vector<api::SubscriptionSelector> candidate{
@@ -5678,13 +6024,13 @@ TEST_CASE("live fromTime observer allocation refusal preserves the accepted prop
     detail::SubscriptionObserverAdmission admission(port.changes);
     std::lock_guard lock(port.mutex);
     bool refused = false;
-    allocation_probe::failNext = true;
+    allocation_probe::failRequestBytes = root::core::detail::recordControlBytes<detail::SubscriptionChangeFrame>();
     try {
         static_cast<void>(detail::commitSubscriptionDesiredLocked(port, std::move(candidate), 3000));
     } catch (const std::bad_alloc &) {
         refused = true;
     }
-    allocation_probe::failNext = false;
+    allocation_probe::failRequestBytes = 0;
     REQUIRE(refused);
     CHECK(port.revision == 5);
     CHECK(port.fromTime == 2000);
@@ -5692,7 +6038,7 @@ TEST_CASE("live fromTime observer allocation refusal preserves the accepted prop
     CHECK(port.symbols[0].fromTime() == 2000);
     CHECK(port.observers.count == 0);
     CHECK_FALSE(port.observers.latest);
-    CHECK(port.statistics->snapshot().desiredRevision == 0);
+    CHECK(port.statistics->snapshot().desiredRevision == 5);
 }
 
 TEST_CASE("mixed Feed publishes one full-catalog desired revision on one QTP connection") {
@@ -6213,6 +6559,161 @@ TEST_CASE("concurrent HISTORY snapshots share wire demand and isolate terminal o
     }));
     static_cast<void>(endpoint->closeAndAwaitTermination());
     CHECK_FALSE(source.failed());
+}
+
+TEST_CASE("MIXED registers all three byte-funded lanes before publishing a single desired revision") {
+    namespace d = api::detail;
+    namespace wire = root::test::recovery;
+    auto options = runtimeOptions();
+    options.maximumEndpoints = 1;
+    options.maximumSubscriptionsPerEndpoint = 1;
+    auto bootstrap = root::transport::RuntimeBootstrap::create();
+    REQUIRE(bootstrap);
+    d::RuntimeImpl runtime(std::move(*bootstrap), options);
+
+    const auto schema = events::defaultTimeAndSaleSchema({1, 32, 64, 128, 8192});
+    REQUIRE(schema);
+    peer::Record row;
+    row.symbol = u"IBM";
+
+    for (const auto &field : schema->records().front().fields)
+        row.fields.push_back({static_cast<core::SerialFieldType>(field.serialTypeId), 0});
+
+    std::array rows{row, row};
+    rows[0].fields[1].raw = 17;
+    rows[1].fields[1].raw = 23;
+    root::test::TcpPeerConfig config;
+    auto &session = config.sessions.emplace_back();
+    auto descriptions = peer::fixturePeerPrefix(*schema);
+    root::protocol::FrameReader reader({8192, 8201});
+    const auto ready = reader.feed(descriptions);
+    REQUIRE(ready.frame);
+    session.initialBytes = wire::ready();
+    wire::append(session.initialBytes, std::span(descriptions).subspan(ready.accepted));
+    session.readThroughMessage = std::to_underlying(root::protocol::SubscriptionMessage::HISTORY_ADD);
+    session.waitForClientClose = session.waitForControllerReply = true;
+    session.replyBytes = peer::fixturePeerData(rows, core::SubscriptionFamily::STREAM, true);
+    root::test::OwnedTcpPeer source(std::move(config));
+    REQUIRE(source.port());
+
+    auto endpoint = std::make_shared<d::EndpointPort>();
+    endpoint->owner = runtime.control->owner;
+    endpoint->control = runtime.control;
+    endpoint->limits = options;
+    endpoint->options = endpointOptions(api::DeliveryContract::MIXED);
+    endpoint->stateChanges.resize(options.maximumPendingStateChangesPerEndpoint);
+    endpoint->stateListeners.ledger = std::make_shared<d::ListenerLedger>();
+    endpoint->host = "127.0.0.1";
+    endpoint->port = source.port();
+    endpoint->connectionRevision = 1;
+    endpoint->connectRequested = endpoint->connectionIntent = true;
+    auto port = std::make_shared<d::SubscriptionPort>();
+    port->owner = endpoint->owner;
+    port->control = runtime.control;
+    port->endpoint = endpoint;
+    port->listenerLedger = std::make_shared<d::ListenerLedger>();
+    port->stateListeners.ledger = std::make_shared<d::ListenerLedger>();
+    port->statistics = std::make_shared<core::detail::DeliveryStatisticsState>();
+    port->eventSelection = static_cast<d::EventSelection>(std::to_underlying(d::EventSelection::QUOTE) |
+                                                          std::to_underlying(d::EventSelection::ORDER) |
+                                                          std::to_underlying(d::EventSelection::TIME_AND_SALE));
+    port->eventTypes = {api::EventType::QUOTE, api::EventType::ORDER, api::EventType::TIME_AND_SALE};
+    port->eventDelivery = d::EventDelivery::REGISTERED;
+    port->maximumSymbols = options.maximumSymbolsPerSubscription;
+    port->maximumSymbolUnits = options.maximumSymbolUnits;
+    d::initializeSubscriptionObservers(port, options);
+    {
+        d::SubscriptionObserverAdmission admission(port->changes);
+        std::lock_guard lock(port->mutex);
+        REQUIRE(d::commitSubscriptionDesiredLocked(*port, {api::SubscriptionSelector::plain(u"IBM")}, {}));
+    }
+    const auto revision = port->revision;
+
+    struct Output {
+        std::mutex mutex;
+        std::vector<std::int64_t> sequence;
+    };
+
+    auto output = std::make_shared<Output>();
+    auto listeners = std::make_shared<d::ListenerSnapshot>();
+    api::Subscription<api::RegisteredEvent>::Listener listener = [output](std::span<const api::RegisteredEvent> batch) {
+        std::lock_guard lock(output->mutex);
+
+        for (const auto &event : batch)
+            output->sequence.push_back(std::get<events::TimeAndSale>(event).getIndex());
+    };
+    port->listenerLedger->count = 1;
+    listeners->push_back({1, std::make_shared<d::ListenerBox>(port->listenerLedger, std::move(listener))});
+    port->listeners = std::move(listeners);
+    api::ReceivingConsumerBytes limits{};
+    const auto one = d::typedRegistrationBytes(port->eventSelection, false, false);
+    limits.callbackBytes = d::typedRegistrationBytes(port->eventSelection, true, false);
+    REQUIRE(limits.callbackBytes == 3 * one);
+    port->receivingGrants = d::grantTypedRegistration(*runtime.control, limits, port->eventSelection, true, false);
+    auto child = port->receivingGrants.callback;
+    auto packet = d::reserveCallbackPacket(child, 1);
+    REQUIRE(packet);
+    endpoint->subscriptions = {port};
+    runtime.control->endpoints.front() = endpoint;
+    {
+        std::lock_guard gate(runtime.control->mutex);
+        runtime.startWorker();
+    }
+    REQUIRE(eventually([&] {
+        std::lock_guard lock(endpoint->mutex);
+
+        return endpoint->receivingPolicyApplied;
+    }));
+
+    for (unsigned turn = 0; turn != 2; ++turn) {
+        auto read = std::make_shared<d::LatestEventRead>(api::EventType::QUOTE, u"IBM", false, 1);
+        {
+            std::lock_guard lock(endpoint->mutex);
+            endpoint->latestRead = read;
+        }
+        {
+            std::unique_lock lock(read->mutex);
+            REQUIRE(read->condition.wait_for(lock, 5s, [&] {
+                return read->completed;
+            }));
+        }
+        std::lock_guard lock(port->mutex);
+        CHECK(port->state == api::SubscriptionState::CONFIGURED);
+        CHECK(port->diagnostic.code == api::ErrorCode::NONE);
+        CHECK(port->revision == revision);
+        // Even one native lane would raise this monotonic high-water mark.
+        CHECK(child->peak.load() == 1);
+        CHECK(port->statistics->snapshot().activeSelectors == 0);
+    }
+
+    CHECK_FALSE(source.snapshot().sessions.front().matched);
+    packet.value() = {};
+    REQUIRE(eventually([&] {
+        const auto stats = port->statistics->snapshot();
+
+        return stats.activeSelectors == 1 && stats.activeDesiredRevision == revision &&
+               source.snapshot().sessions.front().matched;
+    }));
+    {
+        std::lock_guard lock(port->mutex);
+        CHECK(port->state == api::SubscriptionState::ACTIVE);
+        CHECK(port->diagnostic.code == api::ErrorCode::NONE);
+    }
+    CHECK(child->used.load() == 3 * one);
+    source.allowReply(0);
+    REQUIRE(eventually([&] {
+        return port->statistics->snapshot().deliveredEvents.value == rows.size();
+    }));
+    {
+        std::lock_guard lock(output->mutex);
+        const std::vector<std::int64_t> expected{17, 23};
+        CHECK(output->sequence == expected);
+    }
+    runtime.shutdown();
+    CHECK(port->retired.load());
+    CHECK(child->used.load() == 0);
+    child.reset();
+    CHECK(runtime.control->callbackBytes->used.load() == 0);
 }
 
 TEST_CASE("concurrent HISTORY snapshots fence an unfinished transaction during automatic recovery") {

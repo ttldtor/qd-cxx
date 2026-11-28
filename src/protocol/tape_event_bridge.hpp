@@ -7,14 +7,41 @@
 
 namespace org::ttldtor::qdcxx::protocol::detail {
 
+/** A tape DATA attempt distinguishes an occupied epoch from a permanently oversized event arena. */
+struct TapeDecodeFailure {
+    LiveError error;
+    bool occupied = false;
+};
+
 /** Convert whole successful tape results into counted collector event owners, with a private local epoch. */
 class TapeEventBridge {
     LiveSnapshot epoch_;
     std::size_t eventBytes_;
+    std::size_t fixedEpochBytes_; ///< Empty physical epoch, including the bridge snapshot and allocation controls.
+
+    bool dataOwnerFits_; ///< Whether the permanent bridge epoch leaves a slot for one DATA owner.
 
     TapeEventBridge(LiveSnapshot epoch, std::size_t eventBytes) noexcept;
 
     public:
+    /** Accept bytes through one complete frame, leaving its payload and cumulative decode state untouched. */
+    [[nodiscard]] static TapeFeedResult frame(TapeReader &reader, std::span<const std::byte> input) {
+        return reader.frame(input);
+    }
+
+    /** Dispatch the single owning frame previously extracted by the same reader. */
+    static void dispatchFramed(TapeReader &reader, TapeFeedResult &result) {
+        reader.dispatchFramed(result);
+    }
+
+    /** Decode one complete fixed-schema DATA envelope into its funded event without intermediate owning records.
+     * The caller retains the frame and read suffix across occupied/work refusal. A successful attempt advances all
+     * DATA totals once. frameBytes includes the event control and its complete fixed arena.
+     */
+    [[nodiscard]] std::expected<LiveEvent, TapeDecodeFailure> decodeData(TapeReader &reader, const Frame &frame,
+                                                                         std::int32_t messageType,
+                                                                         std::size_t frameBytes, LiveWork &work) const;
+
     /** Open a catalog parser sharing the exact fixed local schema used by the collector.
      * @param schema Validated receiving schema, copied with its original provenance.
      * @param limits Finite parser and cumulative allowances.

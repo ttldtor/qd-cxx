@@ -115,7 +115,8 @@ TEST_CASE("live fromTime observer candidates contain the new range and refusal p
     f.port->timeSeries = true;
     f.port->fromTime = 2000;
     f.port->maximumSymbols = 2;
-    f.port->symbols = {a::SubscriptionSelector::timeSeries(u"IBM", 2000)};
+    f.port->revision = 6;
+    REQUIRE(d::commitSubscriptionDesiredLocked(*f.port, {a::SubscriptionSelector::timeSeries(u"IBM", 2000)}, 2000));
     f.port->changes->maximumWork = 8;
     // Preparation needs a nonempty observer registry, but this test never invokes a synthetic callback.
     f.port->observers.listeners = std::make_shared<const d::ListenerSnapshot>(1);
@@ -905,7 +906,8 @@ TEST_CASE("live HISTORY production ranges shrink expand disable remove and repla
     f.port->timeSeries = true;
     f.port->maximumSymbols = 1;
     f.port->fromTime = 2000;
-    f.port->symbols = {a::SubscriptionSelector::timeSeries(u"IBM", 2000)};
+    f.port->revision = 6;
+    REQUIRE(d::commitSubscriptionDesiredLocked(*f.port, {a::SubscriptionSelector::timeSeries(u"IBM", 2000)}, 2000));
     f.port->history.ranges.clear();
     f.port->history.state = a::HistoryObservationState::NOT_MAPPED;
     auto consumer = std::make_shared<HistoryRecorder>(f.port);

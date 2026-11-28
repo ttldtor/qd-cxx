@@ -1498,7 +1498,7 @@ std::expected<mux::MuxHandle, RecoveryReceiverFailure> RecoveryCore::openSubscri
     core::SubscriptionFamily family, std::span<const client::PreparedSubscriptionBinding> bindings,
     const std::shared_ptr<client::SubscriptionConsumer> &consumer, client::ReceiverLimits receiverLimits,
     mux::ClientLimits clientLimits, client::ReceiverWork &receiverWork, mux::QueueWork &queueWork,
-    const client::detail::ReceiverPlan **observationPlan) {
+    const client::detail::ReceiverPlan **observationPlan, client::detail::ReceiverGrantOpen *admission) {
     if (const auto error = rejection()) {
         return std::unexpected(RecoveryReceiverFailure{*error});
     }
@@ -1546,7 +1546,7 @@ std::expected<mux::MuxHandle, RecoveryReceiverFailure> RecoveryCore::openSubscri
 
     auto opened = client::detail::openObservedSubscriptionReceiver(
         *queue, configuration_.endpoint.schema(), family, configuration_.options.selectors, bindings, consumer,
-        receiverLimits, clientLimits, receiverWork, queueWork, observationPlan);
+        receiverLimits, clientLimits, receiverWork, queueWork, observationPlan, {}, admission);
 
     if (!opened) {
         return std::unexpected(RecoveryReceiverFailure{std::move(opened.error())});

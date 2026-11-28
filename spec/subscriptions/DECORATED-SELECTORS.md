@@ -56,7 +56,7 @@ The independent `qdcxx_subscription_selectors` target is available with Feed and
 `SubscriptionSelector::qdTime()` is only a value conversion: it maps retained fromTime milliseconds to the production generic QD time-sequence value, preserving `Long.MAX_VALUE`. It does not assert record or TimeSeriesEvent business eligibility and creates no request. A validated raw indexed-time layout alone cannot prove such business capability. Lower-level tests explicitly compose the existing raw SubscriptionRequest and let the existing HISTORY owner validate context/layout; this is raw protocol capability, not typed time-series activation.
 
 The source adapter allocates nothing and retains no text: keep the owning selector alive until SubscriptionState/MuxQueue synchronously copies its returned request. Copied context provenance survives schema destruction. Neither value conversion nor a raw request implements or admits a future typed event family.
-## Finite storage, progress and lifecycle
+## Count-mode storage, progress and lifecycle
 
 Runtime symbol count and per-symbol units remain finite; defaults and schema16/field128 caps are unchanged. Typed producer APIs inspect at most `maximumSymbolsPerSubscription` arguments, including duplicates. Retained logical identities count independently even when they share physical demand. Source ID, kind and time are inline; no source-name or per-selector framework allocation is added. The producer checks representable four-bank capacity before bootstrap. The four-bank bound covers retained, parsed, candidate and conversion/retirement storage; each bank requests at most N wrappers and N*(U+1) UTF-16 units. This is logical requested backing, excluding implementation capacity, allocator overhead and process RSS.
 
@@ -64,6 +64,18 @@ The new136 `frontendSelectorBytes` metric applies to one in-flight producer muta
 The worker snapshots only bounded logical text plus an explicit Exact/All tag. Regional physical backing, borrowed requests and queue-owned copies have separate existing bounds. Routing byte/work reservations use the actual wrapper sizes and are debited before snapshot allocation/publication. A fresh finite turn funds progress; exhausted shared turns postpone without refund. Exact/one-below routing prepay tests preserve all coordinates on refusal. Source preparation and explicit raw requests use existing independently finite owners.
 
 Existing selected-callback lifetime, listener/capture retirement, cancellation, remove/re-add and fresh reconnect epochs are preserved. Tests distinguish ordinary strict `DRAINED/noGap/noExpiry`, named callback THROW/CLOSE local ABORT with live causal survivor delivery, and explicit reconnect gap. A final native read cancellation after owned cutoff is recorded separately from the healthy pre-cutoff frontier. No lifecycle or transport failure is ignored to make a selector test pass.
+
+## Desired subscription byte budget
+
+The native producer component shares one endpoint `desiredSubscriptionBytes` budget across its subscriptions. Each generation stores selectors in first-occurrence order, packs their UTF-16 spelling in one immutable bank and indexes their positions by identity. Sorting and cross-set comparisons use O(N log N) identity comparisons for N input and retained entries combined. A duplicate keeps its first position and contributes its last attributes. Time-series identity excludes `fromTime`. An equal replacement keeps the accepted order and revision. Observer removals follow the previous order and precede additions in the new order.
+
+A mutation first reserves sorting storage. Once it knows the distinct identities and changed demands, it prepays the candidate and observer frame together while the accepted set and latest frame are still live. Accounting covers allocation requests for descriptors, text, positions, frame arrays and shared controls. Internal text slices keep the entire bank alive. Weak owners retain the corresponding control charge until deallocation. Public selector copies own independent text, and moves remain nonthrowing. Allocator bookkeeping and application-owned copies are outside this budget.
+
+An impossible mandatory peak reports `DESIRED_SUBSCRIPTION/OVERSIZED`. An external owner that temporarily prevents admission reports `OCCUPIED`. When it prevents even the sorting allocation, the final candidate size becomes known on retry. A refusal preserves the accepted revision, symbols and observer state.
+
+Candle route validation can allocate before the desired-set transaction while parsing a canonical symbol. Accounting for this preparation is still open, including validation of caller-supplied Candle objects.
+
+Native delivery lanes have separate `subscriptionIndexBytes` budgets. Public byte-mode Endpoint creation currently reports `UNSUPPORTED_PROFILE` at `receiving-byte-pre-offer` until callback admission and worker projection are integrated. The public Feed continues to use the existing count policy.
 
 ## Production reference and verification boundary
 

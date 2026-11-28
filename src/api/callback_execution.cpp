@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 #include "callback_execution.hpp"
 #include "../core/delivery_statistics.hpp"
+#include "../mux/queue_schedule.hpp"
 #include "feed_internal.hpp"
 #include "subscription_observer.hpp"
 #include <algorithm>
@@ -50,7 +51,192 @@ struct PostingContext {
 };
 
 thread_local PostingContext *postingContext = nullptr;
+
+/** Allocate the shared identity control and the slot array against the same parent.
+ * The slot array ends with the last strong pool reference. The control can survive in a weak observer.
+ */
+template <class T> struct PoolAllocator {
+    using value_type = T;
+    std::shared_ptr<RuntimeCallbackBytes> parent;
+
+    explicit PoolAllocator(std::shared_ptr<RuntimeCallbackBytes> value) noexcept : parent(std::move(value)) {
+    }
+
+    template <class U> PoolAllocator(const PoolAllocator<U> &other) noexcept : parent(other.parent) {
+    }
+
+    void reserve(std::size_t bytes) {
+        const auto admission = parent->tryReserve(bytes);
+
+        if (!admission)
+            throw admission.error();
+
+        parent->fixedBytes.fetch_add(bytes, std::memory_order_relaxed);
+    }
+
+    void refund(std::size_t bytes) noexcept {
+        parent->fixedBytes.fetch_sub(bytes, std::memory_order_relaxed);
+        parent->used.fetch_sub(bytes, std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] std::size_t controlBytes(std::size_t count) const {
+        if (count > SIZE_MAX / sizeof(T))
+            throw std::bad_alloc{};
+
+        return std::max(CallbackSlotPool::storageBytes(0), count * sizeof(T));
+    }
+
+    [[nodiscard]] std::size_t slotBytes() const {
+        return CallbackSlotPool::storageBytes(parent->slots) - CallbackSlotPool::storageBytes(0);
+    }
+
+    T *allocate(std::size_t count) {
+        const auto bytes = controlBytes(count);
+
+        if (!parent)
+            throw core::detail::RecordAllocationMeasurement{bytes};
+
+        if (bytes > parent->capacity || slotBytes() > parent->capacity - bytes)
+            throw core::detail::RecordBlockError::CAPACITY_EXCEEDED;
+
+        reserve(bytes);
+        try {
+            return std::allocator<T>{}.allocate(count);
+        } catch (...) {
+            refund(bytes);
+            throw;
+        }
+    }
+
+    void deallocate(T *storage, std::size_t count) noexcept {
+        std::allocator<T>{}.deallocate(storage, count);
+        refund(controlBytes(count));
+    }
+
+    template <class... Args> void construct(CallbackSlotPool *pool, Args &&...args) {
+        const auto bytes = slotBytes();
+        reserve(bytes);
+        try {
+            std::construct_at(pool, std::forward<Args>(args)...);
+        } catch (...) {
+            refund(bytes);
+            throw;
+        }
+    }
+
+    void destroy(CallbackSlotPool *pool) noexcept {
+        std::destroy_at(pool);
+        refund(slotBytes());
+    }
+
+    template <class U> bool operator==(const PoolAllocator<U> &other) const noexcept {
+        return parent == other.parent;
+    }
+};
+
+/** The aliasing child handle owns both its parent grant and these detached counters. */
+struct CallbackGrant {
+    core::detail::RecordByteReservation parent;
+    core::detail::RecordByteState packets;
+
+    CallbackGrant(core::detail::RecordByteReservation reservation, std::size_t bytes) noexcept
+        : parent(std::move(reservation)), packets(bytes) {
+    }
+};
+
+std::size_t grantCharge(std::size_t payload) {
+    const auto control =
+        core::detail::recordControlBytes<CallbackGrant>(core::detail::RecordByteReservation{}, payload);
+
+    return core::detail::recordByteSum(control, payload);
+}
 } // namespace
+
+std::expected<std::shared_ptr<core::detail::RecordByteState>, core::detail::RecordBlockError>
+grantCallbackBytes(const std::shared_ptr<core::detail::RecordByteState> &parent, std::size_t bytes,
+                   std::size_t fixedBytes) {
+    using namespace core::detail;
+
+    if (!parent || bytes == 0)
+        return std::unexpected(RecordBlockError::INVALID_RANGE);
+
+    try {
+        const auto total = grantCharge(bytes);
+
+        if (fixedBytes > parent->capacity || total > parent->capacity - fixedBytes)
+            return std::unexpected(RecordBlockError::CAPACITY_EXCEEDED);
+
+        const auto reserved = parent->tryReserve(total);
+
+        if (!reserved)
+            return std::unexpected(reserved.error());
+
+        auto payload = RecordByteReservation::adopt(parent, bytes);
+        auto grant = std::allocate_shared<CallbackGrant>(RecordBlockAllocator<CallbackGrant>{parent, false, true},
+                                                         std::move(payload), bytes);
+        auto *packets = &grant->packets;
+
+        return std::shared_ptr<RecordByteState>{std::move(grant), packets};
+    } catch (RecordBlockError error) {
+        return std::unexpected(error);
+    } catch (const std::bad_alloc &) {
+        return std::unexpected(RecordBlockError::ALLOCATION_FAILURE);
+    }
+}
+
+std::expected<core::detail::RecordByteReservation, core::detail::RecordBlockError>
+reserveCallbackPacket(const std::shared_ptr<core::detail::RecordByteState> &grant, std::size_t bytes) noexcept {
+    using namespace core::detail;
+
+    if (!grant || bytes == 0)
+        return std::unexpected(RecordBlockError::INVALID_RANGE);
+
+    const auto reserved = grant->tryReserve(bytes);
+
+    if (!reserved)
+        return std::unexpected(reserved.error());
+
+    return RecordByteReservation::adopt(grant, bytes);
+}
+
+void refuseRegistrationBytes(ReceivingResourceDomain domain, core::detail::RecordBlockError error) {
+    using enum core::detail::RecordBlockError;
+    const auto stage = domain == ReceivingResourceDomain::CALLBACK_DELIVERY ? "receiving-byte-callback-grant"
+                                                                            : "receiving-byte-retained-grant";
+
+    if (error == ALLOCATION_FAILURE)
+        throw Error({ErrorCode::ALLOCATION_FAILURE, stage});
+
+    if (error == INVALID_RANGE)
+        throw Error({ErrorCode::INVALID_ARGUMENT, stage});
+
+    const auto cause = error == WOULD_BLOCK ? ReceivingResourceCause::OCCUPIED : ReceivingResourceCause::OVERSIZED;
+    throw Error({ErrorCode::RESOURCE_LIMIT, stage, 0, 0, ReceivingResourceRefusal{domain, cause}});
+}
+
+client::detail::ReceiverGrants grantReceiverGeneration(const std::shared_ptr<core::detail::RecordByteState> &callback,
+                                                       const std::shared_ptr<core::detail::RecordByteState> &retained,
+                                                       const ReceivingConsumerBytes &limits, bool exposesRetention,
+                                                       std::size_t fixedCallbackBytes) {
+    client::detail::ReceiverGrants result;
+    auto grant = grantCallbackBytes(callback, limits.callbackBytes, fixedCallbackBytes);
+
+    if (!grant)
+        refuseRegistrationBytes(ReceivingResourceDomain::CALLBACK_DELIVERY, grant.error());
+
+    result.callback = std::move(*grant);
+
+    if (exposesRetention) {
+        grant = grantCallbackBytes(retained, limits.retainedBytes);
+
+        if (!grant)
+            refuseRegistrationBytes(ReceivingResourceDomain::RETAINED, grant.error());
+
+        result.retained = std::move(*grant);
+    }
+
+    return result;
+}
 
 std::size_t CallbackSlotPool::storageBytes(std::size_t slots) {
     constexpr auto controlAllowance = 4 * sizeof(void *);
@@ -81,13 +267,38 @@ CallbackRetirementSnapshot callbackRetirementSnapshotLocked(const SubscriptionPo
 }
 
 CallbackSlotPool::CallbackSlotPool(std::size_t slots, std::size_t reservations)
-    : slots_(slots), maximumReservations_(reservations) {
+    : CallbackSlotPool(std::make_shared<RuntimeCallbackBytes>(SIZE_MAX, slots, reservations)) {
 }
 
-bool CallbackSlotPool::canReserve(std::size_t additional) const noexcept {
-    std::lock_guard lock(mutex_);
+CallbackSlotPool::CallbackSlotPool(std::shared_ptr<RuntimeCallbackBytes> capacity)
+    : slots_(capacity->slots), capacity_(std::move(capacity)) {
+}
 
-    return additional <= maximumReservations_ - reservations_;
+std::shared_ptr<CallbackSlotPool> CallbackSlotPool::create(const std::shared_ptr<RuntimeCallbackBytes> &capacity,
+                                                           std::span<SubscriptionPort *const> targets) {
+    if (!targets.empty()) {
+        // A null measuring allocator throws before allocating storage or constructing the pool.
+        static const auto controlBytes = []() -> std::size_t {
+            try {
+                (void)std::allocate_shared<CallbackSlotPool>(PoolAllocator<CallbackSlotPool>{nullptr},
+                                                             std::shared_ptr<RuntimeCallbackBytes>{});
+            } catch (const core::detail::RecordAllocationMeasurement &request) {
+                return request.bytes;
+            }
+            throw std::bad_alloc{};
+        }();
+        auto required = core::detail::recordByteSum(controlBytes, storageBytes(capacity->slots) - storageBytes(0));
+
+        for (const auto *target : targets) {
+            const auto &child = target->receivingGrants.callback;
+            required = core::detail::recordByteSum(required, child ? grantCharge(child->capacity) : PACKET_BYTES);
+        }
+
+        if (required > capacity->capacity)
+            throw core::detail::RecordBlockError::CAPACITY_EXCEEDED;
+    }
+
+    return std::allocate_shared<CallbackSlotPool>(PoolAllocator<CallbackSlotPool>{capacity}, capacity);
 }
 
 std::size_t CallbackSlotPool::assign() {
@@ -116,18 +327,92 @@ void CallbackSlotPool::reserve(std::size_t index, bool desired) {
     auto &slot = slots_[index];
 
     if (desired && !slot.reserved) {
-        if (reservations_ == maximumReservations_)
+        if (capacity_->assignedPolicies == capacity_->maximumPolicies || !capacity_->tryReserve(PACKET_BYTES))
             throw Error({ErrorCode::RESOURCE_LIMIT, "callback-packet-budget"});
 
-        ++reservations_;
+        ++capacity_->assignedPolicies;
+        slot.legacyPacket = true;
         slot.reserved = true;
     }
 
     slot.desired = desired;
 
     if (!desired && slot.reserved && !slot.packet && !slot.retiring && !slot.preparing) {
-        --reservations_;
-        slot.reserved = false;
+        unreserve(slot);
+    }
+}
+
+void CallbackSlotPool::unreserve(Slot &slot) noexcept {
+    --capacity_->assignedPolicies;
+
+    if (slot.legacyPacket)
+        capacity_->used.fetch_sub(PACKET_BYTES, std::memory_order_relaxed);
+
+    slot.legacyPacket = slot.reserved = false;
+}
+
+void CallbackSlotPool::applyPolicy(std::span<SubscriptionPort *const> ports, bool desired) {
+    std::lock_guard lock(mutex_);
+    const auto self = shared_from_this();
+    std::size_t identities = 0, policies = 0, legacy = 0;
+
+    if (desired) {
+        for (const auto *port : ports) {
+            if (!port->callbackPool)
+                ++identities;
+
+            if (!port->callbackPool || !slots_[port->callbackSlot].reserved) {
+                ++policies;
+
+                if (!port->receivingGrants.callback)
+                    ++legacy;
+            }
+        }
+
+        if (policies > capacity_->maximumPolicies - capacity_->assignedPolicies)
+            throw Error({ErrorCode::RESOURCE_LIMIT, "callback-packet-budget"});
+
+        const auto free = [](const Slot &slot) {
+            return !slot.assigned && !slot.retiring && !slot.preparing && !slot.packet;
+        };
+
+        if (identities && identities > static_cast<std::size_t>(std::ranges::count_if(slots_, free)))
+            throw Error({ErrorCode::RESOURCE_LIMIT, "callback-slots"});
+
+        if (legacy > SIZE_MAX / PACKET_BYTES || (legacy && !capacity_->tryReserve(legacy * PACKET_BYTES)))
+            throw Error({ErrorCode::RESOURCE_LIMIT, "callback-packet-budget"});
+    }
+
+    // All admissions succeeded. Only existing storage and nonthrowing identity references change below.
+    auto next = slots_.begin();
+
+    for (auto *port : ports) {
+        if (!port->callbackPool) {
+            if (!desired)
+                continue;
+
+            while (next->assigned || next->retiring || next->preparing || next->packet)
+                ++next;
+
+            next->assigned = true;
+            next->release = false;
+            port->callbackSlot = static_cast<std::size_t>(next - slots_.begin());
+            port->callbackPool = self;
+            ++next;
+        }
+
+        auto &slot = slots_[port->callbackSlot];
+
+        if (desired && !slot.reserved) {
+            slot.reserved = true;
+            slot.legacyPacket = !port->receivingGrants.callback;
+            ++capacity_->assignedPolicies;
+        }
+
+        slot.desired = desired;
+
+        if (!desired && slot.reserved && !slot.packet && !slot.preparing && !slot.retiring)
+            unreserve(slot);
     }
 }
 
@@ -139,9 +424,8 @@ void CallbackSlotPool::release(std::size_t index) noexcept {
 
     if (!slot.packet && !slot.retiring && !slot.preparing) {
         if (slot.reserved)
-            --reservations_;
+            unreserve(slot);
 
-        slot.reserved = false;
         slot.assigned = false;
     }
 }
@@ -154,6 +438,41 @@ void CallbackSlotPool::begin(std::size_t index, CallbackPacketLease lease) {
         slot.retirementRevision == UINT64_MAX)
         throw Error({ErrorCode::RESOURCE_LIMIT, "callback-slot-admission"});
 
+    arm(slot, std::move(lease));
+}
+
+CallbackSlotCommitResult CallbackSlotPool::beginPreOffer(std::size_t index, CallbackPacketLease &lease,
+                                                         mux::detail::QueuePreOfferCommit &token) noexcept {
+    std::lock_guard lock(mutex_);
+    auto &slot = slots_[index];
+
+    if (slot.packet || slot.preparing || slot.retiring) {
+        return CallbackSlotCommitResult::OCCUPIED;
+    }
+
+    if (!slot.assigned || !slot.reserved || slot.release) {
+        return CallbackSlotCommitResult::INACTIVE;
+    }
+
+    if (slot.generation == UINT64_MAX || slot.retirementRevision == UINT64_MAX) {
+        return CallbackSlotCommitResult::EXHAUSTED;
+    }
+
+    if (!lease.domain || !lease.endpoint) {
+        return CallbackSlotCommitResult::INVALID_LEASE;
+    }
+
+    if (!token.consume()) {
+        return CallbackSlotCommitResult::TOKEN_REFUSED;
+    }
+
+    arm(slot, std::move(lease));
+
+    return CallbackSlotCommitResult::ARMED;
+}
+
+void CallbackSlotPool::arm(Slot &slot, CallbackPacketLease &&lease) noexcept {
+    // A reusable slot has no owning captures. Moves cannot retire application state under this lock.
     ++slot.generation;
     slot.preparing = true;
     slot.finished = slot.started = slot.claimed = slot.running = slot.posting = false;
@@ -167,11 +486,16 @@ void CallbackSlotPool::abortPreparation(std::size_t index) noexcept {
     {
         std::lock_guard lock(mutex_);
         auto &slot = slots_[index];
+
+        if (!slot.preparing || slot.packet) {
+            return;
+        }
+
         generation = slot.generation;
-        slot.preparing = false;
         slot.finished = true;
+        // Keep the preparation occupied until retire atomically takes ownership of its lease.
     }
-    retire(index, generation);
+    retire(index, generation, RetirementMode::ABORTED_PREPARATION);
 }
 
 void CallbackSlotPool::submit(std::size_t index, std::unique_ptr<CallbackInvocation> packet) {
@@ -355,7 +679,7 @@ CallbackTaskRunResult CallbackSlotPool::execute(std::size_t index, std::uint64_t
     return CallbackTaskRunResult::COMPLETED;
 }
 
-void CallbackSlotPool::retire(std::size_t index, std::uint64_t generation) noexcept {
+void CallbackSlotPool::retire(std::size_t index, std::uint64_t generation, RetirementMode mode) noexcept {
     std::unique_ptr<CallbackInvocation> packet;
     CallbackPacketLease lease;
     Diagnostic diagnostic;
@@ -364,8 +688,18 @@ void CallbackSlotPool::retire(std::size_t index, std::uint64_t generation) noexc
         auto &slot = slots_[index];
 
         if (slot.generation != generation || !slot.lease.domain || (!slot.packet && !slot.finished) || !slot.finished ||
-            slot.preparing || slot.posting || slot.running || slot.retiring)
+            slot.posting || slot.running || slot.retiring)
             return;
+
+        if (mode == RetirementMode::ABORTED_PREPARATION) {
+            if (!slot.preparing || slot.packet) {
+                return;
+            }
+
+            slot.preparing = false;
+        } else if (slot.preparing) {
+            return;
+        }
 
         slot.retiring = true;
         packet = std::move(slot.packet);
@@ -378,7 +712,8 @@ void CallbackSlotPool::retire(std::size_t index, std::uint64_t generation) noexc
         if (packet)
             packet->finish(diagnostic);
 
-        packet.reset(); // Final user captures and policy destructors run under the same after-return barrier.
+        packet.reset();         // Final user captures and policy destructors run under the same after-return barrier.
+        lease.packetBytes = {}; // Refund the selected packet before allowing this generation to retire.
         std::lock_guard lock(mutex_);
         auto &slot = slots_[index];
         ++slot.retirementRevision;
@@ -388,8 +723,7 @@ void CallbackSlotPool::retire(std::size_t index, std::uint64_t generation) noexc
         lease.endpoint->outstanding.fetch_sub(1, std::memory_order_acq_rel);
 
         if (!slot.desired && slot.reserved) {
-            --reservations_;
-            slot.reserved = false;
+            unreserve(slot);
         }
 
         if (slot.release)

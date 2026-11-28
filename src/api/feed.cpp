@@ -91,39 +91,45 @@ void wake(const std::weak_ptr<detail::RuntimeControl> &weak) noexcept {
     }
 }
 
-/** Create one finite pure pool only after explicit opt-in; caller holds callbackPolicyMutex. */
-std::shared_ptr<detail::CallbackSlotPool> callbackPool(detail::RuntimeControl &control, const RuntimeOptions &limits) {
+/** The first policy transaction commits this candidate pool only after all its reservations succeed. */
+std::shared_ptr<detail::CallbackSlotPool> callbackPool(const detail::RuntimeControl &control, bool bytePolicy,
+                                                       std::span<detail::SubscriptionPort *const> targets) {
+    const auto &parent = control.callbackBytes;
+    const auto fixed = detail::CallbackSlotPool::storageBytes(parent->slots);
+
+    if (fixed >= parent->capacity) {
+        if (bytePolicy)
+            detail::refuseRegistrationBytes(ReceivingResourceDomain::CALLBACK_DELIVERY,
+                                            core::detail::RecordBlockError::CAPACITY_EXCEEDED);
+
+        reject(ErrorCode::RESOURCE_LIMIT, "callback-pool-budget");
+    }
+
+    if (!parent->maximumPolicies || (!bytePolicy && detail::CallbackSlotPool::PACKET_BYTES > parent->capacity - fixed))
+        reject(ErrorCode::RESOURCE_LIMIT, "callback-packet-budget");
+
     if (control.callbackPool)
         return control.callbackPool;
 
-    const auto slots = limits.maximumEndpoints * limits.maximumSubscriptionsPerEndpoint;
-    const auto storage = detail::CallbackSlotPool::storageBytes(slots);
+    try {
+        return detail::CallbackSlotPool::create(parent,
+                                                bytePolicy ? targets : std::span<detail::SubscriptionPort *const>{});
+    } catch (core::detail::RecordBlockError error) {
+        if (bytePolicy)
+            detail::refuseRegistrationBytes(ReceivingResourceDomain::CALLBACK_DELIVERY, error);
 
-    if (storage >= limits.maximumCallbackBytes)
         reject(ErrorCode::RESOURCE_LIMIT, "callback-pool-budget");
-
-    const auto packets = std::min(limits.maximumCustomCallbackSubscriptions,
-                                  (limits.maximumCallbackBytes - storage) / detail::CallbackSlotPool::PACKET_BYTES);
-
-    if (!packets)
-        reject(ErrorCode::RESOURCE_LIMIT, "callback-packet-budget");
-
-    control.callbackPool = std::make_shared<detail::CallbackSlotPool>(slots, packets);
-
-    return control.callbackPool;
+    }
 }
 
-/** Caller owns policy, endpoint and subscription locks; no application reference is released. */
-void reserveCallbackPolicy(detail::SubscriptionPort &port, const std::shared_ptr<detail::CallbackSlotPool> &pool,
-                           bool custom) {
-    if (!port.callbackPool && custom) {
-        const auto slot = pool->assign();
-        port.callbackPool = pool;
-        port.callbackSlot = slot;
-    }
+const ReceivingByteResourcePolicy *receivingBytes(const EndpointOptions &options) noexcept {
+    return options.receivingResourcePolicy ? std::get_if<ReceivingByteResourcePolicy>(&*options.receivingResourcePolicy)
+                                           : nullptr;
+}
 
-    if (port.callbackPool)
-        port.callbackPool->reserve(port.callbackSlot, custom);
+void applyCallbackPolicy(detail::RuntimeControl &control, detail::SubscriptionPort &port, bool custom) {
+    detail::SubscriptionPort *ports[]{&port};
+    detail::applyCallbackPolicies(control, ports, custom, static_cast<bool>(port.receivingGrants.callback));
 }
 
 /** Reserve the first absolute drain deadline before publishing its monotonic cutoff.
@@ -648,6 +654,7 @@ bool retireSubscription(const std::shared_ptr<detail::SubscriptionPort> &port) n
             s.sourceEpoch.reset();
             s.final = true;
         });
+        port->receivingGrants = {};
         port->history.final = true;
         port->history.state = HistoryObservationState::RETIRED;
 
@@ -1176,47 +1183,46 @@ std::u16string exactSymbol(std::string_view symbol, std::size_t maximumUnits) {
 }
 
 /** Accepted desired-state mutation kind; there is no producer command FIFO. */
-enum class SymbolMutation { ADD, REMOVE, REPLACE };
+using detail::SymbolMutation;
 enum class ChangeDispatch { ENABLED, NO_OBSERVERS };
 
 /** Validate a typed value before copying caller-owned text or publishing any desired state.
  * @param port Detached logical owner with immutable selector bounds.
- * @param selector Caller-owned value, borrowed only during this call.
+ * @param kind Explicit selector kind.
+ * @param source Stored indexed source, zero otherwise.
+ * @param text Exact borrowed spelling.
  * @param mutation Removal does not repeat regional representability checks.
  */
-void validateSelector(const detail::SubscriptionPort &port, const SubscriptionSelector &selector,
-                      SymbolMutation mutation) {
+void validateSelector(const detail::SubscriptionPort &port, SubscriptionSymbolKind kind, std::int32_t source,
+                      std::u16string_view text, SymbolMutation mutation) {
     const auto endpoint = port.endpoint.lock();
 
-    if (selector.kind() == SubscriptionSymbolKind::TIME_SERIES &&
-        (port.timeSeries || !endpoint ||
-         (endpoint->options.contract != DeliveryContract::HISTORY &&
-          endpoint->options.contract != DeliveryContract::MIXED) ||
-         !std::ranges::all_of(port.eventTypes, isTimeSeriesEventType))) {
+    if (kind == SubscriptionSymbolKind::TIME_SERIES && (port.timeSeries || !endpoint ||
+                                                        (endpoint->options.contract != DeliveryContract::HISTORY &&
+                                                         endpoint->options.contract != DeliveryContract::MIXED) ||
+                                                        !std::ranges::all_of(port.eventTypes, isTimeSeriesEventType))) {
         reject(ErrorCode::UNSUPPORTED_PROFILE, "subscription-time-series");
     }
 
-    if (selector.kind() == SubscriptionSymbolKind::TIME_SERIES && endpoint &&
+    if (kind == SubscriptionSymbolKind::TIME_SERIES && endpoint &&
         endpoint->options.contract == DeliveryContract::MIXED && !port.snapshotDemand)
         reject(ErrorCode::UNSUPPORTED_PROFILE, "subscription-mixed-use-time-series-subscription");
 
-    if (port.timeSeries && selector.kind() != SubscriptionSymbolKind::PLAIN) {
+    if (port.timeSeries && kind != SubscriptionSymbolKind::PLAIN) {
         reject(ErrorCode::UNSUPPORTED_PROFILE, "subscription-time-series-nested-symbol");
     }
 
-    if (selector.kind() == SubscriptionSymbolKind::ALL && !endpoint) {
+    if (kind == SubscriptionSymbolKind::ALL && !endpoint) {
         reject(ErrorCode::CLOSED, "subscription-closed");
     }
 
-    if (selector.kind() == SubscriptionSymbolKind::ALL) {
+    if (kind == SubscriptionSymbolKind::ALL) {
         if (!endpoint || !endpoint->options.enableWildcard || endpoint->options.contract != DeliveryContract::STREAM) {
             reject(ErrorCode::UNSUPPORTED_PROFILE, "subscription-wildcard");
         }
 
         return;
     }
-
-    const auto text = selector.eventSymbol();
 
     if (text.empty() || text.size() > port.maximumSymbolUnits || text.front() == u'*' ||
         !std::ranges::all_of(text, [](char16_t unit) {
@@ -1227,10 +1233,10 @@ void validateSelector(const detail::SubscriptionPort &port, const SubscriptionSe
 
     if (mutation != SymbolMutation::REMOVE && endpoint) {
         if (port.candleRoutes) {
-            if (selector.sourceId().value_or(0) > 0 && endpoint->options.contract != DeliveryContract::MIXED)
+            if (source > 0 && endpoint->options.contract != DeliveryContract::MIXED)
                 reject(ErrorCode::UNSUPPORTED_PROFILE, "subscription-candle-source");
 
-            if (selector.sourceId().value_or(0) <= 0)
+            if (source <= 0)
                 (void)detail::resolveReceivingCandle(*port.candleRoutes, text);
         }
 
@@ -1239,172 +1245,84 @@ void validateSelector(const detail::SubscriptionPort &port, const SubscriptionSe
     }
 }
 
-/** Transform a complete bounded desired set, preserving typed identity and effective attributes.
- * @tparam Input Borrowed string view or selector type.
- * @tparam Parse Validating conversion into an owned selector.
- * @param port Detached producer state.
- * @param inputs Borrowed inputs; each conversion validates before copying its text.
- * @param mutation Complete desired transformation.
- * @param parse Conversion invoked only while caller input is alive.
- * @param dispatch Whether the caller can synchronously drive runtime-wide observer delivery.
- */
-template <class Input, class Parse>
-void mutateDesired(const std::shared_ptr<detail::SubscriptionPort> &port, std::span<const Input> inputs,
-                   SymbolMutation mutation, Parse parse, ChangeDispatch dispatch = ChangeDispatch::ENABLED) {
+/** Validate every argument before preparing or publishing the immutable candidate. */
+template <class Validate>
+void mutateDesired(const std::shared_ptr<detail::SubscriptionPort> &port, detail::DesiredInputs inputs,
+                   SymbolMutation mutation, Validate validate, ChangeDispatch dispatch = ChangeDispatch::ENABLED) {
     producerAction([&] {
-        std::vector<SubscriptionSelector> parsed;
-        parsed.reserve(port->maximumSymbols);
-
-        for (const auto &input : inputs) {
-            auto symbol = parse(input);
-            validateSelector(*port, symbol, mutation);
-            const auto found = std::ranges::find(parsed, symbol);
-
-            if (found != parsed.end()) {
-                *found = std::move(symbol);
-            } else {
-                if (parsed.size() >= port->maximumSymbols) {
-                    reject(ErrorCode::RESOURCE_LIMIT, "subscription-symbol-count");
-                }
-
-                parsed.push_back(std::move(symbol));
-            }
-        }
-
         {
             detail::SubscriptionObserverAdmission admission(port->changes);
             std::lock_guard lock(port->mutex);
+            validate();
             requireOpen(*port);
-            std::vector<SubscriptionSelector> candidate;
-            candidate.reserve(port->maximumSymbols);
-
-            if (mutation != SymbolMutation::REPLACE) {
-                candidate.insert(candidate.end(), port->symbols.begin(), port->symbols.end());
-            }
-
-            for (auto &symbol : parsed) {
-                if (port->timeSeries) {
-                    symbol = SubscriptionSelector::timeSeries(std::u16string(symbol.eventSymbol()), *port->fromTime);
-                }
-
-                const auto found = std::ranges::find(candidate, symbol);
-
-                if (mutation == SymbolMutation::REMOVE) {
-                    if (found != candidate.end()) {
-                        candidate.erase(found);
-                    }
-                } else if (found == candidate.end()) {
-                    if (candidate.size() >= port->maximumSymbols) {
-                        reject(ErrorCode::RESOURCE_LIMIT, "subscription-symbol-count");
-                    }
-
-                    candidate.push_back(std::move(symbol));
-                } else {
-                    *found = std::move(symbol);
-                }
-            }
-
-            detail::commitSubscriptionDesiredLocked(*port, std::move(candidate), port->fromTime);
+            detail::mutateSubscriptionDesiredLocked(*port, inputs, mutation, port->fromTime);
         }
-
         wake(port->control);
 
-        if (dispatch == ChangeDispatch::ENABLED) {
+        if (dispatch == ChangeDispatch::ENABLED)
             detail::dispatchSubscriptionChanges(port->changes);
+    });
+}
+
+detail::DesiredInput plainAscii(const std::string_view &text) noexcept {
+    return {SubscriptionSymbolKind::PLAIN, 0, 0, {}, text};
+}
+
+void mutateSymbols(const std::shared_ptr<detail::SubscriptionPort> &port, std::span<const std::string_view> inputs,
+                   SymbolMutation mutation) {
+    mutateDesired(port, detail::desiredInputs<std::string_view, plainAscii>(inputs), mutation, [&] {
+        std::size_t longest = 0;
+
+        for (const auto input : inputs) {
+            if (input.empty() || input.size() > port->maximumSymbolUnits)
+                reject(ErrorCode::INVALID_ARGUMENT, "subscription-symbol");
+
+            longest = std::max(longest, input.size());
+        }
+
+        const auto bytes = detail::desiredArrayBytes<char16_t>(longest);
+        detail::DesiredCredit credit(port->desiredBytes, detail::unavoidableDesiredBytes(*port), bytes);
+        auto backing = credit.backing(bytes);
+        std::vector<char16_t> text(longest);
+
+        for (const auto input : inputs) {
+            std::ranges::transform(input, text.begin(), [](unsigned char c) {
+                return static_cast<char16_t>(c);
+            });
+            validateSelector(*port, SubscriptionSymbolKind::PLAIN, 0, {text.data(), input.size()}, mutation);
         }
     });
 }
 
-/** Preserve the original exact string API over plain typed identities.
- * @param port Detached producer state.
- * @param inputs Borrowed exact ASCII spellings.
- * @param mutation Complete desired transformation.
- */
-void mutateSymbols(const std::shared_ptr<detail::SubscriptionPort> &port, std::span<const std::string_view> inputs,
-                   SymbolMutation mutation) {
-    mutateDesired(port, inputs, mutation, [&](std::string_view input) {
-        return SubscriptionSelector::plain(exactSymbol(input, port->maximumSymbolUnits));
-    });
-}
-
-/** Validate bounded typed input before any text copy; no caller decorator is retained.
- * @param port Detached producer state.
- * @param inputs Borrowed selector batch, including duplicates.
- * @param mutation Complete desired transformation.
- * @param dispatch Hidden attachments have no change observers and skip runtime-wide dispatch.
- */
 void mutateSelectors(const std::shared_ptr<detail::SubscriptionPort> &port,
                      std::span<const SubscriptionSelector> inputs, SymbolMutation mutation,
                      ChangeDispatch dispatch = ChangeDispatch::ENABLED) {
-    if (inputs.size() > port->maximumSymbols) {
+    if (!port->desiredBytes && inputs.size() > port->maximumSymbols)
         reject(ErrorCode::RESOURCE_LIMIT, "subscription-selector-arguments");
-    }
 
     mutateDesired(
-        port, inputs, mutation,
-        [&](const SubscriptionSelector &input) {
-            validateSelector(*port, input, mutation);
-
-            return input;
+        port, detail::desiredInputs<SubscriptionSelector, detail::DesiredInput::from>(inputs), mutation,
+        [&] {
+            for (const auto &input : inputs)
+                validateSelector(*port, input.kind(), input.sourceId().value_or(0), input.eventSymbol(), mutation);
         },
         dispatch);
 }
 
-/** Convert a bounded unique canonical object set before entering the existing atomic producer path.
- * @param port Detached producer owner with immutable limits.
- * @param inputs Borrowed immutable Candle values; no input view survives this call.
- * @param mutation Complete desired transformation.
- */
+detail::DesiredInput plainCandle(const events::CandleSymbol &input) noexcept {
+    return {SubscriptionSymbolKind::PLAIN, 0, 0, input.getSymbol().value_or(std::u16string_view{}), {}};
+}
+
 void mutateCandleSymbols(const std::shared_ptr<detail::SubscriptionPort> &port,
                          std::span<const events::CandleSymbol> inputs, SymbolMutation mutation) {
-    producerAction([&] {
-        std::vector<std::string> owned;
-        owned.reserve(std::min(inputs.size(), port->maximumSymbols));
-
+    mutateDesired(port, detail::desiredInputs<events::CandleSymbol, plainCandle>(inputs), mutation, [&] {
         for (const auto &input : inputs) {
-            auto text = input.getSymbol();
-
-            if (!text || text->empty() || text->size() > port->maximumSymbolUnits || text->front() == u'*' ||
-                !std::ranges::all_of(*text, [](char16_t unit) {
-                    return unit >= FIRST_PRINTABLE_ASCII && unit <= LAST_PRINTABLE_ASCII;
-                })) {
-                reject(ErrorCode::INVALID_ARGUMENT, "subscription-symbol");
-            }
+            const auto text = input.getSymbol();
+            validateSelector(*port, SubscriptionSymbolKind::PLAIN, 0, text.value_or(std::u16string_view{}), mutation);
 
             if (port->candleRoutes && events::CandleSymbol::valueOf(text).getPeriod() != input.getPeriod())
                 reject(ErrorCode::UNSUPPORTED_PROFILE, "subscription-candle-period");
-
-            bool duplicate = std::ranges::any_of(owned, [&](const auto &other) {
-                return std::equal(text->begin(), text->end(), other.begin(), other.end(),
-                                  [](char16_t left, unsigned char right) {
-                                      return left == right;
-                                  });
-            });
-
-            if (duplicate) {
-                continue;
-            }
-
-            if (owned.size() >= port->maximumSymbols) {
-                reject(ErrorCode::RESOURCE_LIMIT, "subscription-symbol-count");
-            }
-
-            auto &result = owned.emplace_back();
-            result.reserve(text->size());
-
-            for (char16_t unit : *text) {
-                result.push_back(static_cast<char>(unit));
-            }
         }
-
-        std::vector<std::string_view> views;
-        views.reserve(owned.size());
-
-        for (const auto &text : owned) {
-            views.push_back(text);
-        }
-
-        mutateSymbols(port, views, mutation);
     });
 }
 
@@ -1418,6 +1336,16 @@ Diagnostic Error::diagnostic() const noexcept {
 }
 
 namespace detail {
+
+void applyCallbackPolicies(RuntimeControl &control, std::span<SubscriptionPort *const> targets, bool custom,
+                           bool bytePolicy) {
+    auto pool = custom ? callbackPool(control, bytePolicy, targets) : control.callbackPool;
+
+    if (pool) {
+        pool->applyPolicy(targets, custom);
+        control.callbackPool = std::move(pool);
+    }
+}
 
 ListenerBox::~ListenerBox() {
     const auto endpoint = ledger->endpoint.lock();
@@ -1932,6 +1860,7 @@ std::shared_ptr<detail::SubscriptionPort> Feed::createSubscriptionPort(std::span
         if (timeSeries)
             subscription->fromTime = TIME_SERIES_FROM_TIME_DISABLED;
 
+        subscription->desiredBytes = port_->desiredBytes;
         subscription->maximumSymbols = port_->limits.maximumSymbolsPerSubscription;
         subscription->maximumSymbolUnits = port_->limits.maximumSymbolUnits;
         subscription->listenerLedger = std::make_shared<detail::ListenerLedger>();
@@ -2126,14 +2055,12 @@ std::shared_ptr<detail::SubscriptionPort> Feed::createSubscriptionPort(std::span
                 reject(ErrorCode::RESOURCE_LIMIT, "endpoint-subscription-count");
             }
 
-            if (port_->eventExecutor) {
-                auto pool = callbackPool(*control, port_->limits);
+            if (const auto *policy = receivingBytes(port_->options))
+                subscription->receivingGrants = detail::grantTypedRegistration(
+                    *control, policy->consumer, selection, mixed, timeSeries || subscription->snapshotDemand);
 
-                if (!pool->canReserve(1))
-                    reject(ErrorCode::RESOURCE_LIMIT, "callback-packet-budget");
-
-                reserveCallbackPolicy(*subscription, pool, true);
-            }
+            if (port_->eventExecutor)
+                applyCallbackPolicy(*control, *subscription, true);
 
             *free = subscription;
         }
@@ -2163,12 +2090,7 @@ template <class Event> void Subscription<Event>::setEventExecutor(std::shared_pt
                 reject(ErrorCode::CLOSED, "callback-policy-closed");
 
             const bool custom = executor || endpoint->eventExecutor;
-            auto pool = custom ? callbackPool(*control, endpoint->limits) : port_->callbackPool;
-
-            if (custom && (!port_->callbackPool || !pool->reserved(port_->callbackSlot)) && !pool->canReserve(1))
-                reject(ErrorCode::RESOURCE_LIMIT, "callback-packet-budget");
-
-            reserveCallbackPolicy(*port_, pool, custom);
+            applyCallbackPolicy(*control, *port_, custom);
             previous = std::exchange(port_->eventExecutor, std::move(executor));
         }
         previous.reset();
@@ -2202,30 +2124,24 @@ void Endpoint::setEventExecutor(std::shared_ptr<CallbackExecutor> executor) {
             if (port_->closeRequested.load(std::memory_order_acquire))
                 reject(ErrorCode::CLOSED, "callback-policy-closed");
 
-            auto pool = executor ? callbackPool(*control, port_->limits) : control->callbackPool;
-            std::size_t additional = 0;
+            if (executor || control->callbackPool) {
+                std::vector<std::unique_lock<std::mutex>> locks;
+                std::vector<detail::SubscriptionPort *> ports;
+                locks.reserve(port_->subscriptions.size());
+                ports.reserve(port_->subscriptions.size());
 
-            for (const auto &sub : port_->subscriptions) {
-                if (!sub || sub->retired.load(std::memory_order_acquire))
-                    continue;
+                for (const auto &sub : port_->subscriptions) {
+                    if (!sub)
+                        continue;
 
-                std::lock_guard lock(sub->mutex);
+                    locks.emplace_back(sub->mutex);
 
-                if (executor && !sub->eventExecutor && (!sub->callbackPool || !pool->reserved(sub->callbackSlot)))
-                    ++additional;
-            }
+                    if (!sub->retired.load(std::memory_order_acquire) && !sub->eventExecutor)
+                        ports.push_back(sub.get());
+                }
 
-            if (executor && !pool->canReserve(additional))
-                reject(ErrorCode::RESOURCE_LIMIT, "callback-packet-budget");
-
-            for (const auto &sub : port_->subscriptions) {
-                if (!sub || sub->retired.load(std::memory_order_acquire))
-                    continue;
-
-                std::lock_guard lock(sub->mutex);
-
-                if (!sub->eventExecutor)
-                    reserveCallbackPolicy(*sub, pool, executor != nullptr);
+                detail::applyCallbackPolicies(*control, ports, executor != nullptr,
+                                              receivingBytes(port_->options) != nullptr);
             }
 
             previous = std::exchange(port_->eventExecutor, std::move(executor));
@@ -2829,6 +2745,10 @@ EndpointConfigurationSnapshot Endpoint::getEffectiveConfiguration() const {
     return producerAction([&] {
         auto snapshot = port_->configuration->snapshot();
         std::lock_guard lock(port_->mutex);
+
+        if (port_->receivingPolicyApplied)
+            snapshot.appliedReceivingResourcePolicy =
+                port_->options.receivingResourcePolicy.value_or(ReceivingResourcePolicy{ReceivingLegacyCountPolicy{}});
 
         if (port_->connectRequested && !port_->tape && !port_->onDemand) {
             snapshot.acceptedAddress = port_->address;
@@ -3455,6 +3375,7 @@ struct NativeSubscription {
     std::uint64_t submittedRevision = 0; ///< Frontend revision associated with the actual ticket.
     bool hasSubmitted = false;           ///< Distinguishes initial empty desire from an unsubmitted registration.
     bool stopping = false;               ///< A reserved registration cutoff was already forwarded.
+    bool openingMixed = false;           ///< Native slots held without submitting desired or exposing ACTIVE.
     std::array<std::unique_ptr<NativeSubscription>, 3> lanes; ///< Mixed-only family registrations.
     EventSelection selection{};
 };
@@ -4581,7 +4502,8 @@ std::unique_ptr<NativeEndpoint> activate(const transport::detail::BootstrapLease
  */
 std::unique_ptr<NativeSubscription> registerSubscription(NativeEndpoint &endpoint,
                                                          const std::shared_ptr<SubscriptionPort> &port,
-                                                         const ReceivingProfile &profile, EventSelection selection) {
+                                                         const ReceivingProfile &profile, EventSelection selection,
+                                                         client::detail::ReceiverFixedReservation *fixed = nullptr) {
     const auto &plan = receivingEventPlan(profile, selection);
 
     if (plan.bindingCount == 0) {
@@ -4591,7 +4513,9 @@ std::unique_ptr<NativeSubscription> registerSubscription(NativeEndpoint &endpoin
     auto result = std::make_unique<NativeSubscription>();
     result->port = port;
     result->selection = selection;
-    result->consumer = std::make_shared<TypedConsumer>(port, plan.projectionWork, profile.family);
+    const auto &grants = port->receivingGrants;
+    client::detail::ReceiverGrantOpen admission{grants, {}, fixed};
+    result->consumer = makeTypedRegistrationConsumer(port, plan.projectionWork, profile.family, fixed);
     auto receiverWork = plan.work;
     auto queueWork = profile.queueWork;
     std::array<client::PreparedSubscriptionBinding, MAXIMUM_RECEIVING_BINDINGS> selectedBindings{};
@@ -4605,14 +4529,15 @@ std::unique_ptr<NativeSubscription> registerSubscription(NativeEndpoint &endpoin
         auto *local = localSourceQueue(endpoint);
 
         if (!local) {
-            return endpoint.recovery->openSubscriptionReceiver(profile.family, bindings, result->consumer, plan.limits,
-                                                               profile.clientLimits, receiverWork, queueWork,
-                                                               &result->observationPlan);
+            return endpoint.recovery->openSubscriptionReceiver(
+                profile.family, bindings, result->consumer, plan.limits, profile.clientLimits, receiverWork, queueWork,
+                &result->observationPlan, grants.callback ? &admission : nullptr);
         }
 
         auto opened = client::detail::openObservedSubscriptionReceiver(
             *local, profile.schema, profile.family, profile.recoveryOptions.selectors, bindings, result->consumer,
-            plan.limits, profile.clientLimits, receiverWork, queueWork, &result->observationPlan);
+            plan.limits, profile.clientLimits, receiverWork, queueWork, &result->observationPlan, {},
+            grants.callback ? &admission : nullptr);
 
         if (!opened) {
             return std::unexpected(transport::RecoveryReceiverFailure(std::move(opened.error())));
@@ -4622,6 +4547,9 @@ std::unique_ptr<NativeSubscription> registerSubscription(NativeEndpoint &endpoin
     }();
 
     if (!handle) {
+        if (admission.failure)
+            refuseRegistrationBytes(ReceivingResourceDomain::CALLBACK_DELIVERY, *admission.failure);
+
         if (const auto *failure = std::get_if<transport::RecoveryDiagnostic>(&handle.error())) {
             throw Error(recoveryDiagnostic(*failure));
         }
@@ -4671,23 +4599,54 @@ std::unique_ptr<NativeSubscription> registerSubscription(NativeEndpoint &endpoin
     return result;
 }
 
-std::unique_ptr<NativeSubscription> registerMixedSubscription(NativeEndpoint &endpoint,
-                                                              const std::shared_ptr<SubscriptionPort> &port) {
+/** Continue a single logical registration without reopening already owned native slots. */
+void registerMixedSubscription(NativeEndpoint &endpoint, const std::shared_ptr<SubscriptionPort> &port,
+                               std::unique_ptr<NativeSubscription> &result) {
     const auto split = splitMixedEventSelection(port->eventSelection, port->timeSeries || port->snapshotDemand);
     const std::array selections{split.ticker, split.stream, split.history};
     const std::array profiles{&*endpoint.tickerProfile, &*endpoint.streamProfile, &endpoint.profile};
-    auto result = std::make_unique<NativeSubscription>();
-    result->port = port;
+    std::optional<client::detail::ReceiverFixedReservation> fixed;
+
+    if (result && std::ranges::any_of(result->lanes, [](const auto &lane) {
+            return lane && lane->handle.state() == mux::QueueClientState::TERMINAL;
+        }))
+        return; // The ordinary terminal path below observes its cause before any logical activation.
+
+    if (port->receivingGrants.callback) {
+        std::size_t missingBytes = 0;
+
+        for (std::size_t family = 0; family < selections.size(); ++family) {
+            if (static_cast<unsigned>(selections[family]) && (!result || !result->lanes[family]))
+                missingBytes =
+                    core::detail::recordByteSum(missingBytes, typedRegistrationBytes(selections[family], false, false));
+        }
+
+        try {
+            fixed.emplace(port->receivingGrants.callback, missingBytes);
+        } catch (core::detail::RecordBlockError error) {
+            refuseRegistrationBytes(ReceivingResourceDomain::CALLBACK_DELIVERY, error);
+        }
+    }
+
+    if (!result) {
+        result = std::make_unique<NativeSubscription>();
+        result->port = port;
+        result->openingMixed = true;
+    }
+
     std::size_t capacity = 0;
 
     for (std::size_t family = 0; family < selections.size(); ++family) {
         if (static_cast<unsigned>(selections[family]) == 0)
             continue;
 
-        result->lanes[family] = registerSubscription(endpoint, port, *profiles[family], selections[family]);
+        if (!result->lanes[family]) {
+            result->lanes[family] =
+                registerSubscription(endpoint, port, *profiles[family], selections[family], fixed ? &*fixed : nullptr);
 
-        if (!result->lanes[family])
-            return {};
+            if (!result->lanes[family])
+                return;
+        }
 
         capacity += profiles[family]->clientLimits.dataItems;
     }
@@ -4701,9 +4660,8 @@ std::unique_ptr<NativeSubscription> registerMixedSubscription(NativeEndpoint &en
     port->statistics->update([&](auto &s) {
         s.queueCapacityEvents = capacity;
     });
+    result->openingMixed = false;
     observeState(port, SubscriptionState::ACTIVE);
-
-    return result;
 }
 
 /** Observe actual replacement completion before admitting the next coalesced desired snapshot.
@@ -4916,7 +4874,7 @@ void progressSubscriptions(NativeEndpoint &endpoint, mux::QueueSubmitWork &submi
             if (quiescent && endpoint.tickerProfile)
                 port->statistics->sharedCallbackInFlight.store(false, std::memory_order_release);
 
-            if (native && quiescent) {
+            if (native && !native->openingMixed && quiescent) {
                 if (endpoint.tickerProfile) {
                     for (const auto &lane : native->lanes)
                         if (lane)
@@ -4927,14 +4885,21 @@ void progressSubscriptions(NativeEndpoint &endpoint, mux::QueueSubmitWork &submi
             }
         }
 
-        if (!native && !port->closeRequested.load(std::memory_order_acquire) &&
+        if ((!native || native->openingMixed) && !port->closeRequested.load(std::memory_order_acquire) &&
             !endpoint.port->closeRequested.load(std::memory_order_acquire)) {
             try {
-                native = endpoint.tickerProfile
-                             ? registerMixedSubscription(endpoint, port)
-                             : registerSubscription(endpoint, port, endpoint.profile, port->eventSelection);
+                if (endpoint.tickerProfile)
+                    registerMixedSubscription(endpoint, port, native);
+                else
+                    native = registerSubscription(endpoint, port, endpoint.profile, port->eventSelection);
             } catch (const Error &failure) {
-                failSubscription(port, failure.diagnostic());
+                const auto &diagnostic = failure.diagnostic();
+
+                // An earlier native generation may still own this grant while its queue is retiring.
+                // Retry on the next bounded owner turn, just as for a temporarily busy queue.
+                if (!diagnostic.receivingResource ||
+                    diagnostic.receivingResource->cause != ReceivingResourceCause::OCCUPIED)
+                    failSubscription(port, diagnostic);
             } catch (const std::bad_alloc &) {
                 failSubscription(port, {ErrorCode::ALLOCATION_FAILURE, "subscription-registration"});
             } catch (...) {
@@ -4973,10 +4938,15 @@ void progressSubscriptions(NativeEndpoint &endpoint, mux::QueueSubmitWork &submi
                     constexpr std::array stages{"subscription-mixed-ticker", "subscription-mixed-stream",
                                                 "subscription-mixed-history"};
                     failSubscription(port, queueDiagnostic(result->primary->error, stages[family]));
+                } else if (native->openingMixed && !port->closeRequested.load(std::memory_order_acquire) &&
+                           !endpoint.port->closeRequested.load(std::memory_order_acquire)) {
+                    failSubscription(port,
+                                     queueDiagnostic(mux::QueueError::CLOSING, "subscription-mixed-registration"));
                 }
             }
 
-            if (port->closeRequested.load(std::memory_order_acquire)) {
+            if (port->closeRequested.load(std::memory_order_acquire) ||
+                (native->openingMixed && endpoint.port->closeRequested.load(std::memory_order_acquire))) {
                 if (allTerminal) {
                     native.reset();
                     retireSubscription(port);
@@ -5004,7 +4974,7 @@ void progressSubscriptions(NativeEndpoint &endpoint, mux::QueueSubmitWork &submi
                 }
             }
 
-            if (endpoint.port->closeRequested.load(std::memory_order_acquire))
+            if (native->openingMixed || endpoint.port->closeRequested.load(std::memory_order_acquire))
                 continue;
 
             try {
@@ -5473,6 +5443,10 @@ EndpointProgress progressTape(NativeEndpoint &endpoint, transport::RecoveryTurnW
         auto next = tape.source->next(work.session, now);
 
         if (!next) {
+            if (next.error().receivingResource &&
+                next.error().receivingResource->cause == ReceivingResourceCause::OCCUPIED)
+                return EndpointProgress::PENDING;
+
             if (!firstPoll && next.error().code == ErrorCode::WORK_LIMIT) {
                 return EndpointProgress::TURN_EXHAUSTED;
             }
@@ -5927,7 +5901,7 @@ EndpointProgress progressEndpoint(NativeEndpoint &endpoint, transport::RecoveryT
     }
 
     for (const auto &subscription : endpoint.subscriptions) {
-        if (subscription)
+        if (subscription && !subscription->openingMixed)
             subscription->port->statistics->update([&](auto &s) {
                 s.sourceEpoch = statistics.sourceEpoch;
             });
@@ -6080,6 +6054,51 @@ LatestEventRequestBatch::LatestEventRequestBatch(const std::vector<std::shared_p
     pending.clear();
 }
 
+std::shared_ptr<client::SubscriptionConsumer>
+makeTypedRegistrationConsumer(const std::shared_ptr<SubscriptionPort> &port, client::ReceiverProjectionWork work,
+                              core::SubscriptionFamily family, client::detail::ReceiverFixedReservation *fixed) {
+    if (!port->receivingGrants.callback)
+        return std::make_shared<TypedConsumer>(port, work, family);
+
+    try {
+        client::detail::ReceiverGrantOpen admission{port->receivingGrants, {}, fixed};
+
+        return admission.allocate<TypedConsumer>(port, work, family);
+    } catch (core::detail::RecordBlockError error) {
+        refuseRegistrationBytes(ReceivingResourceDomain::CALLBACK_DELIVERY, error);
+    }
+}
+
+std::size_t typedRegistrationBytes(EventSelection selection, bool mixed, bool timeSeries) {
+    const auto nativeBytes = client::detail::registrationAdapterBytes(false);
+    const auto consumerBytes = core::detail::recordControlBytes<TypedConsumer>(
+        std::shared_ptr<SubscriptionPort>{}, client::ReceiverProjectionWork{}, core::SubscriptionFamily::STREAM);
+    const auto one = core::detail::recordByteSum(nativeBytes, consumerBytes);
+
+    if (!mixed)
+        return one;
+
+    const auto lanes = splitMixedEventSelection(selection, timeSeries);
+    std::size_t result = 0;
+
+    for (const auto lane : {lanes.ticker, lanes.stream, lanes.history})
+        if (static_cast<unsigned>(lane))
+            result = core::detail::recordByteSum(result, one);
+
+    return result;
+}
+
+client::detail::ReceiverGrants grantTypedRegistration(const RuntimeControl &control,
+                                                      const ReceivingConsumerBytes &limits, EventSelection selection,
+                                                      bool mixed, bool timeSeries) {
+    if (typedRegistrationBytes(selection, mixed, timeSeries) > limits.callbackBytes)
+        refuseRegistrationBytes(ReceivingResourceDomain::CALLBACK_DELIVERY,
+                                core::detail::RecordBlockError::CAPACITY_EXCEEDED);
+
+    return grantReceiverGeneration(control.callbackBytes, control.retainedBytes, limits, false,
+                                   control.callbackBytes->fixedBytes.load(std::memory_order_relaxed));
+}
+
 RuntimeImpl::RuntimeImpl(transport::RuntimeBootstrap owner, RuntimeOptions options)
     : RuntimeImpl(acquireOwnedBootstrap(owner), std::move(options)) {
     // The parameter owns SDK state until all fallible delegated storage has succeeded.
@@ -6088,6 +6107,14 @@ RuntimeImpl::RuntimeImpl(transport::RuntimeBootstrap owner, RuntimeOptions optio
 
 RuntimeImpl::RuntimeImpl(transport::detail::BootstrapLease bootstrap, RuntimeOptions options)
     : bootstrap(std::move(bootstrap)), options(std::move(options)), control(std::make_shared<RuntimeControl>()) {
+    control->callbackBytes = std::make_shared<RuntimeCallbackBytes>(this->options.maximumCallbackBytes,
+                                                                    this->options.maximumEndpoints *
+                                                                        this->options.maximumSubscriptionsPerEndpoint,
+                                                                    this->options.maximumCustomCallbackSubscriptions);
+
+    if (this->options.maximumRetainedBytes)
+        control->retainedBytes = core::detail::RecordByteBudget(*this->options.maximumRetainedBytes).state();
+
     control->owner = std::this_thread::get_id();
     control->endpoints.resize(this->options.maximumEndpoints);
     control->changes = std::make_shared<SubscriptionChangeDomain>();
@@ -6278,7 +6305,8 @@ void RuntimeImpl::run() noexcept {
                         Feed feed(port);
                         auto &demand = historyRequest->demand;
                         demand = feed.createSubscriptionPort(std::span(&request.type, 1), false, false, true);
-                        validateSelector(*demand, selector, SymbolMutation::REPLACE);
+                        validateSelector(*demand, selector.kind(), selector.sourceId().value_or(0),
+                                         selector.eventSymbol(), SymbolMutation::REPLACE);
                         std::vector<SubscriptionSelector> desired;
                         desired.push_back(std::move(selector));
                         SubscriptionObserverAdmission admission(demand->changes);
@@ -6345,6 +6373,8 @@ void RuntimeImpl::run() noexcept {
                         }
 
                         native[index] = activate(bootstrap, port);
+                        std::lock_guard lock(port->mutex);
+                        port->receivingPolicyApplied = true;
                     }
 
                     auto work = native[index]->profile.turnWork;
@@ -6400,7 +6430,7 @@ void RuntimeImpl::run() noexcept {
 
                     if (native[index]->profile.family == core::SubscriptionFamily::HISTORY) {
                         for (const auto &logical : native[index]->subscriptions) {
-                            if (!logical || logical->stopping)
+                            if (!logical || logical->openingMixed || logical->stopping)
                                 continue;
 
                             const auto *subscription =
@@ -7058,6 +7088,9 @@ namespace {
  * @return Validated owning settings with a bounded resolver snapshot; throws Error on refusal.
  */
 RuntimeOptions prepareRuntimeOptions(RuntimeOptions options) {
+    if (options.maximumRetainedBytes && !*options.maximumRetainedBytes)
+        reject(ErrorCode::INVALID_ARGUMENT, "runtime-retained-bytes");
+
     if (!options.maximumEndpoints || !options.maximumSubscriptionsPerEndpoint ||
         !options.maximumSymbolsPerSubscription || !options.maximumListenersPerSubscription ||
         !options.maximumStateListenersPerEndpoint || !options.maximumStateListenersPerSubscription ||
@@ -7175,6 +7208,29 @@ std::shared_ptr<Endpoint> ApiRuntime::createEndpoint(EndpointOptions options) {
 std::shared_ptr<Endpoint> ApiRuntime::createEndpoint(const EndpointConfiguration &configuration) {
     return producerAction([&] {
         const auto &options = configuration.options();
+        const auto *bytePolicy = options.receivingResourcePolicy
+                                     ? std::get_if<ReceivingByteResourcePolicy>(&*options.receivingResourcePolicy)
+                                     : nullptr;
+
+        if (bytePolicy) {
+            const auto &runtime = impl_->options;
+
+            if (!runtime.maximumRetainedBytes)
+                reject(ErrorCode::INVALID_ARGUMENT, "receiving-byte-retained-runtime");
+
+            if (runtime.maximumSymbolsPerSubscription != RuntimeOptions{}.maximumSymbolsPerSubscription)
+                reject(ErrorCode::INVALID_ARGUMENT, "receiving-byte-selector-count-conflict");
+
+            if (bytePolicy->consumer.retainedBytes > *runtime.maximumRetainedBytes)
+                reject(ErrorCode::RESOURCE_LIMIT, "receiving-byte-retained-grant");
+
+            if (bytePolicy->consumer.callbackBytes > runtime.maximumCallbackBytes)
+                reject(ErrorCode::RESOURCE_LIMIT, "receiving-byte-callback-grant");
+
+            // A typed receiver needs pre-offer admission before Mux commits the selected FIFO prefix.
+            reject(ErrorCode::UNSUPPORTED_PROFILE, "receiving-byte-pre-offer");
+        }
+
         const auto control = impl_->control;
         auto port = std::make_shared<detail::EndpointPort>();
         port->statistics.ownerIdentity = std::make_shared<const std::byte>();
@@ -7183,6 +7239,9 @@ std::shared_ptr<Endpoint> ApiRuntime::createEndpoint(const EndpointConfiguration
         port->owner = control->owner;
         port->limits = impl_->options;
         port->options = options;
+
+        if (bytePolicy)
+            port->desiredBytes = core::detail::RecordByteBudget(bytePolicy->desiredSubscriptionBytes).state();
 
         if (options.tls)
             markTlsProtocolCounters(port->statistics.connection);

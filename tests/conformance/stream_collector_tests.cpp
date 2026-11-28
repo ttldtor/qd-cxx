@@ -106,6 +106,27 @@ p::LiveLimits liveLimits() {
     return result;
 }
 
+/** Fund a large real decoded frame independently of collector metadata geometry.
+ * @param rows Complete three-field test occurrence count.
+ * @return Explicit finite protocol limits; these numbers are fixture capacities, not production caps.
+ */
+p::LiveLimits largeLiveLimits(std::size_t rows) {
+    auto bounds = liveLimits();
+    bounds.frame = {32768, 32777};
+    bounds.data.payloadBytes = 32768;
+    bounds.data.processedRecords = rows;
+    bounds.data.emittedRecords = rows;
+    bounds.data.wireFields = 3 * rows;
+    bounds.data.emittedValues = 3 * rows;
+    bounds.data.ownedSymbolUnits = 5 * rows;
+    bounds.data.symbol.inputBytes = bounds.data.payloadBytes;
+    bounds.residentBytes = 16 * 1024 * 1024;
+    bounds.eventBytes = 4 * 1024 * 1024;
+    bounds.scratchBytes = 4 * 1024 * 1024;
+
+    return bounds;
+}
+
 /** Build the selected production-observation record shape with fresh native provenance.
  * @return Validated immutable schema with explicit high/low raw time words.
  */
@@ -281,9 +302,10 @@ p::LiveEvent admit(p::LiveSession &session, std::span<const std::byte> bytes) {
 
 /** Prepare a real epoch using the selected local schema identity.
  * @param source Immutable schema, copied with preserved provenance for transfer.
+ * @param bounds Explicit live profile; independent from collector storage selection.
  * @return Ready native live session with both complete sender descriptions.
  */
-p::LiveSession session(const c::LocalSchema &source) {
+p::LiveSession session(const c::LocalSchema &source, p::LiveLimits bounds = liveLimits()) {
     auto copied = source;
     const p::OutgoingRecord declarations[]{
         {41, 0, u"Oracle#ONE", {{u"TimeHigh", 8, 0}, {u"TimeLow", 8, 1}, {u"Value", 8, 2}}},
@@ -293,7 +315,7 @@ p::LiveSession session(const c::LocalSchema &source) {
                                                 {8192, 8201, 512, 1024, {8192, 1024}, 65536, 65536, 128}, writerWork);
     REQUIRE(writer);
     auto work = liveTurn();
-    auto result = p::LiveSession::create(std::move(copied), std::move(*writer), liveLimits(), work);
+    auto result = p::LiveSession::create(std::move(copied), std::move(*writer), bounds, work);
     REQUIRE(result);
     (void)admit(*result, ready());
     (void)admit(*result, description(41, 0));
@@ -607,6 +629,309 @@ TEST_CASE("STREAM exact item frame and byte limits have visible terminal whole-f
     CHECK(f.collector.counts().staged == 0);
     CHECK(f.collector.diagnostic().incoming == 2);
     CHECK(event.records().size() == 2);
+}
+
+TEST_CASE("STREAM byte policy derives complete metadata rings and preserves decoded whole-frame admission") {
+    constexpr std::size_t ROWS = 1025;
+    auto local = schema();
+    auto live = session(local, largeLiveLimits(ROWS));
+    std::vector<Input> input;
+
+    for (std::size_t row = 0; row < ROWS; ++row)
+        input.push_back(
+            {static_cast<std::int32_t>(row % 2), row % 2 ? u"BETA" : u"ALPHA", 1, static_cast<std::int32_t>(row)});
+
+    auto event = admit(live, data(std::span<const Input>(input)));
+    REQUIRE(event.records().size() == ROWS);
+    const auto eventBytes = event.residentBytes();
+    s::StreamLimits probeBounds{0, 0, eventBytes, eventBytes + 1024 * 1024, s::StreamByteResourcePolicy{}};
+    auto probe = collector(state(local), probeBounds);
+    const auto capacity = probe.capacity();
+    REQUIRE(capacity.bytePolicy);
+    REQUIRE(capacity.frameSlots > ROWS);
+    REQUIRE(capacity.frameSlots == capacity.recordSlots);
+    REQUIRE(capacity.metadataBackingBytes % capacity.frameSlots == 0);
+    const auto pairBytes = capacity.metadataBackingBytes / capacity.frameSlots;
+    auto bounds = probeBounds;
+    bounds.residentBytes = capacity.fixedBytes + eventBytes + ROWS * pairBytes;
+    bool metadataShort = false;
+
+    SUBCASE("exact independent event and complete metadata capacity") {
+    }
+    SUBCASE("one metadata byte less cannot stage a failed prefix") {
+        --bounds.residentBytes;
+        metadataShort = true;
+    }
+
+    Fixture f{local, std::move(live), collector(state(local), bounds)};
+    add(f, u"ALPHA");
+    add(f, u"BETA", 1);
+    const auto accepted = f.collector.capacity();
+    CHECK(accepted.fixedBytes + accepted.metadataBytes + accepted.stagedBytes == bounds.residentBytes);
+    CHECK(accepted.metadataBackingBytes <= accepted.metadataBytes);
+    CHECK(accepted.recordSlots == ROWS - (metadataShort ? 1 : 0));
+    auto work = turn();
+    const auto staged = f.collector.stage(std::move(event), work);
+
+    if (metadataShort) {
+        REQUIRE_FALSE(staged);
+        CHECK(staged.error() == Error::RESOURCE_LIMIT);
+        CHECK(event.records().size() == ROWS);
+        CHECK(f.collector.queuedRecords() == 0);
+        CHECK(f.collector.stagedBytes() == 0);
+        CHECK(f.collector.counts().staged == 0);
+
+        return;
+    }
+
+    REQUIRE(staged);
+    CHECK(event.residentBytes() == 0);
+    CHECK(f.collector.queuedRecords() == ROWS);
+    CHECK(f.collector.stagedBytes() == eventBytes);
+    const auto first = f.collector.front(work);
+    REQUIRE(first);
+    REQUIRE(*first);
+    REQUIRE((*first)->record->typedValues.size() == 3);
+    CHECK((*first)->record->typedValues[2].raw == 0);
+    REQUIRE(f.collector.pop(work));
+    CHECK(f.collector.stagedBytes() == eventBytes);
+    const auto rest = drain(f.collector);
+    REQUIRE(rest.size() == ROWS - 1);
+
+    for (std::size_t row = 0; row < rest.size(); ++row)
+        CHECK(rest[row] == static_cast<std::int32_t>(row + 1));
+
+    CHECK(f.collector.stagedBytes() == 0);
+    CHECK(f.collector.residentBytes() == accepted.fixedBytes + accepted.metadataBackingBytes);
+}
+
+TEST_CASE("STREAM byte metadata stores 1025 homogeneous rows in one physical Item and supports partial consumption") {
+    constexpr std::size_t ROWS = 1025;
+    auto local = schema();
+    auto live = session(local, largeLiveLimits(ROWS));
+    std::vector<Input> input;
+
+    for (std::size_t row = 0; row < ROWS; ++row)
+        input.push_back({0, u"ALPHA", 1, static_cast<std::int32_t>(row)});
+
+    auto event = admit(live, data(std::span<const Input>(input)));
+    const auto bytes = event.residentBytes();
+    s::StreamLimits bounds{0, 0, bytes, bytes + 4096, s::StreamByteResourcePolicy{}};
+    auto probe = collector(state(local), bounds);
+    const auto capacity = probe.capacity();
+    REQUIRE(capacity.recordSlots > 1);
+    const auto pair = capacity.metadataBackingBytes / capacity.recordSlots;
+    bounds.residentBytes = capacity.fixedBytes + bytes + pair;
+    Fixture f{local, std::move(live), collector(state(local), bounds)};
+    add(f, u"ALPHA");
+    REQUIRE(f.collector.capacity().recordSlots == 1);
+    auto work = turn();
+    const auto staged = f.collector.stage(std::move(event), work);
+    REQUIRE(staged);
+    CHECK(staged->selected == ROWS);
+    CHECK(f.collector.queuedRecords() == ROWS);
+    CHECK(f.collector.stagedBytes() == bytes);
+    std::array<s::StreamDelivery, 7> batch{};
+    const auto prepared = f.collector.prepareBatch(batch, work);
+    REQUIRE(prepared);
+    REQUIRE(prepared->size() == batch.size());
+
+    for (std::size_t row = 0; row < batch.size(); ++row)
+        CHECK((*prepared)[row].record->typedValues[2].raw == static_cast<std::int64_t>(row));
+
+    const auto acknowledged = f.collector.acknowledgeBatch(work);
+    REQUIRE(acknowledged);
+    CHECK(acknowledged->records == batch.size());
+    CHECK(f.collector.queuedRecords() == ROWS - batch.size());
+    CHECK(f.collector.stagedBytes() == bytes);
+    const auto first = f.collector.front(work);
+    REQUIRE(first);
+    REQUIRE(*first);
+    CHECK((**first).record->typedValues[2].raw == 7);
+    REQUIRE(f.collector.pop(work));
+    auto range = s::detail::StreamRetentionAccess::prepareRange(f.collector, 13, work);
+    REQUIRE(range);
+    REQUIRE(*range);
+    REQUIRE((**range).records.size() == 13);
+    CHECK((**range).records.front().typedValues[2].raw == 8);
+    CHECK((**range).records.back().typedValues[2].raw == 20);
+    REQUIRE(f.collector.acknowledgeBatch(work));
+    range->reset();
+    CHECK(f.collector.stagedBytes() == bytes);
+    const auto rest = drain(f.collector);
+    REQUIRE(rest.size() == ROWS - 21);
+
+    for (std::size_t row = 0; row < rest.size(); ++row)
+        CHECK(rest[row] == static_cast<std::int32_t>(row + 21));
+
+    CHECK(f.collector.stagedBytes() == 0);
+    const Input next[]{{0, u"ALPHA", 1, 777}};
+    auto again = admit(f.session, data(next));
+    REQUIRE(f.collector.stage(std::move(again), work));
+    CHECK(drain(f.collector) == std::vector<std::int32_t>{777});
+}
+
+TEST_CASE("STREAM private partial acknowledgement preserves suffix and counts withdrawn raw cells") {
+    auto f = fixture({0, 0, 1024 * 1024, 2 * 1024 * 1024, s::StreamByteResourcePolicy{}});
+    add(f, u"ALPHA");
+    add(f, u"BETA");
+    const Input rows[]{
+        {0, u"BETA", 1, 5}, {0, u"ALPHA", 1, 10}, {0, u"BETA", 1, 6}, {0, u"ALPHA", 1, 20}, {0, u"BETA", 1, 7}};
+    auto event = admit(f.session, data(rows));
+    const auto bytes = event.residentBytes();
+    auto work = turn();
+    REQUIRE(f.collector.stage(std::move(event), work));
+    remove(f, u"BETA");
+    std::array<s::StreamDelivery, 8> storage{};
+    const auto prepared = f.collector.prepareBatch(storage, work);
+    REQUIRE(prepared);
+    REQUIRE(prepared->size() == 2);
+    const auto *suffix = (*prepared)[1].record;
+    const auto leading = s::detail::StreamRetentionAccess::acknowledgePreparedPrefix(f.collector, 0, work);
+    REQUIRE(leading);
+    CHECK(leading->records == 0);
+    CHECK(leading->withdrawn == 1);
+    CHECK(f.collector.queuedRecords() == 4);
+    const auto prefix = s::detail::StreamRetentionAccess::acknowledgePreparedPrefix(f.collector, 1, work);
+    REQUIRE(prefix);
+    CHECK(prefix->records == 1);
+    CHECK(prefix->withdrawn == 1);
+    CHECK(f.collector.queuedRecords() == 2);
+    CHECK(f.collector.stagedBytes() == bytes);
+    CHECK(suffix->typedValues[2].raw == 20);
+    auto exhausted = turn();
+    exhausted.bytes = 0;
+    const auto refused = s::detail::StreamRetentionAccess::acknowledgePreparedPrefix(f.collector, 1, exhausted);
+    REQUIRE_FALSE(refused);
+    CHECK(refused.error() == Error::WORK_LIMIT);
+    CHECK(f.collector.queuedRecords() == 2);
+    CHECK(f.collector.stagedBytes() == bytes);
+    CHECK(suffix->typedValues[2].raw == 20);
+    const auto final = s::detail::StreamRetentionAccess::acknowledgePreparedPrefix(f.collector, 1, work);
+    REQUIRE(final);
+    CHECK(final->records == 1);
+    CHECK(final->withdrawn == 1);
+    CHECK(f.collector.queuedRecords() == 0);
+    CHECK(f.collector.stagedBytes() == 0);
+    CHECK(f.collector.counts().delivered == 2);
+    CHECK(f.collector.counts().withdrawn == 3);
+    CHECK(s::detail::StreamRetentionAccess::acknowledgePreparedPrefix(f.collector, 0, work).error() == Error::NO_OFFER);
+}
+
+TEST_CASE("STREAM private partial acknowledgement releases only completed Frames and progresses all-withdrawn offers") {
+    auto f = fixture({0, 0, 1024 * 1024, 2 * 1024 * 1024, s::StreamByteResourcePolicy{}});
+    add(f, u"ALPHA");
+    const Input rows[]{{0, u"ALPHA", 1, 10}, {0, u"ALPHA", 1, 11}};
+    auto first = admit(f.session, data(rows));
+    auto second = admit(f.session, data(rows));
+    const auto secondBytes = second.residentBytes();
+    auto work = turn();
+    REQUIRE(f.collector.stage(std::move(first), work));
+    REQUIRE(f.collector.stage(std::move(second), work));
+
+    SUBCASE("suffix stays owned after the first Frame is actually released") {
+        std::array<s::StreamDelivery, 4> storage{};
+        const auto prepared = f.collector.prepareBatch(storage, work);
+        REQUIRE(prepared);
+        REQUIRE(prepared->size() == 4);
+        const auto *suffix = (*prepared)[2].record;
+        const auto prefix = s::detail::StreamRetentionAccess::acknowledgePreparedPrefix(f.collector, 2, work);
+        REQUIRE(prefix);
+        CHECK(prefix->records == 2);
+        CHECK(prefix->withdrawn == 0);
+        CHECK(f.collector.stagedBytes() == secondBytes);
+        CHECK(suffix->typedValues[2].raw == 10);
+        CHECK(s::detail::StreamRetentionAccess::acknowledgePreparedPrefix(f.collector, 3, work).error() ==
+              Error::INVALID_STATE);
+        CHECK(f.collector.queuedRecords() == 2);
+        REQUIRE(s::detail::StreamRetentionAccess::acknowledgePreparedPrefix(f.collector, 2, work));
+        CHECK(f.collector.stagedBytes() == 0);
+        CHECK(f.collector.counts().delivered == 4);
+    }
+
+    SUBCASE("no eligible rows still consumes the nonempty withdrawn prefix") {
+        remove(f, u"ALPHA");
+        std::array<s::StreamDelivery, 4> storage{};
+        const auto prepared = f.collector.prepareBatch(storage, work);
+        REQUIRE(prepared);
+        CHECK(prepared->empty());
+        const auto acknowledged = s::detail::StreamRetentionAccess::acknowledgePreparedPrefix(f.collector, 0, work);
+        REQUIRE(acknowledged);
+        CHECK(acknowledged->records == 0);
+        CHECK(acknowledged->withdrawn == 4);
+        CHECK(f.collector.queuedRecords() == 0);
+        CHECK(f.collector.stagedBytes() == 0);
+        CHECK(f.collector.counts().delivered == 0);
+        CHECK(f.collector.counts().withdrawn == 4);
+    }
+}
+
+TEST_CASE("STREAM byte metadata activation distinguishes conflicts work and allocation rollback") {
+    auto local = schema();
+    s::StreamLimits bounds{0, 0, 4096, 16384, s::StreamByteResourcePolicy{}};
+
+    SUBCASE("replaced frame count conflicts") {
+        bounds.frames = 1;
+        auto desired = state(local);
+        auto work = turn();
+        const auto result = s::StreamCollector::create(std::move(desired), bounds, work);
+        REQUIRE_FALSE(result);
+        CHECK(result.error() == Error::BYTE_POLICY_FRAMES_CONFLICT);
+        CHECK(desired.family() == c::SubscriptionFamily::STREAM);
+    }
+
+    SUBCASE("replaced record count conflicts") {
+        bounds.records = 1;
+        auto desired = state(local);
+        auto work = turn();
+        const auto result = s::StreamCollector::create(std::move(desired), bounds, work);
+        REQUIRE_FALSE(result);
+        CHECK(result.error() == Error::BYTE_POLICY_RECORDS_CONFLICT);
+        CHECK(desired.family() == c::SubscriptionFamily::STREAM);
+    }
+
+    SUBCASE("fixed event and metadata regions must coexist") {
+        bounds.residentBytes = bounds.stagedBytes;
+        auto desired = state(local);
+        auto work = turn();
+        const auto result = s::StreamCollector::create(std::move(desired), bounds, work);
+        REQUIRE_FALSE(result);
+        CHECK(result.error() == Error::INVALID_BYTE_CONFIGURATION);
+        CHECK(desired.family() == c::SubscriptionFamily::STREAM);
+    }
+
+    SUBCASE("all three array and collector allocation failures preserve the desired owner") {
+        for (std::size_t failure = 0; failure < 3; ++failure) {
+            auto desired = state(local);
+            auto work = turn();
+            std::expected<s::StreamCollector, Error> result = std::unexpected(Error::INVALID_STATE);
+
+            {
+                AllocationFault fault(failure);
+                result = s::StreamCollector::create(std::move(desired), bounds, work);
+            }
+
+            REQUIRE_FALSE(result);
+            CHECK(result.error() == Error::ALLOCATION_FAILURE);
+            CHECK(desired.family() == c::SubscriptionFamily::STREAM);
+        }
+    }
+
+    SUBCASE("known initialization work fails before attempting metadata allocation") {
+        auto desired = state(local);
+        auto work = turn();
+        work.visits = 0;
+        std::expected<s::StreamCollector, Error> result = std::unexpected(Error::INVALID_STATE);
+
+        {
+            AllocationFault fault(0);
+            result = s::StreamCollector::create(std::move(desired), bounds, work);
+        }
+
+        REQUIRE_FALSE(result);
+        CHECK(result.error() == Error::WORK_LIMIT);
+        CHECK(desired.family() == c::SubscriptionFamily::STREAM);
+    }
 }
 
 TEST_CASE("STREAM stage work exhaustion preserves the input queue and existing offer") {

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 
 #include "../../src/api/publication_queue.hpp"
+#include "../../src/protocol/local_event_owner.hpp"
 #include "connect_peer.hpp"
 #include "qd/api/publisher.hpp"
 #include "qd/events/event_flags.hpp"
@@ -1614,6 +1615,120 @@ TEST_CASE("large immutable catalog is reserved once while tiny STREAM publicatio
     (*endpoint)->closeAndAwaitTermination();
     CHECK((*endpoint)->getDiagnostic().code == q::api::ErrorCode::NONE);
     CHECK((*endpoint)->getStatistics().pendingPublications == 0);
+}
+
+TEST_CASE("explicit byte INPUT admits 1025 catalog rows in one call and preserves FIFO across source turns") {
+    auto bootstrap = q::transport::RuntimeBootstrap::create();
+    REQUIRE(bootstrap);
+    const auto schema = testSchema();
+    q::api::PublisherOptions options;
+    const auto names = fieldNames(schema);
+    options.catalog.emplace(schema, names);
+    options.streamBytes.emplace(128, 1024, 1024);
+    options.recordLimits.pendingBytes = 1024 * 1024;
+    options.resourcePolicy = q::api::PublisherByteResourcePolicy{512};
+    options.listener.maxConnections = 1;
+    auto endpoint = q::api::PublisherEndpoint::create(*bootstrap, options);
+    INFO((endpoint ? std::string_view{} : endpoint.error().stage));
+    REQUIRE(endpoint);
+    Downstream peer(schema, (*endpoint)->port(), 100);
+    peer.subscribe(p::SubscriptionMessage::STREAM_ADD, 0);
+    REQUIRE((*endpoint)->awaitDemand(c::SubscriptionFamily::STREAM, u"Alpha", u"IBM", true, Clock::now() + WAIT_TIME));
+    constexpr std::size_t ROWS = 1025;
+    std::vector<std::array<c::FieldValueView, 1>> fields(ROWS);
+    std::vector<q::api::PublisherStreamRecordView> rows(ROWS);
+
+    for (std::size_t row = 0; row < ROWS; ++row) {
+        fields[row][0] = {c::SerialFieldType::COMPACT_INT, static_cast<std::int64_t>(row), {}, {}};
+        rows[row] = {schema.recordContext(0), u"IBM", fields[row]};
+    }
+
+    const auto publisher = (*endpoint)->getPublisher();
+    REQUIRE(publisher.publishStreamRecords(rows));
+    fields[0][0].raw = -1; // The whole accepted call owns its values before any collector selection.
+    const std::array tailFields{c::FieldValueView{c::SerialFieldType::COMPACT_INT, -99, {}, {}}};
+    const std::array tail{q::api::PublisherStreamRecordView{schema.recordContext(0), u"IBM", tailFields}};
+    REQUIRE(publisher.publishStreamRecords(tail));
+    awaitRecords(peer, ROWS + 1, **endpoint);
+
+    for (std::size_t row = 0; row < ROWS; ++row) {
+        CHECK(peer.records()[row].first == 15);
+        REQUIRE(peer.records()[row].second.typedValues.size() == 1);
+        CHECK(peer.records()[row].second.typedValues[0].raw == static_cast<std::int64_t>(row));
+    }
+
+    CHECK(peer.records().back().second.typedValues[0].raw == -99);
+    REQUIRE(peer.streamFrames().size() > 1);
+
+    for (const auto &[payload, frame] : peer.streamFrames()) {
+        CHECK(payload <= options.streamBytes->targetPayloadBytes);
+        CHECK(frame <= options.streamBytes->maxFrameBytes);
+    }
+
+    (*endpoint)->closeAndAwaitTermination();
+    CHECK((*endpoint)->getStatistics().pendingPublications == 0);
+    CHECK((*endpoint)->getDiagnostic().code == q::api::ErrorCode::NONE);
+}
+
+TEST_CASE("byte STREAM source quanta preserve exact catalog values and expose actual compact capacities") {
+    for (const auto quantum : {std::size_t{1}, std::size_t{65536}, std::size_t{1048576}}) {
+        INFO("source quantum=", quantum);
+        auto bootstrap = q::transport::RuntimeBootstrap::create();
+        REQUIRE(bootstrap);
+        const auto schema = testSchema();
+        q::api::PublisherOptions options;
+        const auto names = fieldNames(schema);
+        options.catalog.emplace(schema, names);
+        options.streamBytes.emplace(1024, 65536, 256 * 1024);
+        options.recordLimits.pendingBytes = 1024 * 1024;
+        options.resourcePolicy = q::api::PublisherByteResourcePolicy{quantum};
+        options.listener.maxConnections = 1;
+        auto endpoint = q::api::PublisherEndpoint::create(*bootstrap, options);
+        INFO((endpoint ? std::string_view{} : endpoint.error().stage));
+        REQUIRE(endpoint);
+        const auto policy = (*endpoint)->getResourcePolicy();
+        REQUIRE(policy.stream);
+        CHECK(std::get<q::api::PublisherByteResourcePolicy>(policy.selection).sourceWorkBytes == quantum);
+        CHECK(policy.inputByteCapacity == options.recordLimits.pendingBytes);
+        CHECK(policy.stream->sourceMetadataBytes >= sizeof(p::detail::LocalStreamRow));
+        CHECK(policy.stream->sourceEventBytes > policy.stream->sourceMetadataBytes);
+        CHECK(policy.stream->peerFixedMetadataBytes > 0);
+        CHECK(policy.stream->peerDataMetadataBytes > 0);
+        CHECK(policy.stream->peerRecordBytes >= 2 * options.streamBytes->deliveryWindowBytes);
+        CHECK(policy.stream->peerBatchBytes > 0);
+        CHECK(policy.stream->outgoingMetadataBytes >=
+              options.streamBytes->targetPayloadBytes / 2 * sizeof(p::LiveDataRecordView));
+        CHECK(policy.stream->output.targetPayloadBytes == options.streamBytes->targetPayloadBytes);
+        Downstream peer(schema, (*endpoint)->port(), 100);
+        peer.subscribe(p::SubscriptionMessage::STREAM_ADD, 0);
+        REQUIRE(
+            (*endpoint)->awaitDemand(c::SubscriptionFamily::STREAM, u"Alpha", u"IBM", true, Clock::now() + WAIT_TIME));
+        constexpr std::size_t ROWS = 1025;
+        std::vector<std::array<c::FieldValueView, 1>> fields(ROWS);
+        std::vector<q::api::PublisherStreamRecordView> rows(ROWS);
+
+        for (std::size_t i = 0; i < ROWS; ++i) {
+            fields[i][0] = {c::SerialFieldType::COMPACT_INT, static_cast<std::int64_t>(i), {}, {}};
+            rows[i] = {schema.recordContext(0), u"IBM", fields[i]};
+        }
+
+        REQUIRE((*endpoint)->getPublisher().publishStreamRecords(rows));
+        fields.front()[0].raw = -1;
+        const std::array tailFields{c::FieldValueView{c::SerialFieldType::COMPACT_INT, -99, {}, {}}};
+        const std::array tail{q::api::PublisherStreamRecordView{schema.recordContext(0), u"IBM", tailFields}};
+        REQUIRE((*endpoint)->getPublisher().publishStreamRecords(tail));
+        awaitRecords(peer, ROWS + 1, **endpoint);
+
+        for (std::size_t i = 0; i < ROWS; ++i) {
+            REQUIRE(peer.records()[i].second.typedValues.size() == 1);
+            CHECK(peer.records()[i].second.typedValues[0].raw == static_cast<std::int64_t>(i));
+        }
+
+        CHECK(peer.records().back().second.typedValues[0].raw == -99);
+        (*endpoint)->closeAndAwaitTermination();
+        CHECK((*endpoint)->getDiagnostic().code == q::api::ErrorCode::NONE);
+        CHECK((*endpoint)->getStatistics().pendingPublications == 0);
+    }
 }
 
 TEST_CASE("whole input larger than a payload window is copied only at bounded collector selections") {

@@ -49,7 +49,7 @@ control, packed row/field descriptors, source metadata, copied payload, alignmen
 and block control. Allocator bookkeeping is outside this capacity model. A budget
 too small for the fixed binding is rejected at endpoint creation.
 
-pendingQuotes independently caps admitted source rows, including the worker's
+With omitted resourcePolicy or explicit PublisherLegacyCountPolicy, pendingQuotes independently caps admitted source rows, including the worker's
 detached publication. The complete publication's byte and row credits stay charged
 through every partial collector step, until all its rows are consumed or it is
 definitively discarded. Detachment and prefix consumption return none of that credit.
@@ -62,7 +62,18 @@ This accounting is not an exact RSS limit; see the [publisher contract](PUBLISHE
 
 ### Byte-limited STREAM publication
 
-Setting PublisherOptions::streamBytes enables independent STREAM publication and
+`streamBytes` alone preserves the legacy shared row-admission quota. To opt into the explicit local
+byte-resource path under qualification, also select `PublisherByteResourcePolicy{sourceWorkBytes}`. Then `pendingBytes`
+is the complete INPUT capacity and no general source-row quota applies; one call can contain more
+than 1,024 short rows when the measured bytes fit. Keep `pendingQuotes` and `streamBatchRecords` at
+their neutral defaults. Source service, peer delivery and wire framing have independent byte windows.
+See [resource selection and diagnostics](PUBLISHER.md#explicit-byte-resource-policy). The ordinary
+default and remote profiles retain the legacy policy. The selected local STREAM collector and Mux queue
+also use byte policies; their legacy frame and record-count quotas are disabled. Receiver and application
+callback capacities remain separate. Publisher delivery revocation storage covers the complete retained
+callback, including callbacks spanning multiple wire frames, and is paid in the endpoint physical domain.
+
+With legacy resource selection, setting PublisherOptions::streamBytes enables independent STREAM publication and
 output limits for a local catalog or mixed publisher. Both use the complete INPUT
 model above, rather than payload sums or fixed-format FIFO slots. A multi-record
 call is admitted atomically: invalid input, capacity exhaustion or allocation failure
@@ -96,11 +107,11 @@ ready records or the current work budget is exhausted.
 The pending-row count, retained input bytes, delivery-window bytes and encoded
 frame bytes measure separate resources. A work budget accounts for processing
 steps within one turn. The number of records that fit within a byte budget
-depends on their retained or encoded sizes; a record-count quota is a separate
-setting. The body limit on the receiving framer excludes
+depends on their retained or encoded sizes; the legacy count profile additionally
+enforces its separate record-count quota. The body limit on the receiving framer excludes
 the length prefix, unlike `maxFrameBytes`; see [FRAMING](../protocol/FRAMING.md).
 
-The source-row quota and charged byte capacity remain independently bounded. Per-peer
+Under legacy resource selection, the source-row quota and charged byte capacity remain independently bounded. Per-peer
 STREAM arenas are charged at their measured allocation size. The bytes of
 complete rows and the available queue data determine frame size. A frame
 composition failure retires the affected peer and increments STREAM

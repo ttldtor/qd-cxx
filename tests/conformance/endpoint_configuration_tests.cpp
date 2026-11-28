@@ -55,6 +55,50 @@ api::RuntimeOptions runtimeOptions() {
 }
 } // namespace
 
+TEST_CASE("receiving configuration distinguishes requested byte policy from an applied component grant") {
+    api::EndpointOptions options;
+    options.contract = api::DeliveryContract::STREAM;
+    api::ReceivingByteResourcePolicy policy{};
+    policy.inputBytes = 8 * 1024 * 1024;
+    policy.decodedFrameBytes = 1024 * 1024;
+    policy.desiredSubscriptionBytes = 65536;
+    policy.stream = api::ReceivingLaneBytes{32768, 65536, 16384, 262144};
+    policy.consumer = {16384, 32768, 8192, 16384, 8192};
+    policy.work = {8192, 4096, 2048};
+    options.receivingResourcePolicy = policy;
+    const auto snapshot = api::EndpointConfiguration::create(options).snapshot();
+    REQUIRE(snapshot.requestedReceivingResourcePolicy);
+    const auto &request = std::get<api::ReceivingByteResourcePolicy>(*snapshot.requestedReceivingResourcePolicy);
+    CHECK(request.decodedFrameBytes == policy.decodedFrameBytes);
+    CHECK(request.work.routeBytes == policy.work.routeBytes);
+    CHECK_FALSE(snapshot.appliedReceivingResourcePolicy);
+    CHECK_FALSE(api::EndpointConfiguration::create().snapshot().requestedReceivingResourcePolicy);
+
+    const auto refused = [&] {
+        return error([&] {
+            static_cast<void>(api::EndpointConfiguration::create(options));
+        });
+    };
+    options.batchRecords = 2;
+    CHECK(refused() == api::ErrorCode::INVALID_ARGUMENT);
+    options.receivingResourcePolicy = api::ReceivingLegacyCountPolicy{};
+    CHECK(refused() == api::ErrorCode::NONE);
+    options.batchRecords = api::EndpointOptions::MAXIMUM_BATCH_RECORDS;
+    options.receivingResourcePolicy = policy;
+    auto &changing = std::get<api::ReceivingByteResourcePolicy>(*options.receivingResourcePolicy);
+    changing.desiredSubscriptionBytes = 0;
+    CHECK(refused() == api::ErrorCode::INVALID_ARGUMENT);
+    changing.desiredSubscriptionBytes = policy.desiredSubscriptionBytes;
+    changing.ticker = changing.stream;
+    CHECK(refused() == api::ErrorCode::INVALID_ARGUMENT);
+    changing.ticker.reset();
+    changing.work.cleanupBytes = 0;
+    CHECK(refused() == api::ErrorCode::INVALID_ARGUMENT);
+    changing.work = policy.work;
+    changing.decodedFrameBytes = changing.inputBytes + 1;
+    CHECK(refused() == api::ErrorCode::INVALID_ARGUMENT);
+}
+
 TEST_CASE("typed TLS options are explicit and validate before activating the endpoint") {
     api::EndpointOptions options;
     options.tls.emplace();

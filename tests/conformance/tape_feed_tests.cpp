@@ -3,7 +3,12 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "qd/api/endpoint_configuration.hpp"
 #include "qd/api/feed.hpp"
+#include "qd/encoding/compact.hpp"
 #include "qd/events/indexed_event_source.hpp"
+#include "qd/events/message.hpp"
+#include "qd/events/text_events.hpp"
+#include "receiving_profile.hpp"
+#include "tape_file_source.hpp"
 #include "tape_playback_clock.hpp"
 
 #include <algorithm>
@@ -73,12 +78,12 @@ class HeldTapeCallbacks final : public api::CallbackExecutor {
     }
 };
 
-/** Keep the HISTORY source open past its first callback without changing the fixture's data. */
-class PaddedHistoryTape {
+/** Exclusive temporary fixture owner for replay and whole-frame boundary tests. */
+class TemporaryTape {
     std::filesystem::path directory_;
 
     public:
-    PaddedHistoryTape() {
+    TemporaryTape() {
         static std::atomic<unsigned> sequence = 0;
 
         for (unsigned attempt = 0; attempt < 32; ++attempt) {
@@ -96,7 +101,7 @@ class PaddedHistoryTape {
         FAIL("Could not exclusively reserve a tape fixture directory");
     }
 
-    ~PaddedHistoryTape() {
+    ~TemporaryTape() {
         std::error_code error;
         std::filesystem::remove(directory_ / "history.qtp", error);
         std::filesystem::remove(directory_, error);
@@ -113,6 +118,52 @@ class PaddedHistoryTape {
 
         return path;
     }
+
+    /** Repeat the first RAW DATA payload in one envelope, preserving the fixture's real header and descriptions. */
+    std::filesystem::path writeQuoteFrame(std::size_t repetitions, bool malformed) const {
+        std::ifstream input(RAW_QUOTE, std::ios::binary);
+        const std::vector<char> source{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+        REQUIRE(!source.empty());
+        const auto bytes = std::as_bytes(std::span(source));
+        q::protocol::FrameReader framer({65536, 65545});
+        const auto path = directory_ / "history.qtp";
+        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        std::size_t cursor = 0;
+
+        while (cursor < bytes.size()) {
+            auto framed = framer.feed(bytes.subspan(cursor));
+            REQUIRE(framed.accepted > 0);
+            cursor += framed.accepted;
+
+            if (!framed.frame || framed.frame->type != 5)
+                continue;
+
+            const auto &frame = *framed.frame;
+            output.write(source.data(), static_cast<std::streamsize>(frame.startOffset));
+            std::array<std::byte, 9> prefix{};
+            const auto size = 1 + repetitions * frame.payload.size() + static_cast<std::size_t>(malformed);
+            const auto encoded = q::encoding::writeCompactInt(static_cast<std::int32_t>(size), prefix);
+            REQUIRE(encoded.status == q::encoding::Status::OK);
+            output.write(reinterpret_cast<const char *>(prefix.data()), static_cast<std::streamsize>(encoded.written));
+            output.put(5);
+
+            for (std::size_t i = 0; i < repetitions; ++i)
+                output.write(reinterpret_cast<const char *>(frame.payload.data()),
+                             static_cast<std::streamsize>(frame.payload.size()));
+
+            if (malformed)
+                output.put(static_cast<char>(0xFF));
+
+            output.close();
+            REQUIRE(output);
+
+            return path;
+        }
+
+        FAIL("No RAW DATA envelope in fixture");
+
+        return {};
+    }
 };
 
 api::RuntimeOptions runtimeOptions() {
@@ -121,6 +172,360 @@ api::RuntimeOptions runtimeOptions() {
     result.dnsServers.push_back({{127, 0, 0, 1}});
 
     return result;
+}
+
+q::protocol::LiveWork tapeWork() {
+    constexpr auto enough = std::numeric_limits<std::size_t>::max();
+
+    return {enough, enough, enough, enough};
+}
+
+std::expected<std::optional<q::protocol::LiveEvent>, api::Diagnostic>
+nextTapeData(api::detail::TapeFileSource &source) {
+    while (!source.finished()) {
+        auto work = tapeWork();
+        auto event = source.next(work, std::chrono::steady_clock::now());
+
+        if (!event || *event)
+            return event;
+    }
+
+    return std::optional<q::protocol::LiveEvent>{};
+}
+
+void checkTapeRow(const q::protocol::LiveRecordView &actual, const q::protocol::LiveRecordView &reference) {
+    CHECK(actual.localId == reference.localId);
+    CHECK(actual.senderId == reference.senderId);
+    CHECK(actual.context.matches(reference.context));
+    CHECK(actual.symbol == reference.symbol);
+    CHECK(actual.cipher == reference.cipher);
+    CHECK(actual.eventFlags == reference.eventFlags);
+    CHECK(actual.removalTime == reference.removalTime);
+    CHECK(actual.tapeMessageTimeMs == reference.tapeMessageTimeMs);
+    REQUIRE(actual.fieldTime.has_value() == reference.fieldTime.has_value());
+
+    if (actual.fieldTime) {
+        CHECK(actual.fieldTime->sourceOrdinal == reference.fieldTime->sourceOrdinal);
+        CHECK(actual.fieldTime->rawSeconds == reference.fieldTime->rawSeconds);
+        CHECK(actual.fieldTime->rawSequence == reference.fieldTime->rawSequence);
+    }
+
+    CHECK(std::ranges::equal(actual.values, reference.values));
+    REQUIRE(actual.typedValues.size() == reference.typedValues.size());
+
+    for (std::size_t i = 0; i < actual.typedValues.size(); ++i) {
+        const auto &field = actual.typedValues[i];
+        const auto &expected = reference.typedValues[i];
+        CHECK(field.type == expected.type);
+        CHECK(field.raw == expected.raw);
+        CHECK(field.units == expected.units);
+        REQUIRE(field.bytes.has_value() == expected.bytes.has_value());
+
+        if (field.bytes)
+            CHECK(std::ranges::equal(*field.bytes, *expected.bytes));
+    }
+}
+
+TEST_CASE("fixed-schema byte decode preserves tape records and the unread suffix after a depleted framed turn") {
+    api::EndpointOptions options;
+    options.contract = api::DeliveryContract::STREAM;
+    const auto profile = api::detail::prepareReceivingProfile(runtimeOptions(), options, {}, 0, true);
+    const auto limits = profile.endpoint.settings().budgets.session;
+    auto work = tapeWork();
+    api::detail::TapeFileSource baseline(RAW_QUOTE, {}, profile.schema, limits, profile.family, work);
+    api::detail::TapeFileSource candidate(RAW_QUOTE, {}, profile.schema, limits, profile.family, work, 128 * 1024);
+    const auto now = std::chrono::steady_clock::now();
+    std::size_t rows = 0;
+    bool observedWork = false;
+
+    while (!baseline.finished()) {
+        work = tapeWork();
+        auto expected = baseline.next(work, now);
+        REQUIRE(expected);
+        work = tapeWork();
+        work.operations = 1;
+        auto actual = candidate.next(work, now);
+
+        if (!actual) {
+            REQUIRE(actual.error().code == api::ErrorCode::WORK_LIMIT);
+            observedWork = true;
+            work = tapeWork();
+            actual = candidate.next(work, now);
+        }
+
+        REQUIRE_MESSAGE(actual.has_value(), (actual ? "none" : actual.error().stage));
+        REQUIRE(actual->has_value() == expected->has_value());
+
+        if (*actual) {
+            const auto reference = (*expected)->records();
+            const auto decoded = (*actual)->records();
+            REQUIRE(decoded.size() == reference.size());
+
+            for (std::size_t i = 0; i < decoded.size(); ++i)
+                checkTapeRow(decoded[i], reference[i]);
+
+            rows += decoded.size();
+        }
+    }
+
+    CHECK(candidate.finished());
+    CHECK(rows > 0);
+    CHECK(observedWork);
+}
+
+TEST_CASE("fixed tape DATA reports a permanent owner shortage and retries a releasable owner in FIFO order") {
+    api::EndpointOptions options;
+    options.contract = api::DeliveryContract::STREAM;
+    const auto profile = api::detail::prepareReceivingProfile(runtimeOptions(), options, {}, 0, true);
+    auto limits = profile.endpoint.settings().budgets.session;
+    auto work = tapeWork();
+    limits.owners = 1;
+    api::detail::TapeFileSource permanent(RAW_QUOTE, {}, profile.schema, limits, profile.family, work, 128 * 1024);
+    const auto refused = nextTapeData(permanent);
+    REQUIRE_FALSE(refused.has_value());
+    REQUIRE(refused.error().receivingResource);
+    CHECK(refused.error().receivingResource->domain == api::ReceivingResourceDomain::INPUT);
+    CHECK(refused.error().receivingResource->cause == api::ReceivingResourceCause::OVERSIZED);
+
+    limits.owners = 2;
+    work = tapeWork();
+    api::detail::TapeFileSource constrained(RAW_QUOTE, {}, profile.schema, limits, profile.family, work, 128 * 1024);
+    api::detail::TapeFileSource reference(RAW_QUOTE, {}, profile.schema, limits, profile.family, work);
+    auto held = nextTapeData(constrained);
+    auto expected = nextTapeData(reference);
+    REQUIRE(held);
+    REQUIRE(*held);
+    REQUIRE(expected);
+    REQUIRE(*expected);
+    REQUIRE((*held)->records().size() == (*expected)->records().size());
+
+    for (std::size_t i = 0; i < (*held)->records().size(); ++i)
+        checkTapeRow((*held)->records()[i], (*expected)->records()[i]);
+
+    REQUIRE((*held)->releaseBytes() + (*held)->residentBytes() <= limits.residentBytes);
+    expected->reset();
+    const auto blocked = nextTapeData(constrained);
+    REQUIRE_FALSE(blocked.has_value());
+    REQUIRE(blocked.error().receivingResource);
+    CHECK(blocked.error().receivingResource->cause == api::ReceivingResourceCause::OCCUPIED);
+    const auto deadline = constrained.deadline();
+    work = tapeWork();
+    const auto before = work;
+    const auto repeated = constrained.next(work, std::chrono::steady_clock::now());
+    REQUIRE_FALSE(repeated.has_value());
+    REQUIRE(repeated.error().receivingResource);
+    CHECK(repeated.error().receivingResource->cause == api::ReceivingResourceCause::OCCUPIED);
+    CHECK(work.operations == before.operations);
+    CHECK(work.visits == before.visits);
+    CHECK(work.textUnits == before.textUnits);
+    CHECK(work.bytes == before.bytes);
+    CHECK(constrained.deadline() == deadline);
+    held->reset();
+    std::size_t resumedRows = 0;
+
+    while (!reference.finished()) {
+        auto actual = nextTapeData(constrained);
+        expected = nextTapeData(reference);
+        REQUIRE(actual);
+        REQUIRE(expected);
+        REQUIRE(actual->has_value() == expected->has_value());
+
+        if (!*actual)
+            continue;
+
+        REQUIRE((*actual)->records().size() == (*expected)->records().size());
+
+        for (std::size_t i = 0; i < (*actual)->records().size(); ++i)
+            checkTapeRow((*actual)->records()[i], (*expected)->records()[i]);
+
+        resumedRows += (*actual)->records().size();
+        expected->reset();
+    }
+
+    CHECK(constrained.finished());
+    CHECK(resumedRows > 0);
+}
+
+TEST_CASE("fixed byte tape uses accepted catalog field limits rather than network description limits") {
+    api::EndpointOptions options;
+    options.contract = api::DeliveryContract::STREAM;
+    const auto profile = api::detail::prepareReceivingProfile(runtimeOptions(), options, {}, 0, true);
+    auto limits = profile.endpoint.settings().budgets.session;
+    REQUIRE(limits.context.bindings.fields > 0);
+    limits.descriptions.fieldsPerDescription = 0;
+    const auto partial = q::core::LocalSchema::create(
+        std::vector<q::core::LocalRecord>{{0, u"Quote", false, {{120}}, {{u"Bid.Price", 0}}}}, limits.context.schema,
+        q::core::LocalProfile::BINARY_FIELDS_V1);
+    REQUIRE(partial);
+
+    for (const auto *schema : {&profile.schema, &*partial}) {
+        CAPTURE(schema->records().size());
+        auto work = tapeWork();
+        api::detail::TapeFileSource baseline(RAW_QUOTE, {}, *schema, limits, profile.family, work);
+        api::detail::TapeFileSource candidate(RAW_QUOTE, {}, *schema, limits, profile.family, work, 128 * 1024);
+        std::size_t rows = 0;
+
+        while (!baseline.finished()) {
+            auto expected = nextTapeData(baseline);
+            auto actual = nextTapeData(candidate);
+            REQUIRE(expected);
+            REQUIRE_MESSAGE(actual.has_value(), (actual ? "none" : actual.error().stage));
+            REQUIRE(actual->has_value() == expected->has_value());
+
+            if (!*actual)
+                continue;
+
+            REQUIRE((*actual)->records().size() == (*expected)->records().size());
+
+            for (std::size_t i = 0; i < (*actual)->records().size(); ++i)
+                checkTapeRow((*actual)->records()[i], (*expected)->records()[i]);
+
+            rows += (*actual)->records().size();
+        }
+
+        CHECK(candidate.finished());
+        CHECK(rows > 0);
+    }
+}
+
+TEST_CASE("fixed tape DATA arena has an exact byte boundary and retries its framed suffix after final release") {
+    api::EndpointOptions options;
+    options.contract = api::DeliveryContract::STREAM;
+    const auto profile = api::detail::prepareReceivingProfile(runtimeOptions(), options, {}, 0, true);
+    const auto limits = profile.endpoint.settings().budgets.session;
+    const auto first = [&](std::size_t frameBytes) {
+        auto work = tapeWork();
+        api::detail::TapeFileSource source(RAW_QUOTE, {}, profile.schema, limits, profile.family, work, frameBytes);
+
+        return nextTapeData(source);
+    };
+    constexpr std::size_t complete = 128 * 1024;
+    auto sample = first(complete);
+    REQUIRE(sample);
+    REQUIRE(*sample);
+    REQUIRE((*sample)->residentBytes() == complete);
+    const auto fixed = (*sample)->releaseBytes() - (*sample)->residentBytes();
+    sample->reset();
+
+    std::size_t low = 1;
+    std::size_t high = complete;
+
+    while (low < high) {
+        const auto middle = low + (high - low) / 2;
+        auto attempt = first(middle);
+
+        if (attempt && *attempt) {
+            high = middle;
+        } else {
+            REQUIRE_FALSE(attempt.has_value());
+            REQUIRE(attempt.error().receivingResource);
+            CHECK(attempt.error().receivingResource->cause == api::ReceivingResourceCause::OVERSIZED);
+            low = middle + 1;
+        }
+    }
+
+    CAPTURE(high);
+    CAPTURE(fixed);
+    auto exact = first(high);
+    REQUIRE(exact);
+    REQUIRE(*exact);
+    CHECK((*exact)->residentBytes() == high);
+    const auto below = first(high - 1);
+    REQUIRE_FALSE(below.has_value());
+    REQUIRE(below.error().receivingResource);
+    CHECK(below.error().receivingResource->cause == api::ReceivingResourceCause::OVERSIZED);
+    auto limited = limits;
+    limited.residentBytes = fixed + complete;
+    auto work = tapeWork();
+    api::detail::TapeFileSource constrained(RAW_QUOTE, {}, profile.schema, limited, profile.family, work, complete);
+    api::detail::TapeFileSource reference(RAW_QUOTE, {}, profile.schema, limits, profile.family, work);
+    auto held = nextTapeData(constrained);
+    REQUIRE(held);
+    REQUIRE(*held);
+    REQUIRE(nextTapeData(reference));
+    const auto blocked = nextTapeData(constrained);
+    REQUIRE_FALSE(blocked.has_value());
+    REQUIRE(blocked.error().receivingResource);
+    CHECK(blocked.error().receivingResource->domain == api::ReceivingResourceDomain::INPUT);
+    CHECK(blocked.error().receivingResource->cause == api::ReceivingResourceCause::OCCUPIED);
+    held->reset();
+    auto resumed = nextTapeData(constrained);
+    auto expected = nextTapeData(reference);
+    REQUIRE(resumed);
+    REQUIRE(*resumed);
+    REQUIRE(expected);
+    REQUIRE(*expected);
+    REQUIRE((*resumed)->records().size() == (*expected)->records().size());
+
+    for (std::size_t i = 0; i < (*resumed)->records().size(); ++i)
+        checkTapeRow((*resumed)->records()[i], (*expected)->records()[i]);
+}
+
+TEST_CASE("byte tape decodes one whole frame past 64 and 128 rows and rejects a malformed final suffix atomically") {
+    api::EndpointOptions options;
+    options.contract = api::DeliveryContract::STREAM;
+    const auto profile = api::detail::prepareReceivingProfile(runtimeOptions(), options, {}, 0, true);
+    auto limits = profile.endpoint.settings().budgets.session;
+    limits.residentBytes = 8 * 1024 * 1024;
+    limits.frame = {65536, 65545};
+    const auto read = [&](const std::filesystem::path &file) {
+        auto work = tapeWork();
+        api::detail::TapeFileSource source(file, {}, profile.schema, limits, profile.family, work, 2 * 1024 * 1024);
+
+        return nextTapeData(source);
+    };
+    const auto original = read(RAW_QUOTE);
+    REQUIRE(original);
+    REQUIRE(*original);
+    TemporaryTape fixture;
+    constexpr std::size_t repetitions = 129;
+    const auto large = read(fixture.writeQuoteFrame(repetitions, false));
+    REQUIRE_MESSAGE(large.has_value(), (large ? "none" : large.error().stage));
+    REQUIRE(*large);
+    const auto reference = (*original)->records();
+    const auto rows = (*large)->records();
+    REQUIRE(rows.size() == repetitions * reference.size());
+
+    for (std::size_t i = 0; i < rows.size(); ++i)
+        checkTapeRow(rows[i], reference[i % reference.size()]);
+
+    const auto rejected = read(fixture.writeQuoteFrame(repetitions, true));
+    REQUIRE_FALSE(rejected.has_value());
+    CHECK(rejected.error().code == api::ErrorCode::PROTOCOL_FAILURE);
+}
+
+TEST_CASE("byte tape preserves nullable text and opaque attachment storage across different bound schemas") {
+    api::EndpointOptions options;
+    options.contract = api::DeliveryContract::STREAM;
+    const auto profile = api::detail::prepareReceivingProfile(runtimeOptions(), options, {}, 0, true);
+    const auto limits = profile.endpoint.settings().budgets.session;
+    constexpr q::core::SchemaLimits schemaLimits{16, 128, 256, 128, 16384};
+    const auto compare = [&](const q::core::LocalSchema &schema, const std::filesystem::path &path) {
+        CAPTURE(path.string());
+        auto work = tapeWork();
+        api::detail::TapeFileSource baseline(path, {}, schema, limits, profile.family, work);
+        api::detail::TapeFileSource byteSource(path, {}, schema, limits, profile.family, work, 128 * 1024);
+        auto reference = nextTapeData(baseline);
+        auto actual = nextTapeData(byteSource);
+        REQUIRE(reference);
+        REQUIRE(*reference);
+        REQUIRE(actual);
+        REQUIRE(*actual);
+        REQUIRE((*reference)->records().size() == (*actual)->records().size());
+
+        for (std::size_t i = 0; i < (*reference)->records().size(); ++i)
+            checkTapeRow((*actual)->records()[i], (*reference)->records()[i]);
+    };
+    const auto text = q::events::defaultTextMessageSchema(schemaLimits);
+    const auto attachment = q::events::defaultMessageSchema(schemaLimits);
+    REQUIRE(text);
+    REQUIRE(attachment);
+
+    for (auto name : {"TextMessage-null.qtp", "TextMessage-empty.qtp", "TextMessage-units.qtp"})
+        compare(*text, FIXTURES / "text-events/capture-v1" / name);
+
+    for (auto name : {"Message-null.qtp", "Message-bytes-empty.qtp", "Message-bytes-content.qtp"})
+        compare(*attachment, FIXTURES / "attachments/capture-v1" / name);
 }
 
 void expectCleanEof(const std::shared_ptr<api::Endpoint> &endpoint) {
@@ -682,7 +1087,7 @@ TEST_CASE("tape restart cancels a queued old callback and reopens from byte zero
 
 TEST_CASE("tape restart invalidates old HISTORY coverage and rebuilds it on a new epoch") {
     using Clock = std::chrono::steady_clock;
-    const PaddedHistoryTape tape;
+    const TemporaryTape tape;
     const auto path = tape.write();
     std::atomic<std::size_t> events = 0;
     api::ApiRuntime runtime(runtimeOptions());

@@ -1709,6 +1709,29 @@ void TapeReader::dispatch(TapeFeedResult &result) {
         result.timing = timing_;
     }
 
+    const auto budget = dataBudget();
+    auto decoded = mode_ == TapeMode::RAW_MESSAGE_V1 ? decodeRawData(frame.payload, *context_, budget)
+                   : catalog                         ? decodeStreamDataWithEventPolicy(frame.payload, *context_, budget,
+                                                                                       DataEventPolicy::BINARY_CATALOG_V1)
+                                                     : decodeStreamData(frame.payload, *context_, budget);
+
+    std::size_t values = 0;
+    std::size_t symbolUnits = 0;
+
+    for (auto &record : decoded.records) {
+        if (record.fieldTime)
+            record.fieldTime->sourceOrdinal += static_cast<std::uint64_t>(records_);
+
+        values += record.values.size() + record.typedValues.size();
+        symbolUnits += record.symbol.units.size();
+    }
+
+    commitData(decoded, decoded.records.size(), values, symbolUnits);
+    dataStatus(decoded);
+    result.records = std::move(decoded.records);
+}
+
+StreamDataLimits TapeReader::dataBudget() const {
     auto budget = limits_.data;
     budget.processedRecords -= records_;
     budget.wireFields -= fields_;
@@ -1737,18 +1760,11 @@ void TapeReader::dispatch(TapeFeedResult &result) {
             budget.processedRecords, static_cast<std::size_t>(std::numeric_limits<std::uint64_t>::max()) - records_);
     }
 
-    auto decoded =
-        mode_ == TapeMode::RAW_MESSAGE_V1 ? decodeRawData(frame.payload, *context_, budget)
-        : mode_ == TapeMode::BINARY_CATALOG_V1
-            ? decodeStreamDataWithEventPolicy(frame.payload, *context_, budget, DataEventPolicy::BINARY_CATALOG_V1)
-            : decodeStreamData(frame.payload, *context_, budget);
+    return budget;
+}
 
-    for (auto &record : decoded.records) {
-        if (record.fieldTime) {
-            record.fieldTime->sourceOrdinal += static_cast<std::uint64_t>(records_);
-        }
-    }
-
+void TapeReader::commitData(const StreamDataResult &decoded, std::size_t emitted, std::size_t values,
+                            std::size_t symbols) {
     records_ += decoded.processedRecords;
     fields_ += decoded.wireFields;
     fieldBytes_ += decoded.fieldBytes;
@@ -1759,13 +1775,12 @@ void TapeReader::dispatch(TapeFeedResult &result) {
     ownedPayloadBytes_ += decoded.ownedPayloadBytes;
     ownedFieldTimeRecords_ += decoded.ownedFieldTimeRecords;
 
-    for (const auto &r : decoded.records) {
-        values_ += r.values.size() + r.typedValues.size();
-        symbols_ += r.symbol.units.size();
-    }
+    values_ += values;
+    symbols_ += symbols;
+    emitted_ += emitted;
+}
 
-    emitted_ += decoded.records.size();
-    result.records = std::move(decoded.records);
+void TapeReader::dataStatus(const StreamDataResult &decoded) {
     diagnostic_.consumed = decoded.consumed;
     diagnostic_.errorOffset = decoded.errorOffset;
 
@@ -1782,7 +1797,7 @@ void TapeReader::dispatch(TapeFeedResult &result) {
     }
 }
 
-TapeFeedResult TapeReader::feed(std::span<const std::byte> input) {
+TapeFeedResult TapeReader::frame(std::span<const std::byte> input) {
     TapeFeedResult result;
     result.status = status_;
 
@@ -1830,16 +1845,29 @@ TapeFeedResult TapeReader::feed(std::span<const std::byte> input) {
         ++frames_;
         result.frame = std::move(framed.frame);
         status_ = TapeStatus::EVENT;
-        try {
-            dispatch(result);
-        } catch (const std::bad_alloc &) {
-            fail(TapeError::ALLOCATION_FAILURE, diagnostic_.stage);
-        } catch (const std::length_error &) {
-            fail(TapeError::ALLOCATION_FAILURE, diagnostic_.stage);
-        }
     }
 
     result.status = status_;
+
+    return result;
+}
+
+void TapeReader::dispatchFramed(TapeFeedResult &result) {
+    try {
+        dispatch(result);
+    } catch (const std::bad_alloc &) {
+        fail(TapeError::ALLOCATION_FAILURE, diagnostic_.stage);
+    } catch (const std::length_error &) {
+        fail(TapeError::ALLOCATION_FAILURE, diagnostic_.stage);
+    }
+    result.status = status_;
+}
+
+TapeFeedResult TapeReader::feed(std::span<const std::byte> input) {
+    auto result = frame(input);
+
+    if (result.frame)
+        dispatchFramed(result);
 
     return result;
 }

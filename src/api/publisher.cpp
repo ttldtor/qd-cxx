@@ -56,6 +56,9 @@ constexpr std::size_t EVENT_BYTES = 8192;
 constexpr std::size_t EVENT_OWNER_ALLOWANCE = 1024;
 constexpr std::size_t RECORD_COPY_PADDING =
     (PublisherRecordLimits::MAX_FIELDS + 1) * (sizeof(char16_t) + 1) + alignof(core::FieldValueView);
+// A HISTORY removal materializes the complete supported field layout after validating its absent public fields.
+constexpr std::size_t MAX_CATALOG_DEFAULT_ROW_BYTES =
+    PublisherRecordLimits::MAX_FIELDS * sizeof(core::FieldValueView) + SYMBOL_UNITS * sizeof(char16_t);
 constexpr std::size_t SOURCE_EPOCH_BYTES = 4 * 1024 * 1024;
 constexpr std::size_t LOCAL_RECORD_EVENT_BYTES = 64 * 1024;
 constexpr encoding::UtfStringLimits PUBLISHER_TEXT_LIMITS{8192, 1024};
@@ -116,6 +119,8 @@ constexpr Diagnostic RECORD_SHAPE{ErrorCode::INVALID_ARGUMENT, "publisher-record
 constexpr Diagnostic HISTORY_SHAPE{ErrorCode::INVALID_ARGUMENT, "publisher-history-shape"};
 constexpr Diagnostic RECORD_LIMIT{ErrorCode::RESOURCE_LIMIT, "publisher-record-limit"};
 constexpr Diagnostic PENDING_RECORD_LIMIT{ErrorCode::RESOURCE_LIMIT, "publisher-pending-records"};
+constexpr Diagnostic INPUT_BYTE_LIMIT{ErrorCode::RESOURCE_LIMIT, "publisher-input-bytes"};
+constexpr Diagnostic INPUT_BYTE_CAPACITY{ErrorCode::RESOURCE_LIMIT, "publisher-input-capacity"};
 constexpr Diagnostic LOCAL_SOURCE_DISABLED{ErrorCode::INVALID_STATE, "publisher-remote-source"};
 constexpr Diagnostic MIXED_DISABLED{ErrorCode::INVALID_STATE, "publisher-mixed-disabled"};
 
@@ -152,6 +157,14 @@ struct RecordStorage {
     std::size_t charge;
 };
 
+/** Borrow only the explicitly selected byte policy; omitted selection preserves legacy admission.
+ * @param options Owned synchronous creation settings.
+ * @return Borrowed policy while options lives, or null for omitted/legacy selection.
+ */
+const PublisherByteResourcePolicy *byteResourcePolicy(const PublisherOptions &options) noexcept {
+    return options.resourcePolicy ? std::get_if<PublisherByteResourcePolicy>(&*options.resourcePolicy) : nullptr;
+}
+
 /** Derive a finite view-index capacity from the independent egress and wire budgets. */
 std::size_t deliveryWindowRows(const PublisherOptions &options) noexcept {
     if (!options.streamBytes)
@@ -159,6 +172,12 @@ std::size_t deliveryWindowRows(const PublisherOptions &options) noexcept {
 
     const auto &limits = *options.streamBytes;
     const auto candidates = (limits.targetPayloadBytes + MINIMUM_WIRE_ROW_BYTES - 1) / MINIMUM_WIRE_ROW_BYTES;
+
+    if (byteResourcePolicy(options)) {
+        // Compact callbacks have no per-row MuxRecordView; this bound pays actual outgoing wire views only.
+        return std::min(candidates, std::max<std::size_t>(1, limits.maxFrameBytes / MINIMUM_WIRE_ROW_BYTES));
+    }
+
     // The immutable control block includes a complete MuxRecordView. The byte check uses its actual request.
     const auto detached = std::max<std::size_t>(1, limits.deliveryWindowBytes / sizeof(mux::MuxRecordView));
 
@@ -167,6 +186,9 @@ std::size_t deliveryWindowRows(const PublisherOptions &options) noexcept {
 
 /** Bound each temporary source copy by its mailbox and by the room provable at a ready peer. */
 std::size_t sourceWindowRows(const PublisherOptions &options) noexcept {
+    if (const auto *policy = byteResourcePolicy(options))
+        return std::max<std::size_t>(1, policy->sourceWorkBytes / sizeof(protocol::detail::LocalStreamRow));
+
     if (!options.streamBytes)
         return options.streamBatchRecords;
 
@@ -708,14 +730,14 @@ mux::ClientLimits recordClientLimits(std::size_t rowBytes) {
     result.recordFieldUnits = rowBytes / sizeof(char16_t);
     result.recordByteUnits = rowBytes;
     // HISTORY may materialize the full default layout from a removal containing only the symbol and index.
-    constexpr auto MAX_DEFAULT_ROW =
-        PublisherRecordLimits::MAX_FIELDS * sizeof(core::FieldValueView) + SYMBOL_UNITS * sizeof(char16_t);
-    result.recordArenaBytes = std::max(rowBytes, MAX_DEFAULT_ROW) + RECORD_COPY_PADDING;
+    result.recordArenaBytes = std::max(rowBytes, MAX_CATALOG_DEFAULT_ROW_BYTES) + RECORD_COPY_PADDING;
 
     result.recordBytes = result.dataItems * (result.recordArenaBytes + EVENT_OWNER_ALLOWANCE);
 
     return result;
 }
+
+std::size_t publicationProduct(std::size_t count, std::size_t bytes);
 
 mux::ClientLimits publisherClientLimits(const PublisherOptions &options, bool byteStream = false) {
     auto limits =
@@ -723,6 +745,35 @@ mux::ClientLimits publisherClientLimits(const PublisherOptions &options, bool by
 
     if (!byteStream)
         return limits;
+
+    if (byteResourcePolicy(options)) {
+        using core::detail::recordByteSum;
+        limits.compactRecordArena = true;
+        limits.batchRecordBytes = options.streamBytes->deliveryWindowBytes;
+        const auto schema = createSchema(options);
+        const auto entries = publicationProduct(options.listener.maxConnections, CLIENT_KEYS);
+        const auto geometry =
+            mux::detail::QueueScheduleAccess::clientStorageGeometry(schema.records().size(), entries, limits, true);
+
+        if (!geometry)
+            throw Error(queueDiagnostic(geometry.error(), "publisher-stream-metadata"));
+
+        // One held output and one ready window; copied-row compatibility still has complete record capacity.
+        limits.recordBytes = publicationProduct(
+            2, std::max(limits.batchRecordBytes, recordByteSum(limits.recordArenaBytes, geometry->recordControlBytes)));
+        const auto slots = limits.recordBytes / geometry->minimumRecordBytes;
+        limits.metadataBytes =
+            recordByteSum(geometry->fixedControlBytes, publicationProduct(slots, geometry->dataSlotBytes));
+        const auto ordinaryRows = limits.recordBytes / geometry->recordControlBytes;
+        const auto ordinaryBatch = publicationProduct(
+            ordinaryRows, recordByteSum(geometry->recordViewBytes, sizeof(std::shared_ptr<const void>)));
+        const auto rangeBatch = publicationProduct(slots, geometry->streamRangeBytes);
+        limits.batchBytes = std::max(limits.batchBytes,
+                                     recordByteSum(geometry->batchControlBytes, std::max(ordinaryBatch, rangeBatch)));
+        limits.dataItems = limits.batchOwners = limits.batchRecords = 0;
+
+        return limits;
+    }
 
     const auto window = deliveryWindowRows(options);
     limits.batchRecordBytes = options.streamBytes->deliveryWindowBytes;
@@ -779,7 +830,8 @@ PublisherQueueCapacity publisherQueueCapacity(std::size_t peers, bool remote, Fa
                                                : EVENT_BYTES,
                                      EVENT_OWNER_ALLOWANCE);
     const auto cache = publicationProduct(publicationProduct(frames, event), source);
-    const auto client = publicationProduct(peers, recordByteSum(limits.recordBytes, limits.batchBytes));
+    const auto client = publicationProduct(
+        peers, recordByteSum(limits.metadataBytes, recordByteSum(limits.recordBytes, limits.batchBytes)));
     const auto resident = recordByteSum(QUEUE_RESIDENT_ALLOWANCE, limits.compactRecordArena ? client : 0);
     // Include both collector retained/cache limits, HISTORY cursor/output owners, and detached Mux consumers.
     const auto history = publicationProduct(publicationProduct(peers, recordByteSum(limits.dataItems, 1)), event);
@@ -813,9 +865,33 @@ Diagnostic blockDiagnostic(core::detail::RecordBlockError error) noexcept {
 
 /** @return Actual allocator request for one publication node and shared control. */
 std::size_t publicationNodeBytes() {
-    return core::detail::recordControlBytes<detail::Publication>(
+    static const auto bytes = core::detail::recordControlBytes<detail::Publication>(
         core::detail::RecordByteReservation{}, core::detail::RecordByteReservation{},
         std::shared_ptr<const core::detail::BoundRecordBatch>{}, std::size_t{});
+
+    return bytes;
+}
+
+/** @return Actual immutable-block control request, measured once independently of borrowed input. */
+std::size_t publicationBlockControlBytes() {
+    static const auto bytes = core::detail::recordControlBytes<core::detail::BoundRecordBatch>(
+        core::detail::RecordByteReservation{}, std::shared_ptr<const core::detail::RecordBlockBinding>{},
+        core::detail::RecordBlockAccounting{}, std::size_t{});
+
+    return bytes;
+}
+
+/** Lower bound excluding fields/padding; every valid row still needs its facade, metadata and nonempty symbol.
+ * @param rows Complete requested row count.
+ * @return Unavoidable whole-publication bytes, or SIZE_OVERFLOW before any input access.
+ */
+std::size_t minimumPublicationRequest(std::size_t rows) {
+    using core::detail::recordByteSum;
+    const auto row =
+        sizeof(core::detail::SharedRecordPayload) + sizeof(core::detail::BoundRecordBatch::Metadata) + sizeof(char16_t);
+
+    return recordByteSum(publicationProduct(rows, row),
+                         recordByteSum(publicationBlockControlBytes(), publicationNodeBytes()));
 }
 
 /** Bound a valid publication without scanning its borrowed rows.
@@ -829,9 +905,7 @@ std::size_t publicationRequestBound(std::size_t rows, std::size_t logicalRowByte
     const auto perRow = recordByteSum(sizeof(core::detail::SharedRecordPayload) +
                                           sizeof(core::detail::BoundRecordBatch::Metadata) + PADDING,
                                       logicalRowBytes);
-    const auto control = core::detail::recordControlBytes<core::detail::BoundRecordBatch>(
-        core::detail::RecordByteReservation{}, std::shared_ptr<const core::detail::RecordBlockBinding>{},
-        core::detail::RecordBlockAccounting{}, std::size_t{});
+    const auto control = publicationBlockControlBytes();
 
     return recordByteSum(publicationProduct(rows, perRow),
                          recordByteSum(PADDING, recordByteSum(control, publicationNodeBytes())));
@@ -903,7 +977,8 @@ std::size_t publicationPhysicalCapacity(const PublisherOptions &options) {
                        : families == FAMILY_COUNT ? MIXED_LOCAL_EPOCH_BYTES
                                                   : SOURCE_EPOCH_BYTES;
     const auto event = catalog ? LOCAL_RECORD_EVENT_BYTES : EVENT_BYTES;
-    bytes = recordByteSum(bytes, recordByteSum(epoch, publicationProduct(2 * (sourceRows - 1), event)));
+    bytes =
+        recordByteSum(bytes, recordByteSum(epoch, publicationProduct(publicationProduct(2, sourceRows - 1), event)));
 
     for (std::size_t family = 0; family < families; ++family) {
         const auto limits = publisherClientLimits(options, options.streamBytes && family == STREAM_FAMILY);
@@ -913,12 +988,23 @@ std::size_t publicationPhysicalCapacity(const PublisherOptions &options) {
         bytes = recordByteSum(bytes, capacity.retainedBytes);
     }
 
+    if (byteResourcePolicy(options)) {
+        const auto limits = publisherClientLimits(options, true);
+        const auto rows = limits.recordBytes / sizeof(mux::detail::PublisherStreamRow);
+        bytes = recordByteSum(
+            bytes, publicationProduct(options.listener.maxConnections, detail::Delivery::allocationBytes(rows)));
+        bytes = recordByteSum(bytes, publicationProduct(sourceRows, sizeof(protocol::detail::LocalStreamRow)));
+        bytes =
+            recordByteSum(bytes, publicationProduct(deliveryWindowRows(options), sizeof(protocol::LiveDataRecordView)));
+    }
+
     return bytes;
 }
 
 mux::MuxQueue publisherQueue(const core::LocalSchema &schema, std::size_t peers, bool remote, Family family,
                              bool catalog, const mux::ClientLimits &clientLimits, std::size_t streamSourceRows,
-                             std::size_t streamDeliveryRows, std::size_t bindingBytes = 0) {
+                             std::size_t streamDeliveryRows, std::size_t bindingBytes = 0,
+                             const PublisherByteResourcePolicy *resources = nullptr) {
     const auto allKeys = peers * CLIENT_KEYS;
     const auto allUnits = peers * clientLimits.commandSymbolUnits;
     const auto records = schema.records().size();
@@ -929,19 +1015,27 @@ mux::MuxQueue publisherQueue(const core::LocalSchema &schema, std::size_t peers,
     const auto source = family == Family::STREAM ? streamSourceRows : 1;
     const auto batch = family == Family::STREAM ? streamDeliveryRows : 1;
     const auto capacity = publisherQueueCapacity(peers, remote, family, catalog, clientLimits, source);
-    const mux::QueueLimits limits{peers,
-                                  remote ? REMOTE_DATA_RECORDS : source,
-                                  source,
-                                  batch,
-                                  8,
-                                  peers * clientLimits.dataItems,
-                                  peers * clientLimits.recordBytes,
-                                  peers * clientLimits.batchOwners,
-                                  peers * clientLimits.batchBytes,
-                                  peers * clientLimits.commandSlots,
-                                  peers * clientLimits.resultSlots,
-                                  peers * 2,
-                                  core::detail::recordByteSum(capacity.queueResidentBytes, bindingBytes)};
+    mux::QueueLimits limits{peers,
+                            remote ? REMOTE_DATA_RECORDS : source,
+                            source,
+                            batch,
+                            8,
+                            peers * clientLimits.dataItems,
+                            peers * clientLimits.recordBytes,
+                            peers * clientLimits.batchOwners,
+                            peers * clientLimits.batchBytes,
+                            peers * clientLimits.commandSlots,
+                            peers * clientLimits.resultSlots,
+                            peers * 2,
+                            core::detail::recordByteSum(capacity.queueResidentBytes, bindingBytes)};
+    const bool byteStream = resources && family == Family::STREAM;
+
+    if (byteStream) {
+        limits.sourceRecords = limits.routeRecords = limits.batchRecords = limits.cleanupRecords = 0;
+        limits.dataItems = limits.batchOwners = 0;
+        limits.resourcePolicy = mux::QueueByteResourcePolicy{resources->sourceWorkBytes, resources->sourceWorkBytes};
+    }
+
     const auto cacheFrames = capacity.cacheFrames;
     const auto cacheBytes = capacity.cacheBytes;
     const auto eventBytes = (remote    ? REMOTE_EVENT_BYTES
@@ -956,10 +1050,12 @@ mux::MuxQueue publisherQueue(const core::LocalSchema &schema, std::size_t peers,
         case Family::TICKER:
             return mux::MuxQueue::createTicker(schema, interests, ticker, {false, 100}, limits, work);
         case Family::STREAM:
-            return mux::MuxQueue::createStream(schema, interests, desired,
-                                               {cacheFrames, std::max(source, cacheFrames * REMOTE_DATA_RECORDS),
-                                                cacheBytes, cacheBytes + 32 * 1024 * 1024},
-                                               limits, work);
+            return mux::MuxQueue::createStream(
+                schema, interests, desired,
+                {byteStream ? 0 : cacheFrames, byteStream ? 0 : std::max(source, cacheFrames * REMOTE_DATA_RECORDS),
+                 cacheBytes, cacheBytes + 32 * 1024 * 1024,
+                 byteStream ? std::optional{collectors::StreamByteResourcePolicy{}} : std::nullopt},
+                limits, work);
         case Family::HISTORY:
             return mux::MuxQueue::createHistory(
                 schema, interests,
@@ -1016,7 +1112,7 @@ protocol::detail::LocalEventOwner localOwner(bool catalog, std::size_t families,
 }
 
 using detail::Delivery;
-using detail::DeliveryMask;
+
 using detail::OutputKind;
 
 using DemandPolicy = std::array<std::optional<FeedFilter>, FAMILY_COUNT>;
@@ -1185,6 +1281,7 @@ struct PublisherPort {
     std::condition_variable changed;
     PublicationQueue publications;
     const PublisherRecordLimits recordLimits;
+    const PublisherResourcePolicy resourcePolicy;
     core::detail::RecordByteBudget physical;
     core::detail::RecordByteBudget input;
     core::detail::RecordByteBudget recordCount;
@@ -1202,6 +1299,8 @@ struct PublisherPort {
     const std::size_t families;
     const std::size_t streamBatchRecords;
     const bool byteStream;
+    const bool byteResources;
+    std::optional<PublisherStreamResourceCapacities> streamResources; ///< Written before started, immutable thereafter.
     PublisherSourceStatus source;
     PublisherStatistics statistics;
     std::uint16_t boundPort = 0;
@@ -1210,11 +1309,16 @@ struct PublisherPort {
     Diagnostic diagnostic;
 
     explicit PublisherPort(const PublisherOptions &options)
-        : recordLimits(options.recordLimits), physical(publicationPhysicalCapacity(options)),
-          input(publicationInputCapacity(options)), recordCount(options.pendingQuotes),
-          committedCount(options.pendingQuotes), remote(options.source.has_value()),
-          localRecords(!options.source && options.catalog), families(enabledFamilies(options)),
-          streamBatchRecords(options.streamBatchRecords), byteStream(options.streamBytes.has_value()) {
+        : recordLimits(options.recordLimits),
+          resourcePolicy(options.resourcePolicy.value_or(PublisherLegacyCountPolicy{})),
+          physical(publicationPhysicalCapacity(options)), input(publicationInputCapacity(options)),
+          recordCount(byteResourcePolicy(options) ? 0 : options.pendingQuotes),
+          committedCount(byteResourcePolicy(options)
+                             ? input.state()->capacity / sizeof(core::detail::SharedRecordPayload)
+                             : options.pendingQuotes),
+          remote(options.source.has_value()), localRecords(!options.source && options.catalog),
+          families(enabledFamilies(options)), streamBatchRecords(options.streamBatchRecords),
+          byteStream(options.streamBytes.has_value()), byteResources(byteResourcePolicy(options) != nullptr) {
         if (!remote) {
             auto schema = createSchema(options);
 
@@ -1230,6 +1334,10 @@ struct PublisherPort {
 
             binding = std::move(*prepared);
             bindingInput = core::detail::RecordByteReservation(input.state(), binding->retainedCapacityBytes());
+
+            if (byteResources &&
+                input.state()->capacity - binding->retainedCapacityBytes() < minimumPublicationRequest(1))
+                throw Error({ErrorCode::INVALID_ARGUMENT, "publisher-resource-input-bytes"});
         }
 
         for (std::size_t family = families; family < FAMILY_COUNT; ++family) {
@@ -1243,6 +1351,33 @@ struct PublisherPort {
 } // namespace detail
 
 namespace {
+/** Refuse only proven temporary INPUT pressure without visiting borrowed fields.
+ * @param port Local publisher with immutable binding and independent input credit.
+ * @param rows Number of rows in the synchronous request, not a borrowed-address cache key.
+ * @param syntheticRemoval Whether this call materializes default descriptors absent from its public fields.
+ * @return Temporary pressure only when a valid whole request fits the empty domain but cannot fit now.
+ */
+std::optional<Diagnostic> bytePublicationPressure(const detail::PublisherPort &port, std::size_t rows,
+                                                  bool syntheticRemoval = false) {
+    if (!port.byteResources)
+        return {};
+
+    try {
+        const auto empty = port.input.state()->capacity - port.binding->retainedCapacityBytes();
+        const auto catalogRow = syntheticRemoval ? std::max(port.recordLimits.rowBytes, MAX_CATALOG_DEFAULT_ROW_BYTES)
+                                                 : port.recordLimits.rowBytes;
+        const auto maximumRow = port.localRecords ? catalogRow : MAX_TYPED_ROW_LOGICAL_BYTES;
+
+        if (publicationRequestBound(rows, maximumRow) <= empty &&
+            minimumPublicationRequest(rows) > port.input.state()->capacity - port.input.usedBytes())
+            return INPUT_BYTE_LIMIT;
+    } catch (core::detail::RecordBlockError) {
+        // An unrepresentable conservative bound proves nothing about the actual borrowed request.
+    }
+
+    return {};
+}
+
 bool awaitPublishedDemand(detail::PublisherPort &port, Family family, std::u16string_view recordName,
                           std::u16string_view symbol, bool subscribed, Clock::time_point deadline) {
     const auto index = familyIndex(family);
@@ -1540,8 +1675,12 @@ class PublisherServer {
     const std::size_t streamSourceRows_;
     const std::size_t streamDeliveryRows_;
     const std::optional<PublisherStreamByteLimits> streamBytes_;
-    std::vector<protocol::detail::LocalStreamRow> sourceViews_;
-    std::vector<protocol::LiveDataRecordView> outgoingViews_;
+    const bool byteResources_; ///< Explicit source/queue byte profile; omitted selection preserves legacy scheduling.
+    const std::shared_ptr<core::detail::RecordByteState> physical_; ///< Retained allocation credit for peer masks.
+    std::vector<protocol::detail::LocalStreamRow, core::detail::RecordBlockAllocator<protocol::detail::LocalStreamRow>>
+        sourceViews_;
+    std::vector<protocol::LiveDataRecordView, core::detail::RecordBlockAllocator<protocol::LiveDataRecordView>>
+        outgoingViews_;
     QueueSet queues_;
     transport::TcpListener listener_;
     std::vector<std::optional<Peer>> peers_;
@@ -1623,10 +1762,22 @@ class PublisherServer {
             for (std::size_t family = 0; family < familyCount_; ++family) {
                 auto work = serverQueueTurn(peers_.size(), sourceOptions_.has_value(), !catalogNames_.empty(),
                                             familyCount_, recordIds_.size());
-                peer.delivery[family] = std::make_shared<Delivery>();
+
+                if (byteResources_ && family == STREAM_FAMILY) {
+                    const auto rows = streamClientLimits_.recordBytes / sizeof(mux::detail::PublisherStreamRow);
+                    auto delivery = Delivery::create(rows, physical_);
+
+                    if (!delivery)
+                        throw Error(blockDiagnostic(delivery.error()));
+
+                    peer.delivery[family] = std::move(*delivery);
+                } else {
+                    peer.delivery[family] = std::make_shared<Delivery>();
+                }
+
                 auto limits = family == STREAM_FAMILY ? streamClientLimits_ : clientLimits_;
 
-                if (family == STREAM_FAMILY)
+                if (family == STREAM_FAMILY && !streamClientLimits_.metadataBytes)
                     limits.batchRecords = streamDeliveryRows_;
 
                 auto handle = family == STREAM_FAMILY && streamBytes_
@@ -2152,7 +2303,6 @@ class PublisherServer {
             return;
         }
 
-        std::array<DeliveryMask, FAMILY_COUNT> revoked{};
         std::array<std::array<core::SubscriptionRequest, CLIENT_KEYS>, FAMILY_COUNT> requests;
         std::array<mux::detail::QueueReplacement, FAMILY_COUNT> replacements{};
         WorkSet work{};
@@ -2173,16 +2323,18 @@ class PublisherServer {
                 replacements[family] = {&*queues_[family], &peer.handles[family], std::span(lane).first(count),
                                         &work[family]};
                 selectors += count;
+                peer.delivery[family]->candidateRevocations.reset();
                 detail::collectDeliveryRevocations(*peer.delivery[family], input->demand[family], schema_,
-                                                   revoked[family]);
+                                                   peer.delivery[family]->candidateRevocations);
             }
 
             constexpr std::size_t history = 2;
             const auto losesHistory = std::ranges::any_of(peer.openHistory, [&](const auto &entry) {
                 return !allowed(input->demand, history, entry.context, entry.symbol);
             });
-            const auto losesPartialFrame = detail::revokesPartialOutput(
-                deliveryOutput(peer), *peer.delivery[peer.outputFamily], peer.outputFamily, revoked[peer.outputFamily]);
+            const auto losesPartialFrame =
+                detail::revokesPartialOutput(deliveryOutput(peer), *peer.delivery[peer.outputFamily], peer.outputFamily,
+                                             peer.delivery[peer.outputFamily]->candidateRevocations);
 
             if (losesHistory || losesPartialFrame) {
                 retire(peer);
@@ -2223,7 +2375,7 @@ class PublisherServer {
 
         for (std::size_t family = 0; family < familyCount_; ++family) {
             detail::applyDeliveryRevocation(*peer.delivery[family], peer.handles[family], deliveryOutput(peer), family,
-                                            revoked[family]);
+                                            peer.delivery[family]->candidateRevocations);
 
             publishedRevision_[family] = queues_[family]->revision();
         }
@@ -2255,13 +2407,13 @@ class PublisherServer {
             if (!resources || resources->state == mux::QueueClientState::TERMINAL)
                 continue;
 
-            const bool ready = resources->recordOwners <= streamDeliveryRows_ &&
-                               resources->recordBytes <= streamClientLimits_.recordBytes / 2;
+            const bool ready = resources->recordBytes <= streamClientLimits_.recordBytes / 2 &&
+                               (byteResources_ || resources->recordOwners <= streamDeliveryRows_);
 
-            if (allPeers && !ready)
+            if (allPeers && !byteResources_ && !ready)
                 return false;
 
-            if (!allPeers && ready)
+            if ((!allPeers || byteResources_) && ready)
                 return true;
 
             blocked |= !ready;
@@ -2293,6 +2445,138 @@ class PublisherServer {
         std::size_t count;  ///< Selected rows, bounded by the existing service quantum.
         std::size_t charge; ///< Payload and per-row retention allowance for the selected source event.
     };
+
+    /** Running exact source metadata and selected logical work; whole backing is a separate hard liability. */
+    struct LocalSourceTotals {
+        std::size_t rows = 0;
+        std::size_t fields = 0;
+        std::size_t logicalBytes = 0;
+        std::size_t retainedBytes = 0;
+    };
+
+    /** Measure the same native requests used by LocalEventOwner, without rewalking an already selected prefix. */
+    static protocol::detail::LocalStreamStorage sourceStorage(const LocalSourceTotals &totals) {
+        const auto measured = protocol::detail::LocalEventOwner::compactStorage(totals.rows, totals.fields, 0, 0, true,
+                                                                                totals.retainedBytes);
+
+        if (!measured)
+            throw Error(protocolDiagnostic(measured.error(), "publisher-source-storage"));
+
+        return *measured;
+    }
+
+    /** Keep full immutable backing when it fits the hard domain; soft service accounts selected logical work only.
+     * An unusually large backing uses the existing bounded subset copy, never a copy merely to fill a soft quantum.
+     */
+    std::optional<LocalSourceSelection> selectByteSource(detail::PublisherPort &port,
+                                                         const detail::Publication &publication, std::size_t first,
+                                                         std::size_t maximum, LocalSourceTotals &totals,
+                                                         protocol::detail::LocalStreamCapacity capacity) const {
+        using core::detail::recordByteSum;
+        const auto &block = *publication.block;
+        const auto available = std::min(maximum, block.count - first);
+        const auto quantum = std::get<PublisherByteResourcePolicy>(port.resourcePolicy).sourceWorkBytes;
+        auto candidate = totals;
+        candidate.retainedBytes = recordByteSum(candidate.retainedBytes, block.rows[0].residentBytes());
+        std::size_t count = 0;
+
+        for (; count < available; ++count) {
+            const auto &row = block.rows[first + count];
+            auto next = candidate;
+            ++next.rows;
+            next.fields = recordByteSum(next.fields, row.fields().size());
+            next.logicalBytes = recordByteSum(next.logicalBytes, row.payloadBytes());
+            const auto storage = sourceStorage(next);
+            const auto service =
+                recordByteSum(recordByteSum(storage.ownerBytes, storage.arenaBytes), next.logicalBytes);
+
+            if (candidate.rows && service > quantum)
+                break;
+
+            // Once a full backing fits, stop at its real metadata boundary. A first oversized backing is reduced below.
+            if (candidate.rows && storage.totalBytes > capacity.availableBytes)
+                break;
+
+            candidate = next;
+        }
+
+        if (!count)
+            return std::nullopt;
+
+        if (sourceStorage(candidate).totalBytes <= capacity.availableBytes) {
+            totals = candidate;
+
+            return LocalSourceSelection{publication.block, first, count, 0};
+        }
+
+        if (totals.rows)
+            return std::nullopt;
+
+        struct Selection {
+            const core::detail::BoundRecordBatch &block;
+            std::size_t first;
+            std::size_t count;
+
+            std::size_t size() const noexcept {
+                return count;
+            }
+
+            core::detail::RecordBlockInput operator[](std::size_t index) const {
+                const auto row = first + index;
+                const auto &metadata = block.metadata[row];
+
+                return {block.binding->schema.recordContext(metadata.localId), block.rows[row].symbol(),
+                        block.rows[row].fields(), metadata.source};
+            }
+        };
+
+        const auto subset = [&](std::size_t rows) {
+            const auto measured =
+                core::detail::SharedRecordBlock::measure(*block.binding, Selection{block, first, rows});
+
+            if (!measured)
+                throw Error(blockDiagnostic(measured.error()));
+
+            LocalSourceTotals value{rows};
+            value.retainedBytes = recordByteSum(measured->backingAllocationBytes, measured->controlAllocationBytes);
+
+            for (std::size_t i = 0; i < rows; ++i) {
+                const auto &row = block.rows[first + i];
+                value.fields = recordByteSum(value.fields, row.fields().size());
+                value.logicalBytes = recordByteSum(value.logicalBytes, row.payloadBytes());
+            }
+
+            return value;
+        };
+        const auto single = subset(1);
+
+        if (sourceStorage(single).totalBytes > capacity.availableBytes) {
+            if (sourceStorage(single).totalBytes > capacity.capacityBytes)
+                throw Error({ErrorCode::RESOURCE_LIMIT, "publisher-source-storage"});
+
+            return std::nullopt;
+        }
+
+        std::size_t low = 1, high = count;
+
+        while (low < high) {
+            const auto middle = low + (high - low + 1) / 2;
+
+            if (sourceStorage(subset(middle)).totalBytes <= capacity.availableBytes)
+                low = middle;
+            else
+                high = middle - 1;
+        }
+
+        auto selected = detail::selectPublicationRange(publication.block, first, low, port.physical);
+
+        if (!selected)
+            throw Error(blockDiagnostic(selected.error()));
+
+        totals = subset(low);
+
+        return LocalSourceSelection{std::move(*selected), 0, low, 0};
+    }
 
     /** Select available rows without charging a later publication beyond the remaining window.
      * @param port Detached physical capacity for a genuinely smaller retained range.
@@ -2436,12 +2720,21 @@ class PublisherServer {
         }
 
         const auto maximum = family == STREAM_FAMILY ? streamSourceRows_ : std::size_t{1};
-        const auto window = streamBytes_ && family == STREAM_FAMILY ? streamClientLimits_.recordBytes / 2 : 0;
+        auto window = streamBytes_ && family == STREAM_FAMILY ? streamClientLimits_.recordBytes / 2 : 0;
+
+        if (port.byteResources && family == STREAM_FAMILY)
+            window = std::min(window, std::get<PublisherByteResourcePolicy>(port.resourcePolicy).sourceWorkBytes);
+
         auto charged = std::size_t{2 * EVENT_OWNER_ALLOWANCE};
+        LocalSourceTotals totals;
+        const auto capacity = source_->streamCapacity();
         const auto select = [&](const detail::Publication &publication, std::size_t first, std::size_t remainingRows,
                                 std::size_t offset) {
             const auto remainingBytes = charged < window ? window - charged : 0;
-            auto selected = selectLocalSource(port, publication, first, remainingRows, remainingBytes, offset == 0);
+            auto selected =
+                port.byteResources && family == STREAM_FAMILY
+                    ? selectByteSource(port, publication, first, remainingRows, totals, capacity)
+                    : selectLocalSource(port, publication, first, remainingRows, remainingBytes, offset == 0);
 
             if (!selected) {
                 return std::size_t{0};
@@ -2693,15 +2986,22 @@ class PublisherServer {
 
     public:
     PublisherServer(transport::RuntimeBootstrap &bootstrap, const PublisherOptions &options, DemandPolicies demand,
-                    std::shared_ptr<const core::detail::RecordBlockBinding> binding)
+                    std::shared_ptr<const core::detail::RecordBlockBinding> binding,
+                    const core::detail::RecordByteBudget &physical)
         : schema_(binding ? core::LocalSchema(binding->schema) : createSchema(options)), recordIds_(recordIds(schema_)),
           catalogNames_(catalogNames(options, schema_)), clientLimits_(publisherClientLimits(options)),
           streamClientLimits_(publisherClientLimits(options, options.streamBytes.has_value())),
           streamSourceRows_(sourceWindowRows(options)), streamDeliveryRows_(deliveryWindowRows(options)),
-          streamBytes_(options.streamBytes), sourceViews_(options.source ? 0 : streamSourceRows_),
-          outgoingViews_(streamDeliveryRows_), listener_(listen(bootstrap, options.listener)),
-          peers_(options.listener.maxConnections), demandPolicies_(std::move(demand)),
-          familyCount_(enabledFamilies(options)) {
+          streamBytes_(options.streamBytes), byteResources_(byteResourcePolicy(options) != nullptr),
+          physical_(byteResources_ ? physical.state() : nullptr),
+          sourceViews_(options.source ? 0 : streamSourceRows_,
+                       core::detail::RecordBlockAllocator<protocol::detail::LocalStreamRow>{
+                           byteResources_ ? physical.state() : nullptr}),
+          outgoingViews_(streamDeliveryRows_,
+                         core::detail::RecordBlockAllocator<protocol::LiveDataRecordView>{
+                             byteResources_ ? physical.state() : nullptr}),
+          listener_(listen(bootstrap, options.listener)), peers_(options.listener.maxConnections),
+          demandPolicies_(std::move(demand)), familyCount_(enabledFamilies(options)) {
         if (streamBytes_)
             statistics_.families[STREAM_FAMILY].failedFrames.availability = core::StatisticAvailability::AVAILABLE;
 
@@ -2719,10 +3019,10 @@ class PublisherServer {
         }
 
         for (std::size_t family = 0; family < familyCount_; ++family)
-            queues_[family].emplace(
-                publisherQueue(schema_, peers_.size(), options.source.has_value(), FAMILIES[family],
-                               !catalogNames_.empty(), family == STREAM_FAMILY ? streamClientLimits_ : clientLimits_,
-                               streamSourceRows_, streamDeliveryRows_, binding ? binding->retainedCapacityBytes() : 0));
+            queues_[family].emplace(publisherQueue(
+                schema_, peers_.size(), options.source.has_value(), FAMILIES[family], !catalogNames_.empty(),
+                family == STREAM_FAMILY ? streamClientLimits_ : clientLimits_, streamSourceRows_, streamDeliveryRows_,
+                binding ? binding->retainedCapacityBytes() : 0, byteResourcePolicy(options)));
 
         if (!options.source) {
             for (std::size_t family = 0; family < familyCount_; ++family) {
@@ -2766,6 +3066,29 @@ class PublisherServer {
 
     [[nodiscard]] std::uint16_t port() const noexcept {
         return listener_.port();
+    }
+
+    /** @return Exact configured STREAM component domains after successful factory construction. */
+    [[nodiscard]] std::optional<PublisherStreamResourceCapacities> streamResources() const {
+        if (!byteResources_)
+            return {};
+
+        const auto geometry = mux::detail::QueueScheduleAccess::clientStorageGeometry(
+            schema_.records().size(), peers_.size() * CLIENT_KEYS, streamClientLimits_, true);
+
+        if (!geometry)
+            throw Error(queueDiagnostic(geometry.error(), "publisher-stream-metadata"));
+
+        return PublisherStreamResourceCapacities{
+            sourceViews_.capacity() * sizeof(protocol::detail::LocalStreamRow),
+            source_->streamCapacity().capacityBytes,
+            geometry->fixedControlBytes,
+            streamClientLimits_.metadataBytes - geometry->fixedControlBytes,
+            streamClientLimits_.recordBytes,
+            streamClientLimits_.batchBytes,
+            outgoingViews_.capacity() * sizeof(protocol::LiveDataRecordView),
+            *streamBytes_,
+            Delivery::allocationBytes(streamClientLimits_.recordBytes / sizeof(mux::detail::PublisherStreamRow))};
     }
 
     /** Run one bounded turn across sockets and queues.
@@ -2899,10 +3222,12 @@ void runPublisher(detail::PublisherPort &port, transport::RuntimeBootstrap &boot
     Diagnostic diagnostic;
 
     try {
-        PublisherServer server(bootstrap, options, std::move(demand), port.binding);
+        PublisherServer server(bootstrap, options, std::move(demand), port.binding, port.physical);
+        const auto streamResources = server.streamResources();
         {
             const std::lock_guard lock(port.mutex);
             port.boundPort = server.port();
+            port.streamResources = streamResources;
             port.started = true;
         }
         port.changed.notify_all();
@@ -3014,21 +3339,32 @@ reservePublicationRows(const std::shared_ptr<detail::PublisherPort> &port, const
  * @param family Collector contract shared by every row.
  * @param rows Input borrowed only until synchronous preparation finishes.
  * @param reservedRows Optional already-reserved bulk credit; absent preserves single-row validation order.
+ * @param syntheticRemoval Existing catalog removal context; its materialized defaults need a distinct size bound.
  * @return Atomic whole-call admission or validation, allocation, capacity or close diagnostic.
  */
 template <class Rows>
-std::expected<void, Diagnostic> publishPrepared(const std::shared_ptr<detail::PublisherPort> &port, std::size_t family,
-                                                const Rows &rows,
-                                                std::optional<core::detail::RecordByteReservation> reservedRows = {}) {
+std::expected<void, Diagnostic>
+publishPrepared(const std::shared_ptr<detail::PublisherPort> &port, std::size_t family, const Rows &rows,
+                std::optional<core::detail::RecordByteReservation> reservedRows = {}, bool syntheticRemoval = false) {
     using namespace core::detail;
     try {
+        if (const auto pressure = bytePublicationPressure(*port, rows.size(), syntheticRemoval))
+            return std::unexpected(*pressure);
+
         RecordByteReservation input;
+
+        if (port->byteResources)
+            reservedRows.emplace();
+
         std::optional<Diagnostic> admissionFailure;
         const auto admit = [&](const RecordBlockAccounting &measured) -> std::expected<void, RecordBlockError> {
             const auto request = publicationRequestBytes(measured);
             const auto available = port->input.state()->capacity - port->binding->retainedCapacityBytes();
 
             if (request > available) {
+                if (port->byteResources)
+                    admissionFailure = INPUT_BYTE_CAPACITY;
+
                 return std::unexpected(RecordBlockError::CAPACITY_EXCEEDED);
             }
 
@@ -3045,7 +3381,20 @@ std::expected<void, Diagnostic> publishPrepared(const std::shared_ptr<detail::Pu
                 reservedRows.emplace(std::move(*admission));
             }
 
-            input = RecordByteReservation(port->input.state(), request);
+            if (port->byteResources) {
+                const auto reserved = port->input.state()->tryReserve(request);
+
+                if (!reserved) {
+                    admissionFailure = reserved.error() == RecordBlockError::CAPACITY_EXCEEDED ? INPUT_BYTE_CAPACITY
+                                                                                               : INPUT_BYTE_LIMIT;
+
+                    return std::unexpected(reserved.error());
+                }
+
+                input = RecordByteReservation::adopt(port->input.state(), request);
+            } else {
+                input = RecordByteReservation(port->input.state(), request);
+            }
 
             return {};
         };
@@ -3053,6 +3402,9 @@ std::expected<void, Diagnostic> publishPrepared(const std::shared_ptr<detail::Pu
                                                           RecordPayloadResidency::SEPARATE_BINDING);
 
         if (!block) {
+            if (port->byteResources && !admissionFailure && block.error() == RecordBlockError::WOULD_BLOCK)
+                return std::unexpected(Diagnostic{ErrorCode::RESOURCE_LIMIT, "publisher-physical-bytes"});
+
             return std::unexpected(admissionFailure ? *admissionFailure : blockDiagnostic(block.error()));
         }
 
@@ -3065,6 +3417,11 @@ std::expected<void, Diagnostic> publishPrepared(const std::shared_ptr<detail::Pu
             if (port->closed) {
                 return std::unexpected(CLOSED);
             }
+
+            const auto counted = port->committedCount.usedBytes();
+
+            if (rows.size() > port->committedCount.state()->capacity - counted)
+                return std::unexpected(blockDiagnostic(RecordBlockError::SIZE_OVERFLOW));
 
             port->committedCount.state()->used.fetch_add(rows.size(), std::memory_order_relaxed);
             publication->committedRows = RecordByteReservation::adopt(port->committedCount.state(), rows.size());
@@ -3160,7 +3517,7 @@ std::expected<void, Diagnostic> publishEvents(const std::shared_ptr<detail::Publ
 
     std::optional<core::detail::RecordByteReservation> admission;
 
-    if (batch) {
+    if (batch && !port->byteResources) {
         auto rows =
             reservePublicationRows(port, TypedPublicationRows<Event, Convert>{port->binding->schema, events, convert});
 
@@ -3223,10 +3580,18 @@ Publisher::publishStreamRecords(std::span<const PublisherStreamRecordView> recor
         return std::unexpected(Diagnostic{ErrorCode::INVALID_ARGUMENT, "publisher-stream-batch"});
     }
 
-    auto admission = reservePublicationRows(port_, CatalogPublicationRows{records});
+    if (const auto pressure = bytePublicationPressure(port, records.size()))
+        return std::unexpected(*pressure);
 
-    if (!admission) {
-        return std::unexpected(admission.error());
+    std::optional<core::detail::RecordByteReservation> admission;
+
+    if (!port.byteResources) {
+        auto reserved = reservePublicationRows(port_, CatalogPublicationRows{records});
+
+        if (!reserved)
+            return std::unexpected(reserved.error());
+
+        admission.emplace(std::move(*reserved));
     }
 
     for (const auto &row : records) {
@@ -3244,7 +3609,7 @@ Publisher::publishStreamRecords(std::span<const PublisherStreamRecordView> recor
         }
     }
 
-    return publishPrepared(port_, STREAM_FAMILY, CatalogPublicationRows{records}, std::optional(std::move(*admission)));
+    return publishPrepared(port_, STREAM_FAMILY, CatalogPublicationRows{records}, std::move(admission));
 }
 
 std::expected<void, Diagnostic> Publisher::publishRecord(Family family, const core::RecordContext &context,
@@ -3278,6 +3643,9 @@ std::expected<void, Diagnostic> Publisher::publishRecord(Family family, const co
         return std::unexpected(HISTORY_SHAPE);
     }
 
+    if (const auto pressure = bytePublicationPressure(port, 1, history.removalIndex.has_value()))
+        return std::unexpected(*pressure);
+
     const auto &layout = port.binding->schema.records()[static_cast<std::size_t>(*id)];
     const auto storage =
         recordStorage(layout, symbol, fields, port.recordLimits.rowBytes, history.removalIndex.has_value());
@@ -3306,7 +3674,7 @@ std::expected<void, Diagnostic> Publisher::publishRecord(Family family, const co
     metadata.removalTime = history.removalIndex;
     const std::array rows{core::detail::RecordBlockInput{context, symbol, fields, metadata}};
 
-    return publishPrepared(port_, *lane, rows);
+    return publishPrepared(port_, *lane, rows, {}, history.removalIndex.has_value());
 }
 
 PublisherEndpoint::PublisherEndpoint(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {
@@ -3314,8 +3682,24 @@ PublisherEndpoint::PublisherEndpoint(std::unique_ptr<Impl> impl) noexcept : impl
 
 std::expected<std::unique_ptr<PublisherEndpoint>, Diagnostic>
 PublisherEndpoint::create(transport::RuntimeBootstrap &bootstrap, PublisherOptions options) {
-    if (!options.listener.maxConnections || options.listener.maxConnections > MAX_PEERS || !options.pendingQuotes ||
-        options.pendingQuotes > MAX_PENDING_QUOTES) {
+    const auto *resources = byteResourcePolicy(options);
+
+    if (resources) {
+        if (!resources->sourceWorkBytes)
+            return std::unexpected(Diagnostic{ErrorCode::INVALID_ARGUMENT, "publisher-resource-source-work-bytes"});
+
+        if (options.pendingQuotes != PublisherOptions::DEFAULT_PENDING_QUOTES)
+            return std::unexpected(Diagnostic{ErrorCode::INVALID_ARGUMENT, "publisher-resource-pending-quotes"});
+
+        if (options.streamBatchRecords != PublisherOptions::DEFAULT_STREAM_BATCH_RECORDS)
+            return std::unexpected(Diagnostic{ErrorCode::INVALID_ARGUMENT, "publisher-resource-stream-batch-records"});
+
+        if (options.source || (!options.mixed && !options.catalog) || !options.streamBytes)
+            return std::unexpected(Diagnostic{ErrorCode::INVALID_ARGUMENT, "publisher-resource-profile"});
+    }
+
+    if (!options.listener.maxConnections || options.listener.maxConnections > MAX_PEERS ||
+        (!resources && (!options.pendingQuotes || options.pendingQuotes > MAX_PENDING_QUOTES))) {
         return std::unexpected(Diagnostic{ErrorCode::INVALID_ARGUMENT, "publisher-limits"});
     }
 
@@ -3331,7 +3715,7 @@ PublisherEndpoint::create(transport::RuntimeBootstrap &bootstrap, PublisherOptio
 
     if (((options.catalog && !options.source) || options.streamBytes) &&
         (limits.rowBytes == 0 || limits.rowBytes > PublisherRecordLimits::MAX_ROW_BYTES || limits.pendingBytes == 0 ||
-         limits.pendingBytes > PublisherRecordLimits::MAX_PENDING_BYTES))
+         (!resources && limits.pendingBytes > PublisherRecordLimits::MAX_PENDING_BYTES)))
         return std::unexpected(Diagnostic{ErrorCode::INVALID_ARGUMENT, "publisher-record-limits"});
 
     if (const auto &wire = options.streamBytes;
@@ -3408,6 +3792,10 @@ std::uint16_t PublisherEndpoint::port() const noexcept {
 
 Publisher PublisherEndpoint::getPublisher() const noexcept {
     return Publisher(impl_->port);
+}
+
+PublisherEffectiveResourcePolicy PublisherEndpoint::getResourcePolicy() const noexcept {
+    return {impl_->port->resourcePolicy, impl_->port->input.state()->capacity, impl_->port->streamResources};
 }
 
 bool PublisherEndpoint::awaitDemand(std::u16string_view symbol, bool subscribed, Clock::time_point deadline) const {

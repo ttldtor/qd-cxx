@@ -19,7 +19,10 @@ class TapeFileSource {
     protocol::detail::TapeEventBridge bridge_;
     TapePlaybackClock clock_;
     std::array<std::byte, READ_BYTES> bytes_{};
+    std::optional<protocol::TapeFeedResult> framed_; ///< Owns one envelope across decode admission/work yields.
     std::optional<protocol::TapeFeedResult> pending_;
+    std::optional<protocol::LiveEvent> decoded_; ///< Byte profile owns the completed event directly through pacing.
+    std::optional<std::size_t> decodedFrameBytes_;
     std::size_t first_ = 0;
     std::size_t last_ = 0;
     std::size_t readBytes_ = 0;
@@ -44,7 +47,8 @@ class TapeFileSource {
      * @param work Remaining epoch construction credits.
      */
     TapeFileSource(const std::filesystem::path &path, TapeSourceOptions options, const core::LocalSchema &schema,
-                   protocol::LiveLimits limits, core::SubscriptionFamily family, protocol::LiveWork &work);
+                   protocol::LiveLimits limits, core::SubscriptionFamily family, protocol::LiveWork &work,
+                   std::optional<std::size_t> decodedFrameBytes = {});
 
     /** Progress one bounded file read and at most one complete envelope.
      * @param work Remaining source credits for the worker turn.

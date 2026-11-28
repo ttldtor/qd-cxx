@@ -4,6 +4,7 @@
 
 #include "../core/shared_record_payload.hpp"
 #include "qd/mux/queue.hpp"
+#include <utility>
 
 namespace org::ttldtor::qdcxx::mux::detail {
 
@@ -45,6 +46,13 @@ class PublisherStreamBatch {
 
 /** Publisher registration may receive ordinary batches whenever compact range routing is ineligible. */
 struct PublisherStreamConsumer : MuxConsumer {
+    /** Bind optional pure delivery accounting, as for an ordinary private callback consumer.
+     * @param statistics Detached accounting; no operational owner is retained.
+     */
+    explicit PublisherStreamConsumer(std::shared_ptr<core::detail::DeliveryStatisticsState> statistics = {}) noexcept
+        : MuxConsumer(std::move(statistics)) {
+    }
+
     /** Consume the selected ranges outside queue locks under the ordinary callback/PAUSE contract. */
     virtual BatchAction onStreamRanges(PublisherStreamBatch batch) = 0;
 };

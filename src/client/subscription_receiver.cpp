@@ -143,17 +143,41 @@ struct ReceiverPlan {
 };
 
 /** Delegate the existing whole-batch callback boundary without internally dispatching individual records. */
-class SubscriptionReceiver final : public mux::MuxConsumer {
+class SubscriptionReceiver : public mux::MuxConsumer, public mux::detail::QueuePreOffer {
     ReceiverPlan plan_;                              ///< Immutable independently owned prepared routes.
     std::shared_ptr<SubscriptionConsumer> consumer_; ///< Executing application callable's strong lifetime guard.
+    std::shared_ptr<ReceiverPreOffer> preparation_;  ///< Pure prepaid transaction; never owns this receiver.
 
     public:
     /** Adopt a complete candidate, without starting work.
      * @param plan Prepared bounded immutable routes.
      * @param consumer Application callable retained by the adapter.
+     * @param preparation Optional pure prepaid transaction retained with the same plan.
      */
-    SubscriptionReceiver(ReceiverPlan plan, std::shared_ptr<SubscriptionConsumer> consumer)
-        : MuxConsumer(consumer->deliveryStatistics()), plan_(std::move(plan)), consumer_(std::move(consumer)) {
+    SubscriptionReceiver(ReceiverPlan plan, std::shared_ptr<SubscriptionConsumer> consumer,
+                         std::shared_ptr<ReceiverPreOffer> preparation)
+        : MuxConsumer(consumer->deliveryStatistics()), plan_(std::move(plan)), consumer_(std::move(consumer)),
+          preparation_(std::move(preparation)) {
+    }
+
+    /** Prepare with the receiver-owned plan; called only when an adapter was registered.
+     * @param selection Borrowed prospective queue selection.
+     * @param work Explicit remaining owner work.
+     * @return Original pure adapter result.
+     */
+    std::expected<bool, mux::QueueFailure> prepare(const mux::detail::QueuePreOfferSelection &selection,
+                                                   mux::QueueWork &work) override {
+        return preparation_->prepare(plan_, selection, work);
+    }
+
+    /** Forward the borrowed no-fail token. @param token Stack-only queue commit operation. */
+    void commit(mux::detail::QueuePreOfferCommit &token) noexcept override {
+        preparation_->commit(token);
+    }
+
+    /** Release the unarmed candidate through the pure adapter. */
+    void abort() noexcept override {
+        preparation_->abort();
     }
 
     /** @return Adapter-owned plan, borrowed only while this exact queue registration is live. */
@@ -171,6 +195,32 @@ class SubscriptionReceiver final : public mux::MuxConsumer {
         return consumer_->onBatch(view);
     }
 };
+
+/** Generic registrations keep their independent retention allowance while the native receiver is alive. */
+class RetainableReceiver final : public SubscriptionReceiver {
+    std::shared_ptr<core::detail::RecordByteState> retained_;
+
+    public:
+    RetainableReceiver(ReceiverPlan plan, std::shared_ptr<SubscriptionConsumer> consumer,
+                       std::shared_ptr<ReceiverPreOffer> preparation,
+                       std::shared_ptr<core::detail::RecordByteState> retained)
+        : SubscriptionReceiver(std::move(plan), std::move(consumer), std::move(preparation)),
+          retained_(std::move(retained)) {
+    }
+};
+
+std::size_t registrationAdapterBytes(bool retains) {
+    using core::detail::recordControlBytes;
+    ReceiverPlan plan;
+    std::shared_ptr<SubscriptionConsumer> consumer;
+    std::shared_ptr<ReceiverPreOffer> preparation;
+
+    if (retains)
+        return recordControlBytes<RetainableReceiver>(std::move(plan), consumer, preparation,
+                                                      std::shared_ptr<core::detail::RecordByteState>{});
+
+    return recordControlBytes<SubscriptionReceiver>(std::move(plan), consumer, preparation);
+}
 } // namespace detail
 
 SubscriptionBatch::SubscriptionBatch(const mux::BorrowedMuxBatch &batch, const detail::ReceiverPlan &plan) noexcept
@@ -698,16 +748,10 @@ std::size_t SubscriptionBatch::eventCount() const noexcept {
 }
 
 std::expected<SubscriptionProjectionGroup, ReceiverProjectionFailure>
-SubscriptionBatch::projectAll(std::size_t index, ReceiverProjectionWork &work) const {
+detail::projectReceiverRecord(const ReceiverPlan &plan, const mux::MuxRecordView &record,
+                              ReceiverProjectionWork &work) {
     try {
         debit(work.visits, 1);
-        const auto input = records();
-
-        if (index >= input.size()) {
-            return std::unexpected(ReceiverProjectionFailure{ReceiverError::INVALID_INPUT});
-        }
-
-        const auto &record = input[index];
         const auto mask = record.projections.mask;
         constexpr auto UNITARY_MASK = events::detail::DERIVED_UNITARY_PAIR;
 
@@ -718,7 +762,7 @@ SubscriptionBatch::projectAll(std::size_t index, ReceiverProjectionWork &work) c
 
         const detail::ReceiverRoute *native = nullptr, *derived = nullptr;
 
-        for (const auto &route : plan_->routes) {
+        for (const auto &route : plan.routes) {
             debit(work.visits, 1);
 
             if (!route.context.matches(record.context)) {
@@ -815,6 +859,23 @@ SubscriptionBatch::projectAll(std::size_t index, ReceiverProjectionWork &work) c
     }
 }
 
+std::expected<SubscriptionProjectionGroup, ReceiverProjectionFailure>
+SubscriptionBatch::projectAll(std::size_t index, ReceiverProjectionWork &work) const {
+    const auto input = records();
+
+    if (index >= input.size()) {
+        try {
+            debit(work.visits, 1);
+        } catch (ReceiverError error) {
+            return std::unexpected(ReceiverProjectionFailure{error});
+        }
+
+        return std::unexpected(ReceiverProjectionFailure{ReceiverError::INVALID_INPUT});
+    }
+
+    return detail::projectReceiverRecord(*plan_, input[index], work);
+}
+
 std::expected<SubscriptionProjection, ReceiverProjectionFailure>
 SubscriptionBatch::project(std::size_t index, ReceiverProjectionWork &work) const {
     try {
@@ -864,7 +925,11 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
     core::SubscriptionSelectorPolicy policy, std::span<const PreparedSubscriptionBinding> bindings,
     const std::shared_ptr<SubscriptionConsumer> &consumer, ReceiverLimits receiverLimits,
     mux::ClientLimits clientLimits, ReceiverWork &receiverWork, mux::QueueWork &queueWork,
-    const ReceiverPlan **observationPlan) {
+    const ReceiverPlan **observationPlan, const std::shared_ptr<ReceiverPreOffer> &preparation,
+    ReceiverGrantOpen *admission) {
+    if (admission)
+        admission->failure.reset();
+
     if (observationPlan)
         *observationPlan = nullptr;
 
@@ -1237,8 +1302,32 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
         }
 
         bindingIndex.reset();
-        auto adapter = std::make_shared<detail::SubscriptionReceiver>(std::move(plan), consumer);
-        auto handle = queue.open(clientLimits, adapter, queueWork);
+        std::shared_ptr<detail::SubscriptionReceiver> adapter;
+
+        if (!admission) {
+            adapter = std::make_shared<detail::SubscriptionReceiver>(std::move(plan), consumer, preparation);
+        } else {
+            const auto &grants = admission->grants;
+
+            if (!grants.callback)
+                return std::unexpected(ReceiverFailure{ReceiverError::INVALID_INPUT, {}});
+
+            try {
+                if (grants.retained)
+                    adapter = admission->allocate<detail::RetainableReceiver>(std::move(plan), consumer, preparation,
+                                                                              grants.retained);
+                else
+                    adapter = admission->allocate<detail::SubscriptionReceiver>(std::move(plan), consumer, preparation);
+            } catch (core::detail::RecordBlockError error) {
+                admission->failure = error;
+
+                return std::unexpected(ReceiverFailure{ReceiverError::RESOURCE_LIMIT, {}});
+            }
+        }
+
+        const std::shared_ptr<mux::detail::QueuePreOffer> queuePreparation = preparation ? adapter : nullptr;
+        auto handle =
+            mux::detail::QueueScheduleAccess::openPrepared(queue, clientLimits, adapter, queuePreparation, queueWork);
 
         if (!handle)
             return std::unexpected(ReceiverFailure{handle.error(), {}});

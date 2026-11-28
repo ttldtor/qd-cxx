@@ -14,6 +14,10 @@
 #include <span>
 #include <thread>
 
+namespace org::ttldtor::qdcxx::client::detail {
+struct ReceiverGrantOpen;
+}
+
 namespace org::ttldtor::qdcxx::transport::detail {
 
 /** Borrowed desired replacement for the corresponding TICKER, STREAM or HISTORY slot. */
@@ -357,7 +361,8 @@ class RecoveryCore {
         core::SubscriptionFamily family, std::span<const client::PreparedSubscriptionBinding> bindings,
         const std::shared_ptr<client::SubscriptionConsumer> &consumer, client::ReceiverLimits receiverLimits,
         mux::ClientLimits clientLimits, client::ReceiverWork &receiverWork, mux::QueueWork &queueWork,
-        const client::detail::ReceiverPlan **observationPlan = nullptr);
+        const client::detail::ReceiverPlan **observationPlan = nullptr,
+        client::detail::ReceiverGrantOpen *admission = nullptr);
     /** Publish a logical desired revision across its adopted receivers before the next recovery poll. */
     [[nodiscard]] std::expected<void, mux::QueueFailure> replaceDesired(const std::array<RecoveryDesiredLane, 3> &lanes,
                                                                         std::size_t selectors, std::uint64_t revision,

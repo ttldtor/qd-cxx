@@ -255,4 +255,9 @@ bindPmrRecord(const PmrWireRecordDescription &description, const core::LocalSche
                                                       DataEventPolicy policy, std::pmr::memory_resource &resource,
                                                       bool growRecords);
 
+/** Decode a fixed-schema tape binding directly into the supplied event arena. */
+[[nodiscard]] PmrStreamDataResult decodePmrStreamData(std::span<const std::byte> payload,
+                                                      const StreamDataContext &context, StreamDataLimits limits,
+                                                      DataEventPolicy policy, std::pmr::memory_resource &resource);
+
 } // namespace org::ttldtor::qdcxx::protocol::detail

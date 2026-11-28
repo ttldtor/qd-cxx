@@ -175,6 +175,18 @@ class TapeReader {
      * @param result Owns the frame and receives completed data.
      */
     void dispatch(TapeFeedResult &result);
+    /** Accept input once and transfer at most one complete envelope before any payload dispatch.
+     * The fixed-schema source holds this owning result when decode admission must wait.
+     */
+    [[nodiscard]] TapeFeedResult frame(std::span<const std::byte> input);
+    /** Dispatch an already framed envelope once, preserving the public feed diagnostic and prefix contract. */
+    void dispatchFramed(TapeFeedResult &result);
+    /** Per-frame decode allowances remaining after all committed file totals. */
+    [[nodiscard]] StreamDataLimits dataBudget() const;
+    /** Commit one decode's complete inspection and emitted-storage totals. */
+    void commitData(const StreamDataResult &decoded, std::size_t emitted, std::size_t values, std::size_t symbols);
+    /** Map the ordinary decoder's exact diagnostic into the current tape frame. */
+    void dataStatus(const StreamDataResult &decoded);
     /** Prepare and publish one complete discovery batch; failure retains the old snapshot.
      * @param incoming Owned parsed batch, moved only after bounded admission.
      */

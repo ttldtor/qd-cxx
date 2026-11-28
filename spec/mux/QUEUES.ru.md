@@ -13,9 +13,11 @@
 
 | Factory | Настоящий источник и маршрутизация |
 | --- | --- |
-| `createStream` | Один union [StreamCollector](../subscriptions/STREAM-COLLECTOR.ru.md); ограниченный source chunk атомарно публикуется всем здоровым выбранным клиентам |
+| `createStream` | Один union [StreamCollector](../subscriptions/STREAM-COLLECTOR.ru.md); legacy count policy атомарно публикует ограниченный source chunk всем здоровым выбранным клиентам; byte policy публикует независимый помещающийся префикс каждого выбранного клиента |
 | `createTicker` | Один общий [TickerCollector](../subscriptions/TICKER-COLLECTOR.ru.md) с настоящим независимым source view каждого клиента |
 | `createHistory` | Один общий [HistoryCollector](../subscriptions/HISTORY-COLLECTOR.ru.md) с настоящим независимым source view каждого клиента |
+
+Допуск целого source event остаётся атомарным при обеих политиках. Публикация клиентов byte policy фиксирует независимые префиксы без молчаливого пропуска выбранных строк; последующий отказ одного клиента не отменяет уже зафиксированный префикс другого.
 
 Очередь повторно использует cache/snapshot/transaction semantics collectors, не создаёт копий их
 алгоритмов и не интерпретирует business values. Detached records сохраняют точные context, symbol,
@@ -463,3 +465,100 @@ callbacks начинаются только для таких проекций, 
 Обычный `progress()` не меняется. Retained values/epochs и их исходные квоты остаются
 действительными. Явный final drain после паузы сохраняет тот же origin gate,
 чтобы close не включал ранее запрещённый live FIFO заново.
+
+## Явный байтовый профиль STREAM
+
+Замыкающий optional `QueueLimits::resourcePolicy = QueueByteResourcePolicy{routeWorkBytes,
+cleanupWorkBytes}` выбирает байтовый STREAM с соответствующим байтовым collector. Оба кванта работы
+положительны. Первый целый элемент может превысить мягкий квант, но не жёсткую ёмкость или caller work.
+Профиль не переносит TICKER/HISTORY и не меняет поведение при отсутствии options. Заменённые aggregate
+поля `sourceRecords`, `routeRecords`, `batchRecords`, `cleanupRecords`, `dataItems`, `batchOwners` и поля
+клиента `dataItems`, `batchOwners`, `batchRecords` должны быть нулевыми. Конфликт содержит именованный
+`QueueResourceSetting`. Ограничения полей/text/arena и command/result сохраняют прежний смысл.
+Существующее положительное `batchRecordBytes` задаёт окно байтов записей callback; второго такого
+параметра не добавляется.
+
+До activation регистрация резервирует полные `metadataBytes`. Fixed/control включают Client, port,
+pure budget, contexts/mappings, команды, результаты и их control allocations. Остаток оплачивает
+полные парные массивы record links, projection/selection и STREAM ranges; настоящие размеры элементов
+определяют `queueSlots`. `resources(client)` отдельно показывает configured metadata, fixed/control,
+остаток для data и фактические data arrays. Каждый массив не расходует весь metadata budget повторно.
+Независимые `recordBytes` и `batchBytes` оплачивают immutable records/payload leases и composite
+control/view/root/range requests, включая detached retention; это не повторное обещание одного backing.
+`capacity()` отдельно показывает source fixed/metadata/staged. Границы queue и desired/session scopes
+сохраняются.
+
+Целый event атомарно принимается существующим source collector. Для одного подготовленного offer
+хранятся оплаченные курсоры регистраций. Каждый клиент публикует свой помещающийся FIFO-префикс;
+маленькая очередь другого клиента не выбирает source/service quantum здорового. Packed logical rows
+занимают одну физическую range link, копии — реальные per-row links. Условное sharing полного owner
+учитывает его binding и cold accounting metadata. Если удержание большого owner отвергло бы помещающийся
+выбранный фрагмент, используется копирование выбранных строк. Повторного decode нет.
+Уже оплаченный lease той же регистрации удерживается сильной ссылкой через preflight и построение
+кандидата. Его backing не списывается повторно: должны поместиться дополнительные run/row/root metadata.
+Отказ холодной верхней оценки сам по себе не доказывает hard pressure, если это представление доступно.
+
+Байтовый профиль индексирует живые accounting owners по immutable backing identity внутри каждого queue
+ledger. Общая weak-подсказка backing — только ускорение поиска: передача backing другому Mux не скрывает
+owner, по-прежнему оплаченный этим ledger. Индекс удерживает только weak identity и pure accounting.
+Последнее освобождение owner удаляет регистрацию до освобождения backing; allocation, deallocation
+индекса и последнее освобождение owner выполняются вне index mutex. Фактические пустые структуры индекса
+и каждый value node входят соответственно в fixed и record-byte области.
+
+Однородный packed-префикс один раз закрепляет каждую последовательную группу backing, затем строит
+один run точного размера. Планирование линейно по строкам и полям, с логарифмическим поиском indexed owner
+для группы и работой инициализации/освобождения configured client cache для каждого cold backing.
+Пробные префиксы не строятся повторно с уменьшением размера. Работа для cold cache slots, подготовки
+node, отката и освобождения оплачивается до allocation; отказ WORK сохраняет неопубликованный префикс
+и уже committed клиентские курсоры.
+
+Queued SDK-префикс, который может освободить активный callback, уступает ход callback-фазе только
+для своего курсора. Настоящая PAUSE или внешнее удержание жёсткого ресурса сохраняют прежний изолированный
+overflow. `progressWithoutCallbacks()` остаётся явным запретом callbacks. Выбор callback учитывает
+настоящую composite geometry views и roots/ranges; больший мягкий квант не требует oversized composite.
+Отказ allocation/work откатывает текущий неопубликованный префикс, сохраняя более ранние commits клиентов.
+
+Минимум завершённых курсоров используется только для освобождения source, а не размера обслуживания.
+Частичный ACK сохраняет хвост, включая withdrawn cells; исключение всех участников потребляет остаток
+без выдуманной доставки клиентам. При исчерпании ACK work повторяется потребление, а не уже выполненная
+доставка. Source и клиентские delivery/discard counters раздельны. Полный source event credit сохраняется
+до последней source-строки или оплаченного discard независимо от освобождения callbacks.
+
+ABORT сразу запрещает callbacks клиента и исключает его курсор. Cleanup/control продолжаются, но общий
+desired clear и оба пути синхронизации ждут активный borrowed offer, не выставляя healthy peers sync gate
+заранее. Terminal публикуется после настоящего удаления. GRACEFUL охватывает весь конечный admitted source,
+а не текущий service-префикс. Global reset/ABORT оплачивает source/transient disposal до инвалидирования
+offer. Detached values сохраняют исходное поколение; повторно используемый slot не наследует старый курсор.
+Эти правила продолжения действуют только в явном байтовом профиле; прежний count profile сохраняет
+атомарное действие маршрутизации всех клиентов.
+
+## Внутренняя подготовка до предложения callback
+
+Приватный адаптер получателя с явной регистрацией может подготовить выбранный кандидат до
+необратимого потребления FIFO. Заимствование содержит точные маски проекций и метаданные обычных
+записей либо компактные STREAM-диапазоны; удержание generic-данных через него недоступно. Цена
+охватывает полный транзитивный граф владельцев, включая все backing частично выбранного общего
+run, а также control/массивы batch. Общие владельцы учитываются один раз. Prospective pins оплачены
+существующими grants очереди; адаптер generic-удержания до commit оплачивает отдельный escrow.
+Адаптер только typed-проекций такого контракта generic-удержания не предоставляет.
+
+Временная занятость callback/retention и отказ по затраченной работе сохраняют логическое владение
+FIFO, оставшиеся маски проекций, счётчики callback и in-flight. Неактивированная подготовка
+отменяется без подтверждения доставки и без постановки задачи host executor. После подготовки
+адаптер повторно проверяет fences epoch, desired, listener и close под SDK-блокировками в порядке
+endpoint-before-subscription. Стековый одноразовый no-fail token переносит выбранный префикс FIFO,
+обновляет in-flight и позволяет адаптеру активировать ровно одно завершение до снятия блокировок.
+Любой отказ fence предшествует потреблению. Пользовательский callback и host post выполняются после
+снятия блокировок с прежними правилами postcommit cancellation и after-return. Source ACK остаётся
+отдельным подтверждением уже поставленных в очередь исходных строк.
+
+Без установленного адаптера сохраняется прежний dispatch. Этот приватный механизм не подтверждает
+и не включает byte-policy обычного Feed endpoint: явный unsupported guard остаётся до отдельных
+проверок выделений выходных данных и интеграции адаптера.
+
+Цена графа до предложения callback следует физическому владению выделениями. Обычные shared-строки
+не имеют отдельного payload arena request, даже если прежний логический `arenaSize` ненулевой.
+Запись внутри общего slab удерживает полную capacity и control slab, включая выравнивание и срезы
+control других строк; это физическое хранилище учитывается один раз среди выбранных корней.
+Независимые record control/arena и отдельные shared payload leases добавляются только при реальном
+владении. Прежние значения row admission и callback-window reservations остаются отдельными.

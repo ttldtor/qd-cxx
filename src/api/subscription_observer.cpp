@@ -158,11 +158,28 @@ void publishContinuation(const std::shared_ptr<SubscriptionChangeDomain> &target
 /** @param port Protected owner. @param symbols Complete candidate. @param revision Checked next accepted identity.
  * @return Fully owned immutable backing; no callback, native state or caller view is retained.
  */
-std::shared_ptr<SubscriptionChangeFrame> frameFor(const SubscriptionPort &port,
-                                                  const std::vector<SubscriptionSelector> &symbols,
-                                                  std::uint64_t revision, std::optional<std::int64_t> fromTime) {
-    auto frame = std::make_shared<SubscriptionChangeFrame>();
-    frame->snapshot = {revision, symbols, port.eventTypes, fromTime};
+std::shared_ptr<SubscriptionChangeFrame> frameFor(const SubscriptionPort &port, const DesiredSelectors &symbols,
+                                                  std::uint64_t revision, std::optional<std::int64_t> fromTime,
+                                                  std::size_t added, std::size_t removed, DesiredCredit &credit) {
+    auto frame = credit.control<SubscriptionChangeFrame>();
+    frame->ownBytes = desiredObserverBytes(symbols.size(), added, removed, port.eventTypes.size());
+    frame->backing = credit.backing(frame->ownBytes - core::detail::recordControlBytes<SubscriptionChangeFrame>());
+    frame->snapshot.revision = revision;
+    frame->snapshot.fromTime = fromTime;
+    frame->snapshot.eventTypes = port.eventTypes;
+    frame->snapshot.symbols.reserve(symbols.size());
+    frame->added.reserve(added);
+    frame->removed.reserve(removed);
+
+    for (const auto &value : symbols)
+        frame->snapshot.symbols.push_back(SelectorStorageAccess::share(value));
+
+    if (symbols.bank)
+        frame->currentText = symbols.bank->text;
+
+    if (removed && port.symbols.bank)
+        frame->removedText = port.symbols.bank->text;
+
     frame->barrier = callbackBarrier();
 
     return frame;
@@ -421,7 +438,7 @@ SubscriptionChangeLease::~SubscriptionChangeLease() {
 }
 
 SubscriptionSnapshot subscriptionSnapshotLocked(const SubscriptionPort &port) {
-    return {port.revision, port.symbols, port.eventTypes, port.fromTime};
+    return {port.revision, {port.symbols.begin(), port.symbols.end()}, port.eventTypes, port.fromTime};
 }
 
 void initializeSubscriptionObservers(const std::shared_ptr<SubscriptionPort> &port, const RuntimeOptions &limits) {
@@ -455,33 +472,46 @@ void initializeSubscriptionObservers(const std::shared_ptr<SubscriptionPort> &po
     *slot = port;
 }
 
-void prepareSubscriptionChangeLocked(SubscriptionPort &port, const std::vector<SubscriptionSelector> &symbols,
-                                     std::uint64_t revision) {
-    prepareSubscriptionRangeChangeLocked(port, symbols, revision, port.fromTime);
-}
+std::size_t unavoidableDesiredBytes(const SubscriptionPort &port) {
+    auto bytes = port.symbols.bytes();
 
-void prepareSubscriptionRangeChangeLocked(SubscriptionPort &port, const std::vector<SubscriptionSelector> &symbols,
-                                          std::uint64_t revision, std::optional<std::int64_t> fromTime) {
-    auto &observers = port.observers;
+    if (const auto &latest = port.observers.latest) {
+        bytes = desiredSum(bytes, latest->ownBytes);
+        const auto current = port.symbols.bank ? port.symbols.bank->text.get() : nullptr;
 
-    if (!observers.listeners || observers.listeners->empty()) {
-        return;
+        if (latest->currentText && latest->currentText.get() != current)
+            bytes = desiredSum(bytes, latest->currentText->bytes());
+
+        if (latest->removedText && latest->removedText.get() != current && latest->removedText != latest->currentText)
+            bytes = desiredSum(bytes, latest->removedText->bytes());
     }
 
-    auto frame = frameFor(port, symbols, revision, fromTime);
+    return bytes;
+}
+
+std::size_t desiredObserverBytes(std::size_t current, std::size_t added, std::size_t removed, std::size_t eventTypes) {
+    const auto descriptors = desiredArrayBytes<SubscriptionSelector>(desiredSum(current, desiredSum(added, removed)));
+
+    return desiredSum(core::detail::recordControlBytes<SubscriptionChangeFrame>(),
+                      desiredSum(descriptors, desiredArrayBytes<EventType>(eventTypes)));
+}
+
+void prepareSubscriptionRangeChangeLocked(SubscriptionPort &port, const DesiredSelectors &symbols,
+                                          std::uint64_t revision, std::optional<std::int64_t> fromTime,
+                                          std::size_t added, std::size_t removed, DesiredCredit &credit) {
+    auto &observers = port.observers;
+    auto frame = frameFor(port, symbols, revision, fromTime, added, removed, credit);
 
     for (const auto &old : port.symbols) {
-        if (std::ranges::find(symbols, old) == symbols.end()) {
-            frame->removed.push_back(old);
-        }
+        if (!findDesired(symbols, DesiredInput::from(old)))
+            frame->removed.push_back(SelectorStorageAccess::share(old));
     }
 
     for (const auto &current : symbols) {
-        const auto old = std::ranges::find(port.symbols, current);
+        const auto *old = findDesired(port.symbols, DesiredInput::from(current));
 
-        if (old == port.symbols.end() || !current.sameDemand(*old)) {
-            frame->added.push_back(current);
-        }
+        if (!old || !current.sameDemand(*old))
+            frame->added.push_back(SelectorStorageAccess::share(current));
     }
 
     const auto phases = static_cast<std::size_t>(!frame->removed.empty()) + !frame->added.empty();
@@ -536,8 +566,13 @@ std::uint64_t addSubscriptionObserver(const std::shared_ptr<SubscriptionPort> &p
             checkContinuation(port->changes);
         }
 
-        auto frame = frameFor(*port, port->symbols, port->revision, port->fromTime);
-        frame->added = port->symbols;
+        const auto bytes = desiredObserverBytes(port->symbols.size(), port->symbols.size(), 0, port->eventTypes.size());
+        DesiredCredit credit(port->desiredBytes, unavoidableDesiredBytes(*port), bytes);
+        auto frame = frameFor(*port, port->symbols, port->revision, port->fromTime, port->symbols.size(), 0, credit);
+
+        for (const auto &value : port->symbols)
+            frame->added.push_back(SelectorStorageAccess::share(value));
+
         auto candidate = std::make_shared<ListenerSnapshot>(*observers.listeners);
         auto target = std::make_shared<ListenerSnapshot>();
         candidate->reserve(ledger->maximum);

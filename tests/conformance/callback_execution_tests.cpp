@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: BSL-1.0
 // CTest runner: finite owned host policies and actual production pool/observer paths; no host thread pool.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#ifdef _WIN32
+// Keep the public API compatible with applications that include Windows first.
+#    include <Windows.h>
+#endif
+
+#include "../../src/client/subscription_receiver_observation.hpp"
 #include "../core/delivery_statistics.hpp"
 #include "callback_execution.hpp"
 #include "connect_peer.hpp"
@@ -9,6 +15,7 @@
 #include "history_observation.hpp"
 #include "history_order_input.hpp"
 #include "qd/api/statistics.hpp"
+#include "receiving_profile.hpp"
 #include "subscription_observer.hpp"
 #include <atomic>
 #include <barrier>
@@ -18,6 +25,11 @@
 #include <functional>
 #include <optional>
 #include <thread>
+
+#ifdef _WIN32
+/** A Win32 calling convention must remain usable after all public SDK headers. */
+using WindowsCallback = void(CALLBACK *)();
+#endif
 
 namespace qd = org::ttldtor::qdcxx;
 namespace api = qd::api;
@@ -54,6 +66,7 @@ struct Invocation final : detail::CallbackInvocation {
     Observation &observed;
     std::function<void()> function;
     std::function<void()> retirement;
+    std::function<void()> destruction;
 
     Invocation(std::shared_ptr<Policy> policy, Observation &observed, std::function<void()> function,
                std::function<void()> retirement)
@@ -62,6 +75,11 @@ struct Invocation final : detail::CallbackInvocation {
     }
 
     void prepare() override {
+    }
+
+    ~Invocation() override {
+        if (destruction)
+            destruction();
     }
 
     api::CallbackPostResult post(api::CallbackTask task) override {
@@ -171,6 +189,420 @@ std::vector<qd::core::FieldValue> quoteFields(const qd::core::LocalSchema &schem
 }
 
 } // namespace
+
+TEST_CASE("typed registration shares one MIXED grant and releases the registry reference at actual retirement") {
+    auto options = runtimeOptions();
+    options.maximumEndpoints = 1;
+    options.maximumSubscriptionsPerEndpoint = 2;
+    options.maximumRetainedBytes = 4096;
+    auto bootstrap = qd::transport::RuntimeBootstrap::create();
+    REQUIRE(bootstrap);
+    detail::RuntimeImpl runtime(std::move(*bootstrap), options);
+    auto endpoint = std::make_shared<detail::EndpointPort>();
+    endpoint->owner = runtime.control->owner;
+    endpoint->control = runtime.control;
+    endpoint->limits = options;
+    endpoint->stateChanges.resize(options.maximumPendingStateChangesPerEndpoint);
+    endpoint->stateListeners.ledger = std::make_shared<detail::ListenerLedger>();
+    auto closed = std::make_shared<detail::SubscriptionPort>();
+    closed->owner = runtime.control->owner;
+    closed->control = runtime.control;
+    closed->endpoint = endpoint;
+    closed->listenerLedger = std::make_shared<detail::ListenerLedger>();
+    closed->stateListeners.ledger = std::make_shared<detail::ListenerLedger>();
+    closed->statistics = std::make_shared<qd::core::detail::DeliveryStatisticsState>();
+    detail::initializeSubscriptionObservers(closed, options);
+    const auto selection = detail::EventSelection::ALL;
+    const auto one = detail::typedRegistrationBytes(selection, false, false);
+    const auto three = detail::typedRegistrationBytes(selection, true, false);
+    REQUIRE(three == 3 * one);
+    CHECK(detail::typedRegistrationBytes(selection, true, true) == one);
+    MESSAGE("MIXED fixed typed consumer and receiver bytes ", three, "; single lane ", one);
+    api::ReceivingConsumerBytes limits{};
+    limits.callbackBytes = three - 1;
+    try {
+        static_cast<void>(detail::grantTypedRegistration(*runtime.control, limits, selection, true, false));
+        FAIL("initial impossible MIXED generation admitted");
+    } catch (const api::Error &error) {
+        REQUIRE(error.diagnostic().receivingResource);
+        CHECK(error.diagnostic().receivingResource->domain == api::ReceivingResourceDomain::CALLBACK_DELIVERY);
+        CHECK(error.diagnostic().receivingResource->cause == api::ReceivingResourceCause::OVERSIZED);
+    }
+    CHECK(runtime.control->callbackBytes->used.load() == 0);
+    limits.callbackBytes = three;
+    closed->receivingGrants = detail::grantTypedRegistration(*runtime.control, limits, selection, true, false);
+    CHECK_FALSE(closed->receivingGrants.retained);
+    SUBCASE("native lanes and inactive retirement keep only actual owners") {
+        const auto whole = runtime.control->callbackBytes->used.load();
+        REQUIRE(whole > three);
+        {
+            const auto profile = detail::prepareReceivingProfile(options, {}, "127.0.0.1", 12345, true);
+            auto queueWork = profile.queueWork;
+            auto queue = detail::createReceivingQueue(profile, queueWork);
+            REQUIRE(queue);
+            const auto &plan = detail::receivingEventPlan(profile, detail::EventSelection::QUOTE);
+            auto receiverWork = plan.work;
+            std::array<qd::client::PreparedSubscriptionBinding, detail::MAXIMUM_RECEIVING_BINDINGS> bindings{};
+            REQUIRE(detail::copyReceivingBindings(profile, plan, bindings, receiverWork));
+            auto native = detail::makeTypedRegistrationConsumer(closed, plan.projectionWork, profile.family);
+            const qd::client::detail::ReceiverPlan *observation = nullptr;
+            qd::client::detail::ReceiverGrantOpen admission{closed->receivingGrants};
+            queueWork = profile.queueWork;
+            auto handle = qd::client::detail::openObservedSubscriptionReceiver(
+                *queue, profile.schema, profile.family, profile.recoveryOptions.selectors,
+                std::span(bindings).first(plan.bindingCount), native, plan.limits, profile.clientLimits, receiverWork,
+                queueWork, &observation, {}, &admission);
+            REQUIRE(handle);
+            REQUIRE(observation);
+            CHECK(closed->receivingGrants.callback->used.load() == one);
+            native.reset();
+            CHECK(closed->receivingGrants.callback->used.load() == one);
+        }
+        CHECK(closed->receivingGrants.callback->used.load() == 0);
+        auto oldPacket = detail::reserveCallbackPacket(closed->receivingGrants.callback, 1);
+        REQUIRE(oldPacket);
+        endpoint->subscriptions.push_back(closed);
+        runtime.control->endpoints[0] = endpoint;
+        REQUIRE(runtime.retireInactive(endpoint));
+        CHECK(closed->retired.load());
+        CHECK_FALSE(closed->receivingGrants.callback);
+        CHECK(runtime.control->callbackBytes->used.load() == whole);
+        auto replacement = detail::grantTypedRegistration(*runtime.control, limits, selection, true, false);
+        CHECK(runtime.control->callbackBytes->used.load() == 2 * whole);
+        std::jthread release([packet = std::move(*oldPacket)] {
+        });
+        release.join();
+        CHECK(runtime.control->callbackBytes->used.load() == whole);
+        replacement = {};
+        CHECK(runtime.control->callbackBytes->used.load() == 0);
+        CHECK(runtime.control->retainedBytes->used.load() == 0);
+    }
+
+    SUBCASE("two owner turns defer an occupied native open until a packet releases its bytes") {
+        auto schema = quoteSchema();
+        const std::array symbols{std::u16string{u"IBM"}};
+        const std::array rows{qd::connect_tests::Record{u"IBM", quoteFields(schema)}};
+        qd::connect_tests::Peer peer(schema, rows, symbols);
+        REQUIRE(peer.port() != 0);
+        endpoint->options = endpointOptions();
+        endpoint->host = "127.0.0.1";
+        endpoint->port = peer.port();
+        endpoint->connectionRevision = 1;
+        endpoint->connectRequested = endpoint->connectionIntent = true;
+        endpoint->subscriptions.resize(options.maximumSubscriptionsPerEndpoint);
+        endpoint->subscriptions.front() = closed;
+        closed->eventSelection = detail::EventSelection::QUOTE;
+        closed->eventDelivery = detail::EventDelivery::QUOTE;
+        closed->eventTypes = {api::EventType::QUOTE};
+        closed->listeners = std::make_shared<const detail::ListenerSnapshot>();
+        runtime.control->endpoints.front() = endpoint;
+        auto child = closed->receivingGrants.callback;
+        const auto reserved = child->capacity - one + 1;
+        auto held = detail::reserveCallbackPacket(child, reserved);
+        REQUIRE(held);
+        {
+            std::lock_guard gate(runtime.control->mutex);
+            runtime.startWorker();
+        }
+        REQUIRE(eventually([&] {
+            return child->peak.load() > reserved;
+        }));
+
+        // Each completed request was consumed at the start of a distinct outer worker turn.
+        for (unsigned turn = 0; turn != 2; ++turn) {
+            auto read = std::make_shared<detail::LatestEventRead>(api::EventType::QUOTE, u"IBM", false, 1);
+            {
+                std::lock_guard lock(endpoint->mutex);
+                endpoint->latestRead = read;
+            }
+            {
+                std::unique_lock lock(read->mutex);
+                REQUIRE(read->condition.wait_for(lock, 5s, [&] {
+                    return read->completed;
+                }));
+            }
+            std::lock_guard lock(closed->mutex);
+            CHECK(closed->state == api::SubscriptionState::CONFIGURED);
+            CHECK(closed->diagnostic.code == api::ErrorCode::NONE);
+            CHECK_FALSE(closed->closeRequested.load());
+        }
+
+        held.value() = {};
+        REQUIRE(eventually([&] {
+            std::lock_guard lock(closed->mutex);
+
+            return closed->state == api::SubscriptionState::ACTIVE;
+        }));
+        CHECK(child->used.load() == one);
+        runtime.shutdown();
+        CHECK(closed->retired.load());
+        CHECK(child->used.load() == 0);
+        child.reset();
+        CHECK(runtime.control->callbackBytes->used.load() == 0);
+    }
+}
+
+TEST_CASE("first executor distinguishes permanent target grants from foreign occupied callback bytes") {
+    using Pool = detail::CallbackSlotPool;
+    api::ReceivingConsumerBytes limits{};
+    limits.callbackBytes = detail::typedRegistrationBytes(detail::EventSelection::QUOTE, false, false);
+    auto parent = std::make_shared<detail::RuntimeCallbackBytes>(1024 * 1024, 2, 2);
+    auto pool = Pool::create(parent);
+    const auto fixed = parent->used.load();
+    pool.reset();
+    auto measured = detail::grantCallbackBytes(parent, limits.callbackBytes);
+    REQUIRE(measured);
+    const auto grant = parent->used.load();
+    measured->reset();
+    const auto install = [](detail::RuntimeControl &control, std::span<detail::SubscriptionPort *const> ports) {
+        detail::applyCallbackPolicies(control, ports, true, true);
+    };
+    const auto expectRefusal = [](auto &&action, api::ReceivingResourceCause expected) {
+        try {
+            action();
+            FAIL_CHECK("admission succeeded unexpectedly");
+        } catch (const api::Error &error) {
+            const auto diagnostic = error.diagnostic();
+            REQUIRE(diagnostic.receivingResource);
+            CHECK(diagnostic.receivingResource->domain == api::ReceivingResourceDomain::CALLBACK_DELIVERY);
+            CHECK(diagnostic.receivingResource->cause == expected);
+        }
+    };
+    const auto generation = [&](detail::RuntimeControl &control) {
+        return detail::grantTypedRegistration(control, limits, detail::EventSelection::QUOTE, false, false);
+    };
+
+    for (const bool fixedFirst : {false, true}) {
+        for (const bool exact : {false, true}) {
+            CAPTURE(fixedFirst);
+            CAPTURE(exact);
+            detail::RuntimeControl control;
+            control.callbackBytes =
+                std::make_shared<detail::RuntimeCallbackBytes>(fixed + grant - (exact ? 0 : 1), 2, 2);
+            detail::SubscriptionPort port;
+            detail::SubscriptionPort *target[]{&port};
+
+            if (fixedFirst) {
+                install(control, {});
+                CHECK(control.callbackBytes->used.load() == fixed);
+
+                if (!exact) {
+                    expectRefusal(
+                        [&] {
+                            static_cast<void>(generation(control));
+                        },
+                        api::ReceivingResourceCause::OVERSIZED);
+                    CHECK(control.callbackBytes->used.load() == fixed);
+                    continue;
+                }
+            }
+
+            port.receivingGrants = generation(control);
+
+            if (!exact) {
+                expectRefusal(
+                    [&] {
+                        install(control, target);
+                    },
+                    api::ReceivingResourceCause::OVERSIZED);
+                CHECK_FALSE(port.callbackPool);
+                CHECK_FALSE(control.callbackPool);
+                CHECK(control.callbackBytes->used.load() == grant);
+                continue;
+            }
+
+            install(control, target);
+            REQUIRE(port.callbackPool);
+            CHECK(port.callbackPool->reserved(port.callbackSlot));
+            CHECK(control.callbackBytes->used.load() == fixed + grant);
+        }
+    }
+
+    detail::RuntimeControl control;
+    control.callbackBytes = std::make_shared<detail::RuntimeCallbackBytes>(fixed + 2 * grant - 1, 2, 2);
+    detail::SubscriptionPort target, other;
+    target.receivingGrants = generation(control);
+    other.receivingGrants = generation(control);
+    std::array<detail::SubscriptionPort *, 2> both{&target, &other};
+    expectRefusal(
+        [&] {
+            install(control, both);
+        },
+        api::ReceivingResourceCause::OVERSIZED);
+    expectRefusal(
+        [&] {
+            install(control, std::span(both).first(1));
+        },
+        api::ReceivingResourceCause::OCCUPIED);
+    CHECK_FALSE(target.callbackPool);
+    CHECK_FALSE(other.callbackPool);
+    CHECK_FALSE(control.callbackPool);
+    CHECK(control.callbackBytes->used.load() == 2 * grant);
+    other.receivingGrants = {};
+    install(control, std::span(both).first(1));
+    REQUIRE(target.callbackPool);
+    CHECK(target.callbackPool->reserved(target.callbackSlot));
+    CHECK(control.callbackBytes->used.load() == fixed + grant);
+}
+
+TEST_CASE("runtime callback and retained parents fund live generations and transactional custom policies") {
+    using PolicyPool = detail::CallbackSlotPool;
+    using qd::core::detail::RecordByteBudget;
+    api::ReceivingConsumerBytes limits{};
+    limits.callbackBytes = 300;
+    limits.retainedBytes = 211;
+    RecordByteBudget probe(65536);
+    auto trial = detail::grantCallbackBytes(probe.state(), limits.callbackBytes);
+    REQUIRE(trial);
+    const auto grantBytes = probe.usedBytes();
+    const auto control = grantBytes - limits.callbackBytes;
+    trial->reset();
+    const auto fixed = PolicyPool::storageBytes(4);
+    auto callback =
+        std::make_shared<detail::RuntimeCallbackBytes>(fixed + PolicyPool::PACKET_BYTES + 2 * grantBytes, 4, 4);
+    RecordByteBudget retained(limits.retainedBytes + control);
+    auto pool = PolicyPool::create(callback);
+    CHECK(callback->used.load() == fixed);
+    CHECK(callback->fixedBytes.load() == fixed);
+    CHECK(detail::grantCallbackBytes(callback, callback->capacity - fixed, callback->fixedBytes.load()).error() ==
+          qd::core::detail::RecordBlockError::CAPACITY_EXCEEDED);
+
+    auto generic = detail::grantReceiverGeneration(callback, retained.state(), limits, true);
+    auto typed = detail::grantReceiverGeneration(callback, retained.state(), limits, false);
+    CHECK_FALSE(typed.retained);
+    CHECK(callback->used.load() == fixed + 2 * grantBytes);
+    CHECK(retained.usedBytes() == retained.state()->capacity);
+    detail::SubscriptionPort byte, first, second;
+    byte.receivingGrants = typed;
+    std::array<detail::SubscriptionPort *, 3> all{&byte, &first, &second};
+    CHECK_THROWS_AS(pool->applyPolicy(all, true), api::Error);
+    CHECK_FALSE(byte.callbackPool);
+    CHECK_FALSE(first.callbackPool);
+    CHECK_FALSE(second.callbackPool);
+    CHECK(callback->used.load() == fixed + 2 * grantBytes);
+
+    pool->applyPolicy(std::span(all).first(2), true);
+    CHECK(pool->reserved(byte.callbackSlot));
+    CHECK(pool->reserved(first.callbackSlot));
+    CHECK(callback->used.load() == callback->capacity);
+    CHECK_THROWS_AS(pool->applyPolicy(std::span(all).last(1), true), api::Error);
+    pool->applyPolicy(std::span(all).first(2), false);
+    CHECK(callback->used.load() == fixed + 2 * grantBytes);
+
+    // Failure of the second child must roll back the whole first child including its control.
+    try {
+        static_cast<void>(detail::grantReceiverGeneration(callback, retained.state(), limits, true));
+        FAIL("occupied retained generation admitted");
+    } catch (const api::Error &error) {
+        REQUIRE(error.diagnostic().receivingResource);
+        CHECK(error.diagnostic().receivingResource->domain == api::ReceivingResourceDomain::RETAINED);
+        CHECK(error.diagnostic().receivingResource->cause == api::ReceivingResourceCause::OCCUPIED);
+    }
+    CHECK(callback->used.load() == fixed + 2 * grantBytes);
+    auto over = limits;
+    ++over.retainedBytes;
+    try {
+        static_cast<void>(detail::grantReceiverGeneration(callback, retained.state(), over, true));
+        FAIL("oversized retained generation admitted");
+    } catch (const api::Error &error) {
+        REQUIRE(error.diagnostic().receivingResource);
+        CHECK(error.diagnostic().receivingResource->cause == api::ReceivingResourceCause::OVERSIZED);
+    }
+    CHECK(callback->used.load() == fixed + 2 * grantBytes);
+    auto detached = detail::reserveCallbackPacket(generic.retained, limits.retainedBytes);
+    REQUIRE(detached);
+    generic = {};
+    CHECK(callback->used.load() == fixed + grantBytes);
+    CHECK(retained.usedBytes() == retained.state()->capacity);
+    typed = {};
+    byte.receivingGrants = {};
+    CHECK(callback->used.load() == fixed);
+    detached = qd::core::detail::RecordByteReservation{};
+    CHECK(retained.usedBytes() == 0);
+    pool->release(byte.callbackSlot);
+    pool->release(first.callbackSlot);
+    byte.callbackPool.reset();
+    first.callbackPool.reset();
+    auto weak = std::weak_ptr(pool);
+    pool.reset();
+    CHECK(weak.expired());
+    CHECK(callback->used.load() == PolicyPool::storageBytes(0));
+    CHECK(callback->fixedBytes.load() == PolicyPool::storageBytes(0));
+    weak.reset();
+    CHECK(callback->used.load() == 0);
+}
+
+TEST_CASE("detached callback grants reserve independent child capacity and exact shared controls") {
+    using qd::core::detail::RecordBlockError;
+    using qd::core::detail::RecordByteBudget;
+    constexpr std::size_t payload = 257;
+    RecordByteBudget probe(8192);
+    auto measured = detail::grantCallbackBytes(probe.state(), payload);
+    REQUIRE(measured);
+    const auto grantBytes = probe.usedBytes();
+    REQUIRE(grantBytes > payload);
+    measured->reset();
+    CHECK(probe.usedBytes() == 0);
+
+    RecordByteBudget root(2 * grantBytes);
+    auto first = detail::grantCallbackBytes(root.state(), payload);
+    auto second = detail::grantCallbackBytes(root.state(), payload);
+    REQUIRE(first);
+    REQUIRE(second);
+    CHECK(root.usedBytes() == 2 * grantBytes);
+    CHECK(detail::grantCallbackBytes(root.state(), payload).error() == RecordBlockError::WOULD_BLOCK);
+    CHECK(detail::grantCallbackBytes(root.state(), 2 * grantBytes).error() == RecordBlockError::CAPACITY_EXCEEDED);
+    CHECK(detail::grantCallbackBytes(root.state(), std::numeric_limits<std::size_t>::max()).error() ==
+          RecordBlockError::SIZE_OVERFLOW);
+
+    auto held = detail::reserveCallbackPacket(*first, payload);
+    REQUIRE(held);
+    CHECK(detail::reserveCallbackPacket(*first, 1).error() == RecordBlockError::WOULD_BLOCK);
+    CHECK(detail::reserveCallbackPacket(*first, payload + 1).error() == RecordBlockError::CAPACITY_EXCEEDED);
+    CHECK(detail::reserveCallbackPacket(*second, payload).has_value());
+    auto weak = std::weak_ptr(*first);
+    first->reset();
+    second->reset();
+    CHECK(root.usedBytes() == grantBytes);
+    std::jthread release([credit = std::move(*held)] {
+    });
+    release.join();
+    CHECK(weak.expired());
+    CHECK(root.usedBytes() == grantBytes - payload);
+    weak.reset();
+    CHECK(root.usedBytes() == 0);
+}
+
+TEST_CASE("callback packet credit survives final invocation destruction and retires before slot reuse") {
+    using qd::core::detail::RecordByteBudget;
+    constexpr std::size_t bytes = 271;
+    RecordByteBudget root(8192);
+    auto bank = detail::grantCallbackBytes(root.state(), bytes);
+    REQUIRE(bank);
+    auto credit = detail::reserveCallbackPacket(*bank, bytes);
+    REQUIRE(credit);
+
+    Harness h;
+    std::size_t atFinish = 0;
+    std::size_t atDestruction = 0;
+    h.pool->begin(h.slot, {h.domain, h.fence.get(), {}, std::move(*credit)});
+    auto invocation = std::make_unique<Invocation>(h.policy, h.observed, std::function<void()>{}, [&] {
+        atFinish = (*bank)->used.load();
+    });
+    invocation->destruction = [&] {
+        atDestruction = (*bank)->used.load();
+    };
+    h.pool->submit(h.slot, std::move(invocation));
+    REQUIRE(h.task);
+    CHECK((*bank)->used.load() == bytes);
+    h.pool->cancel(h.slot, {api::ErrorCode::CALLBACK_CANCELLED, "test-byte-retirement"});
+    CHECK(atFinish == bytes);
+    CHECK(atDestruction == bytes);
+    CHECK((*bank)->used.load() == 0);
+    CHECK(h.pool->snapshot(h.slot).quiescent);
+    CHECK(h.task->run() == api::CallbackTaskRunResult::CANCELLED);
+    CHECK(detail::reserveCallbackPacket(*bank, bytes).has_value());
+}
 
 TEST_CASE("callback tasks run once, cancel without host progress and reject old generations") {
     Harness h;

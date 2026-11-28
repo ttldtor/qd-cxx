@@ -54,6 +54,8 @@ struct EndpointConfigurationSnapshot {
     bool activationRequested = false;               ///< Whether a local connect intent is currently admitted.
     std::uint64_t connectionRevision = 0;           ///< Local accepted control revision, not a remote acknowledgement.
     std::uint64_t requestedAggregationRevision = 0; ///< Local coalesced request revision; never a peer ACK.
+    std::optional<ReceivingResourcePolicy> requestedReceivingResourcePolicy; ///< Explicit construction intent.
+    std::optional<ReceivingResourcePolicy> appliedReceivingResourcePolicy;   ///< Last successfully activated policy.
 };
 
 /** Immutable instance-local address/policy snapshot. Resolution performs no files, DNS, SDK or user callbacks.

@@ -9,12 +9,67 @@
 #include <algorithm>
 #include <limits>
 #include <new>
+#include <type_traits>
 #include <utility>
 
 namespace org::ttldtor::qdcxx::collectors {
 namespace {
 using Error = StreamError;
 constexpr std::int32_t STREAM_DATA = 15;
+
+/** Release a fixed metadata array using the allocation form that created it.
+ * @tparam T One initialized frame or item slot.
+ */
+template <class T> struct MetadataDelete {
+    std::size_t allocated = 0; ///< Exact allocator count in byte mode; zero preserves the legacy new[] owner.
+
+    /** Destroy initialized slots before returning their complete backing.
+     * @param value Existing array; unique_ptr never calls this for null.
+     */
+    void operator()(T *value) const noexcept {
+        if (!allocated) {
+            delete[] value;
+
+            return;
+        }
+
+        std::destroy_n(value, allocated);
+        std::allocator<T>{}.deallocate(value, allocated);
+    }
+};
+
+/** Fixed ring backing with an exact allocation-form owner.
+ * @tparam T One frame or item slot.
+ */
+template <class T> using MetadataArray = std::unique_ptr<T[], MetadataDelete<T>>;
+
+/** Prepare fixed metadata without an implementation-defined new[] cookie in the byte accounting profile.
+ * @tparam T One initialized frame or item slot.
+ * @param count Complete fixed ring capacity, already checked and charged to work.
+ * @param bytePolicy Use an allocator request of exactly count*sizeof(T); legacy preserves its allocation form.
+ * @return Owning fully initialized array, or propagate allocation failure without publishing ownership.
+ */
+template <class T> MetadataArray<T> metadataArray(std::size_t count, bool bytePolicy) {
+    static_assert(std::is_nothrow_default_constructible_v<T>);
+
+    if (!count)
+        return {};
+
+    if (!bytePolicy)
+        return MetadataArray<T>(new T[count]);
+
+    std::allocator<T> allocator;
+    auto *value = allocator.allocate(count);
+
+    try {
+        std::uninitialized_value_construct_n(value, count);
+    } catch (...) {
+        allocator.deallocate(value, count);
+        throw;
+    }
+
+    return MetadataArray<T>(value, MetadataDelete<T>{count});
+}
 
 /** Debit before work; failures do not refund earlier charges.
  * @param amount Required conservative units.
@@ -93,14 +148,15 @@ struct StreamCollector::Impl {
     protocol::LiveIdentity epoch;      ///< Retained through drain; destruction follows all frame releases.
     core::SubscriptionState desired;   ///< Unique mutable eligibility owner.
     StreamLimits limits;               ///< Immutable configured capacities.
-    std::unique_ptr<Frame[]> frames;   ///< Fixed initialized frame slots.
-    std::unique_ptr<Item[]> items;     ///< Fixed initialized selected-record slots.
+    MetadataArray<Frame> frames;       ///< Fixed initialized frame slots and their exact allocation-form owner.
+    MetadataArray<Item> items;         ///< Fixed initialized selected-record slots and their allocation-form owner.
     std::size_t fixedBytes;            ///< Impl plus requested fixed array backing.
     std::size_t stagedBytes = 0;       ///< Unique whole-event backing currently retained.
     std::size_t frameHead = 0;         ///< First retained frame slot.
     std::size_t frameCount = 0;        ///< Retained whole frame owners.
     std::size_t itemHead = 0;          ///< First queued record slot.
     std::size_t itemCount = 0;         ///< Queued selected records, including pending withdrawals.
+    std::size_t metadataUsed = 0;      ///< Occupied ring positions: dense Items in byte mode, legacy sparse row cells.
     bool pinned = false;               ///< First selected admission established the epoch.
     std::uint64_t resetSequence = 0;   ///< Explicit committed source resets, never reused.
     OfferKind offer = OfferKind::NONE; ///< Most recent successful single/batch offer.
@@ -116,8 +172,8 @@ struct StreamCollector::Impl {
      * @param itemSlots Fully initialized item ring.
      * @param backing Exact fixed requested bytes.
      */
-    Impl(core::SubscriptionState &&state, StreamLimits bounds, std::unique_ptr<Frame[]> frameSlots,
-         std::unique_ptr<Item[]> itemSlots, std::size_t backing) noexcept
+    Impl(core::SubscriptionState &&state, StreamLimits bounds, MetadataArray<Frame> frameSlots,
+         MetadataArray<Item> itemSlots, std::size_t backing) noexcept
         : desired(std::move(state)), limits(bounds), frames(std::move(frameSlots)), items(std::move(itemSlots)),
           fixedBytes(backing) {
     }
@@ -130,6 +186,14 @@ struct StreamCollector::Impl {
         const auto suffix = limits.records - itemHead;
 
         return offset < suffix ? itemHead + offset : offset - suffix;
+    }
+
+    /** Advance through one complete descriptor in the configured physical ring geometry.
+     * @param item Existing descriptor; its logical row count can exceed byte-mode slot capacity.
+     * @return One paid physical Item in byte mode, or the preserved legacy sparse row span.
+     */
+    [[nodiscard]] std::size_t metadataStep(const Item &item) const noexcept {
+        return limits.resourcePolicy ? 1 : item.count;
     }
 
     /** Locate an exact current subscription; no work or allocation occurs here.
@@ -180,7 +244,13 @@ struct StreamCollector::Impl {
             itemCount -= removed;
             count -= removed;
 
-            if (item.count) {
+            if (limits.resourcePolicy) {
+                if (!item.count) {
+                    item = Item{};
+                    itemHead = index(1);
+                    --metadataUsed;
+                }
+            } else if (item.count) {
                 // The sole range descriptor stays at the logical head until its last row is consumed.
                 const auto next = index(removed);
                 items[next] = std::move(item);
@@ -190,6 +260,9 @@ struct StreamCollector::Impl {
                 item = Item{};
                 itemHead = index(removed);
             }
+
+            if (!limits.resourcePolicy)
+                metadataUsed -= removed;
 
             frame.remaining -= removed;
 
@@ -201,6 +274,30 @@ struct StreamCollector::Impl {
                 --frameCount;
                 frameHead = frameHead + 1 == limits.frames ? 0 : frameHead + 1;
             }
+        }
+    }
+
+    /** Fund a complete acknowledgement before changing ring positions, borrowed offers or owning Frames.
+     * @param prefix Raw logical source prefix, including withdrawn rows.
+     * @param work Caller credits; a refusal preserves all source ownership and prepared metadata.
+     */
+    void preflightAcknowledge(std::size_t prefix, StreamWork &work) const {
+        debit(prefix, work.visits);
+
+        for (std::size_t offset = 0, slot = 0; offset < prefix;) {
+            const auto &item = items[index(slot)];
+            const auto count = std::min(item.count, prefix - offset);
+            const auto next = slot + metadataStep(item);
+            const bool last =
+                count == item.count && (offset + count == itemCount || items[index(next)].frame != item.frame);
+
+            if (last) {
+                debit(1, work.visits);
+                debit(frames[item.frame].event->releaseBytes(), work.bytes);
+            }
+
+            offset += count;
+            slot = next;
         }
     }
 
@@ -271,6 +368,23 @@ std::expected<StreamCollector, StreamError> StreamCollector::create(core::Subscr
             throw Error::INVALID_FAMILY;
         }
 
+        if (limits.resourcePolicy) {
+            if (limits.frames)
+                throw Error::BYTE_POLICY_FRAMES_CONFLICT;
+
+            if (limits.records)
+                throw Error::BYTE_POLICY_RECORDS_CONFLICT;
+
+            // Reserve whole-event capacity independently; only the remaining region funds metadata arrays.
+            const auto reserved = sum(sizeof(Impl), limits.stagedBytes);
+            const auto slotBytes = sum(sizeof(Impl::Frame), sizeof(Impl::Item));
+
+            if (!limits.stagedBytes || reserved > limits.residentBytes || limits.residentBytes - reserved < slotBytes)
+                throw Error::INVALID_BYTE_CONFIGURATION;
+
+            limits.frames = limits.records = (limits.residentBytes - reserved) / slotBytes;
+        }
+
         const auto bytes = sum(sizeof(Impl), sum(product(limits.frames, sizeof(Impl::Frame)),
                                                  product(limits.records, sizeof(Impl::Item))));
 
@@ -281,16 +395,8 @@ std::expected<StreamCollector, StreamError> StreamCollector::create(core::Subscr
         debit(limits.frames, work.visits);
         debit(limits.records, work.visits);
         debit(bytes, work.bytes);
-        std::unique_ptr<Impl::Frame[]> frames;
-        std::unique_ptr<Impl::Item[]> items;
-
-        if (limits.frames != 0) {
-            frames = std::make_unique<Impl::Frame[]>(limits.frames);
-        }
-
-        if (limits.records != 0) {
-            items = std::make_unique<Impl::Item[]>(limits.records);
-        }
+        auto frames = metadataArray<Impl::Frame>(limits.frames, limits.resourcePolicy.has_value());
+        auto items = metadataArray<Impl::Item>(limits.records, limits.resourcePolicy.has_value());
 
         auto impl =
             std::unique_ptr<Impl>(new Impl(std::move(desired), limits, std::move(frames), std::move(items), bytes));
@@ -474,7 +580,10 @@ std::expected<StreamStage, StreamError> StreamCollector::stage(protocol::LiveEve
 
         const auto bytes = event.residentBytes();
 
-        if (impl_->frameCount == impl_->limits.frames || selected > impl_->limits.records - impl_->itemCount ||
+        const auto metadataNeeded = impl_->limits.resourcePolicy && homogeneous ? std::size_t{1} : selected;
+        const auto nextRows = sum(impl_->itemCount, selected);
+
+        if (impl_->frameCount == impl_->limits.frames || metadataNeeded > impl_->limits.records - impl_->metadataUsed ||
             bytes > impl_->limits.stagedBytes - impl_->stagedBytes ||
             bytes > impl_->limits.residentBytes - impl_->fixedBytes - impl_->stagedBytes) {
             impl_->diagnostic = {Error::RESOURCE_LIMIT, impl_->itemCount, selected};
@@ -486,7 +595,7 @@ std::expected<StreamStage, StreamError> StreamCollector::stage(protocol::LiveEve
         const auto frameSuffix = impl_->limits.frames - impl_->frameHead;
         const auto frameIndex =
             impl_->frameCount < frameSuffix ? impl_->frameHead + impl_->frameCount : impl_->frameCount - frameSuffix;
-        std::size_t offset = impl_->itemCount;
+        std::size_t offset = impl_->metadataUsed;
         bool sharedRange = false;
 
         if (homogeneous) {
@@ -517,7 +626,8 @@ std::expected<StreamStage, StreamError> StreamCollector::stage(protocol::LiveEve
         frame.event.emplace(std::move(event));
         frame.remaining = selected;
         frame.bytes = bytes;
-        impl_->itemCount += selected;
+        impl_->itemCount = nextRows;
+        impl_->metadataUsed += metadataNeeded;
         ++impl_->frameCount;
         impl_->stagedBytes += bytes;
         impl_->invalidate();
@@ -546,8 +656,8 @@ std::expected<std::optional<StreamDelivery>, StreamError> StreamCollector::front
 
         std::size_t withdrawn = 0;
 
-        for (; withdrawn < impl_->itemCount;) {
-            const auto &item = impl_->items[impl_->index(withdrawn)];
+        for (std::size_t metadata = 0; withdrawn < impl_->itemCount;) {
+            const auto &item = impl_->items[impl_->index(metadata)];
             debit(1, work.visits);
             debit(impl_->desired.entries().size(), work.visits);
 
@@ -559,8 +669,9 @@ std::expected<std::optional<StreamDelivery>, StreamError> StreamCollector::front
                 break;
             }
 
-            const bool last = withdrawn + item.count == impl_->itemCount ||
-                              impl_->items[impl_->index(withdrawn + item.count)].frame != item.frame;
+            const auto next = metadata + impl_->metadataStep(item);
+            const bool last =
+                withdrawn + item.count == impl_->itemCount || impl_->items[impl_->index(next)].frame != item.frame;
 
             if (last) {
                 debit(1, work.visits);
@@ -568,6 +679,7 @@ std::expected<std::optional<StreamDelivery>, StreamError> StreamCollector::front
             }
 
             withdrawn += item.count;
+            metadata = next;
         }
 
         impl_->removeFront(withdrawn);
@@ -629,6 +741,7 @@ StreamCollector::prepareBatch(std::span<StreamDelivery> storage, StreamWork &wor
 
         std::size_t prefix = 0;
         std::size_t selected = 0;
+        std::size_t metadata = 0;
 
         while (prefix < impl_->itemCount && selected < storage.size()) {
             debit(2, work.visits);
@@ -644,7 +757,7 @@ StreamCollector::prepareBatch(std::span<StreamDelivery> storage, StreamWork &wor
                 debit(impl_->desired.entries().size(), work.visits);
             }
 
-            const auto &item = impl_->items[impl_->index(prefix)];
+            const auto &item = impl_->items[impl_->index(metadata)];
 
             if (impl_->desired.isCurrent(item.membership)) {
                 const auto count = std::min(item.count, storage.size() - selected);
@@ -653,6 +766,8 @@ StreamCollector::prepareBatch(std::span<StreamDelivery> storage, StreamWork &wor
             } else {
                 prefix += item.count;
             }
+
+            metadata += impl_->metadataStep(item);
         }
 
         // Overwriting caller slots releases only fixed immutable core identities, never live owners.
@@ -660,8 +775,8 @@ StreamCollector::prepareBatch(std::span<StreamDelivery> storage, StreamWork &wor
         debit(selected, work.visits);
         std::size_t output = 0;
 
-        for (std::size_t offset = 0; offset < prefix;) {
-            const auto &item = impl_->items[impl_->index(offset)];
+        for (std::size_t offset = 0, slot = 0; offset < prefix;) {
+            const auto &item = impl_->items[impl_->index(slot)];
             const auto count = std::min(item.count, prefix - offset);
 
             if (impl_->desired.isCurrent(item.membership)) {
@@ -672,6 +787,7 @@ StreamCollector::prepareBatch(std::span<StreamDelivery> storage, StreamWork &wor
             }
 
             offset += count;
+            slot += impl_->metadataStep(item);
         }
 
         impl_->invalidate();
@@ -727,8 +843,8 @@ void detail::StreamRetentionAccess::retainPrepared(
     const auto &state = *collector.impl_;
     std::size_t output = 0;
 
-    for (std::size_t offset = 0; offset < state.batchPrefix && output < offers.size();) {
-        const auto &item = state.items[state.index(offset)];
+    for (std::size_t offset = 0, slot = 0; offset < state.batchPrefix && output < offers.size();) {
+        const auto &item = state.items[state.index(slot)];
 
         for (std::size_t i = 0; i < item.count && output < offers.size(); ++i) {
             if (item.record + i == offers[output].record)
@@ -737,6 +853,7 @@ void detail::StreamRetentionAccess::retainPrepared(
         }
 
         offset += item.count;
+        slot += state.metadataStep(item);
     }
 }
 
@@ -752,21 +869,7 @@ std::expected<StreamAcknowledged, StreamError> StreamCollector::acknowledgeBatch
             throw Error::NO_OFFER;
         }
 
-        debit(impl_->batchPrefix, work.visits);
-
-        for (std::size_t offset = 0; offset < impl_->batchPrefix;) {
-            const auto &item = impl_->items[impl_->index(offset)];
-            const auto count = std::min(item.count, impl_->batchPrefix - offset);
-            const bool last = count == item.count && (offset + count == impl_->itemCount ||
-                                                      impl_->items[impl_->index(offset + count)].frame != item.frame);
-
-            if (last) {
-                debit(1, work.visits);
-                debit(impl_->frames[item.frame].event->releaseBytes(), work.bytes);
-            }
-
-            offset += count;
-        }
+        impl_->preflightAcknowledge(impl_->batchPrefix, work);
 
         const auto selected = impl_->batchSelected;
         const auto withdrawn = impl_->batchPrefix - selected;
@@ -779,6 +882,73 @@ std::expected<StreamAcknowledged, StreamError> StreamCollector::acknowledgeBatch
         accumulate(impl_->counts.withdrawn, withdrawn, impl_->counts.saturated);
 
         return StreamAcknowledged{selected, withdrawn};
+    } catch (Error error) {
+        return std::unexpected(error);
+    }
+}
+
+std::expected<StreamAcknowledged, StreamError>
+detail::StreamRetentionAccess::acknowledgePreparedPrefix(StreamCollector &collector, std::size_t eligibleRows,
+                                                         StreamWork &work) {
+    try {
+        debit(1, work.operations);
+
+        if (!collector.impl_ || collector.impl_->diagnostic.error || !collector.impl_->limits.resourcePolicy)
+            throw Error::INVALID_STATE;
+
+        auto &state = *collector.impl_;
+
+        if (state.offer != StreamCollector::Impl::OfferKind::BATCH)
+            throw Error::NO_OFFER;
+
+        if (eligibleRows > state.batchSelected)
+            throw Error::INVALID_STATE;
+
+        std::size_t prefix = 0;
+
+        if (eligibleRows == state.batchSelected) {
+            // This also consumes an all-withdrawn prepared offer and the final trailing withdrawn cells.
+            prefix = state.batchPrefix;
+        } else {
+            std::size_t selected = 0;
+
+            for (std::size_t slot = 0; prefix < state.batchPrefix;) {
+                const auto &item = state.items[state.index(slot)];
+                debit(1, work.visits);
+                debit(product(state.desired.entries().size(), 2), work.visits);
+
+                if (state.desired.isCurrent(item.membership)) {
+                    if (selected == eligibleRows)
+                        break;
+
+                    const auto count = std::min(item.count, eligibleRows - selected);
+                    prefix += count;
+                    selected += count;
+
+                    if (count != item.count)
+                        break;
+                } else {
+                    prefix += std::min(item.count, state.batchPrefix - prefix);
+                }
+
+                slot += state.metadataStep(item);
+            }
+        }
+
+        state.preflightAcknowledge(prefix, work);
+        const auto suffix = state.batchPrefix - prefix;
+        const auto remainingSelected = state.batchSelected - eligibleRows;
+        const auto withdrawn = prefix - eligibleRows;
+        state.removeFront(prefix);
+        accumulate(state.counts.delivered, eligibleRows, state.counts.saturated);
+        accumulate(state.counts.withdrawn, withdrawn, state.counts.saturated);
+
+        // No source record or Frame pointer is inspected after the possibly final owning release.
+        state.batchPrefix = suffix;
+        state.batchSelected = remainingSelected;
+        state.offer = suffix ? StreamCollector::Impl::OfferKind::BATCH : StreamCollector::Impl::OfferKind::NONE;
+
+        return StreamAcknowledged{eligibleRows, withdrawn};
     } catch (Error error) {
         return std::unexpected(error);
     }
@@ -844,6 +1014,25 @@ StreamCounts StreamCollector::counts() const noexcept {
 
 StreamDiagnostic StreamCollector::diagnostic() const noexcept {
     return impl_ ? impl_->diagnostic : StreamDiagnostic{};
+}
+
+StreamCapacity StreamCollector::capacity() const noexcept {
+    if (!impl_)
+        return {};
+
+    const auto &limits = impl_->limits;
+    const auto backing = impl_->fixedBytes - sizeof(Impl);
+    const auto metadata = limits.resourcePolicy ? limits.residentBytes - sizeof(Impl) - limits.stagedBytes : backing;
+    const auto staged = std::min(limits.stagedBytes, limits.residentBytes - impl_->fixedBytes);
+
+    return {limits.resourcePolicy.has_value(),
+            limits.residentBytes,
+            sizeof(Impl),
+            metadata,
+            backing,
+            staged,
+            limits.frames,
+            limits.records};
 }
 
 } // namespace org::ttldtor::qdcxx::collectors
