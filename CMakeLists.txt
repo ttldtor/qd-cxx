@@ -978,6 +978,11 @@ if(BUILD_TESTING)
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/candle_period_oracle_help.cmake")
         set_tests_properties(candle_period_oracle_help PROPERTIES TIMEOUT 45)
     endif()
+    add_executable(qdcxx_market_symbol_construction_allocation_tests tests/conformance/market_symbol_construction_allocation_tests.cpp)
+    target_link_libraries(qdcxx_market_symbol_construction_allocation_tests PRIVATE qdcxx_market_event_symbols qdcxx_quote qdcxx_summary qdcxx_trade qdcxx_trade_eth qdcxx_time_and_sale)
+    set_target_properties(qdcxx_market_symbol_construction_allocation_tests PROPERTIES CXX_EXTENSIONS OFF)
+    add_test(NAME market_symbol_construction_allocations COMMAND qdcxx_market_symbol_construction_allocation_tests)
+
     add_executable(qdcxx_market_event_symbols_tests tests/conformance/market_event_symbols_tests.cpp)
     target_link_libraries(qdcxx_market_event_symbols_tests PRIVATE qdcxx_market_event_symbols doctest::doctest)
     target_compile_definitions(qdcxx_market_event_symbols_tests PRIVATE

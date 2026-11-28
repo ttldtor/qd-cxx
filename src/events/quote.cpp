@@ -3,6 +3,7 @@
 #include "qd/events/quote.hpp"
 
 #include "decimal_projection.hpp"
+#include "market_event_symbols.hpp"
 #include "qd/events/market_event_symbols.hpp"
 
 #include <algorithm>
@@ -190,14 +191,10 @@ std::expected<Quote, MappingError> projectQuoteFields(std::u16string_view symbol
                                                       std::span<const std::optional<std::size_t>> selections,
                                                       std::size_t symbolUnits, std::int64_t eventTime,
                                                       char16_t recordExchange) {
-    if (symbol.size() > symbolUnits) {
-        return std::unexpected(MappingError::RESOURCE_LIMIT);
-    }
+    const auto construction =
+        market_symbols::detail::BorrowedMarketSymbolConstruction::forProjection(symbol, recordExchange, symbolUnits);
 
-    constexpr std::size_t REGIONAL_SUFFIX_UNITS = 2;
-
-    if (recordExchange && !market_symbols::hasExchangeCode(symbol) &&
-        symbolUnits - symbol.size() < REGIONAL_SUFFIX_UNITS) {
+    if (!construction) {
         return std::unexpected(MappingError::RESOURCE_LIMIT);
     }
 
@@ -240,10 +237,7 @@ std::expected<Quote, MappingError> projectQuoteFields(std::u16string_view symbol
     const auto askTime = time(4);
     const auto packedSequence = static_cast<std::uint32_t>(raw(8));
     try {
-        auto eventSymbol =
-            recordExchange ? *market_symbols::changeExchangeCode(symbol, recordExchange) : std::u16string(symbol);
-
-        Quote result{std::move(eventSymbol),
+        Quote result{construction->materialize(),
                      bidTime,
                      exchange(1),
                      decimal(2, 0),

@@ -1,6 +1,9 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/market_event_symbols.hpp"
+#include "market_event_symbols.hpp"
+#include <algorithm>
+#include <limits>
 #include <stdexcept>
 
 namespace org::ttldtor::qdcxx::events::market_symbols {
@@ -48,59 +51,190 @@ char16_t getExchangeCode(std::optional<std::u16string_view> symbol) noexcept {
     return hasExchangeCode(symbol) ? (*symbol)[lengthWithoutAttributes(*symbol) - 1] : 0;
 }
 
-std::optional<std::u16string> getBaseSymbol(std::optional<std::u16string_view> symbol) {
-    if (!symbol) {
+namespace detail {
+std::optional<std::size_t> checkedSymbolUnits(std::size_t prefix, char16_t exchange, std::size_t tail) noexcept {
+    constexpr auto MAX_UNITS = std::numeric_limits<std::size_t>::max();
+    constexpr std::size_t EXCHANGE_UNITS = 2;
+    const auto suffix = exchange ? EXCHANGE_UNITS : 0;
+
+    if (prefix > MAX_UNITS - tail || prefix + tail > MAX_UNITS - suffix) {
         return std::nullopt;
     }
 
-    return std::u16string(symbol->substr(0, baseLength(*symbol, lengthWithoutAttributes(*symbol))));
+    return prefix + tail + suffix;
 }
 
-std::optional<std::u16string> changeExchangeCode(std::optional<std::u16string_view> symbol, char16_t exchangeCode) {
-    if (!symbol && exchangeCode == 0) {
+namespace {
+enum class StringProfile { UNKNOWN, MSVC_1442, LIBSTDCXX_13 };
+
+constexpr StringProfile stringProfile() noexcept {
+#if defined(_MSC_VER) && _MSC_VER == 1942 && defined(_M_X64) && defined(_DLL) && !defined(_DEBUG) &&                   \
+    defined(NDEBUG) && _MSVC_STL_VERSION == 143 && _MSVC_STL_UPDATE == 202408L && _ITERATOR_DEBUG_LEVEL == 0 &&        \
+    !defined(__clang__)
+
+    return StringProfile::MSVC_1442;
+#elif defined(__linux__) && defined(__x86_64__) && __SIZEOF_SIZE_T__ == 8 && defined(__GNUC__) && __GNUC__ == 13 &&    \
+    __GNUC_MINOR__ == 3 && !defined(__clang__) && __GLIBCXX__ == 20240904 && _GLIBCXX_USE_CXX11_ABI == 1 &&            \
+    !defined(_GLIBCXX_DEBUG)
+
+    return StringProfile::LIBSTDCXX_13;
+#else
+
+    return StringProfile::UNKNOWN;
+#endif
+}
+} // namespace
+
+std::optional<std::size_t> symbolAllocatorRequest(std::size_t units, SymbolBuilder builder) noexcept {
+    if constexpr (stringProfile() == StringProfile::UNKNOWN) {
         return std::nullopt;
+    }
+
+    constexpr std::size_t LOCAL_CAPACITY = 7;
+
+    if (units <= LOCAL_CAPACITY) {
+        return 0;
+    }
+
+    const auto maxUnits = std::u16string{}.max_size();
+
+    if (units > maxUnits) {
+        return std::nullopt;
+    }
+
+    auto capacity = units;
+
+    if constexpr (stringProfile() == StringProfile::MSVC_1442) {
+        // xstring: the UTF-16 mask dominates 7 + 7 / 2 on both fresh construction paths.
+        constexpr std::size_t CAPACITY_MASK = 7;
+        capacity = std::min(units | CAPACITY_MASK, maxUnits);
+    } else if (builder == SymbolBuilder::RESERVED_PARTS) {
+        // basic_string.tcc: _M_create sees old capacity 7 for fresh reserve, 0 for range construction.
+        capacity = std::max(units, 2 * LOCAL_CAPACITY);
+    }
+
+    if (capacity >= std::numeric_limits<std::size_t>::max() / sizeof(char16_t)) {
+        return std::nullopt;
+    }
+
+    return (capacity + 1) * sizeof(char16_t);
+}
+
+BorrowedMarketSymbolConstruction::BorrowedMarketSymbolConstruction(std::optional<std::u16string_view> prefix,
+                                                                   char16_t exchange, std::u16string_view tail) noexcept
+    : prefix_(prefix), exchange_(exchange), tail_(tail),
+      units_(checkedSymbolUnits(prefix ? prefix->size() : 0, exchange, tail.size())) {
+}
+
+BorrowedMarketSymbolConstruction
+BorrowedMarketSymbolConstruction::literal(std::optional<std::u16string_view> symbol) noexcept {
+    return {symbol, 0, {}};
+}
+
+BorrowedMarketSymbolConstruction BorrowedMarketSymbolConstruction::regional(std::optional<std::u16string_view> symbol,
+                                                                            char16_t exchange) noexcept {
+    if (!symbol && !exchange) {
+        return literal(std::nullopt);
     }
 
     const auto input = symbol.value_or(u"");
     const auto length = lengthWithoutAttributes(input);
     const auto base = baseLength(input, length);
-    const auto keptUnits = base + (input.size() - length);
-    constexpr std::size_t EXCHANGE_SUFFIX_UNITS = 2;
-    const auto suffixUnits = exchangeCode != 0 ? EXCHANGE_SUFFIX_UNITS : 0;
-    std::u16string result;
 
-    if (keptUnits > result.max_size() || suffixUnits > result.max_size() - keptUnits) {
-        throw std::length_error("Regional symbol exceeds string capacity");
+    if (!exchange && base == length) {
+        return literal(symbol);
     }
 
-    // Reserve the complete result before copying; a growing prefix would overlap old and new text backing.
-    result.reserve(keptUnits + suffixUnits);
-    result.append(input.substr(0, base));
+    return {input.substr(0, base), exchange, input.substr(length)};
+}
 
-    if (exchangeCode != 0) {
-        result.push_back(u'&');
-        result.push_back(exchangeCode);
+BorrowedMarketSymbolConstruction
+BorrowedMarketSymbolConstruction::base(std::optional<std::u16string_view> symbol) noexcept {
+    if (!symbol) {
+        return literal(std::nullopt);
     }
 
-    result.append(input.substr(length));
+    return literal(symbol->substr(0, baseLength(*symbol, lengthWithoutAttributes(*symbol))));
+}
+
+BorrowedMarketSymbolConstruction
+BorrowedMarketSymbolConstruction::replaceBase(std::optional<std::u16string_view> symbol,
+                                              std::optional<std::u16string_view> replacement) noexcept {
+    const auto input = symbol.value_or(u"");
+    const auto tail = input.substr(baseLength(input, lengthWithoutAttributes(input)));
+
+    if (tail.empty()) {
+        return literal(replacement);
+    }
+
+    return {replacement.value_or(u"null"), 0, tail};
+}
+
+std::optional<BorrowedMarketSymbolConstruction>
+BorrowedMarketSymbolConstruction::forProjection(std::u16string_view symbol, char16_t exchange,
+                                                std::size_t limit) noexcept {
+    if (symbol.size() > limit) {
+        return std::nullopt;
+    }
+
+    auto result = exchange ? regional(symbol, exchange) : literal(symbol);
+
+    if (!result.units_ || *result.units_ > limit) {
+        return std::nullopt;
+    }
 
     return result;
 }
 
-std::optional<std::u16string> changeBaseSymbol(std::optional<std::u16string_view> symbol,
-                                               std::optional<std::u16string_view> baseSymbol) {
-    const auto input = symbol.value_or(u"");
-    const auto length = lengthWithoutAttributes(input);
-    const auto suffix = input.substr(baseLength(input, length));
+SymbolBuilder BorrowedMarketSymbolConstruction::builder() const noexcept {
+    return exchange_ || !tail_.empty() ? SymbolBuilder::RESERVED_PARTS : SymbolBuilder::RANGE;
+}
 
-    if (suffix.empty()) {
-        return baseSymbol ? std::optional<std::u16string>(*baseSymbol) : std::nullopt;
+std::optional<std::size_t> BorrowedMarketSymbolConstruction::allocatorRequest() const noexcept {
+    return units_ ? symbolAllocatorRequest(*units_, builder()) : std::nullopt;
+}
+
+std::u16string BorrowedMarketSymbolConstruction::materialize() const {
+    const auto prefix = prefix_.value_or(u"");
+
+    if (builder() == SymbolBuilder::RANGE) {
+        return std::u16string(prefix);
     }
 
-    std::u16string result(baseSymbol.value_or(u"null"));
-    result.append(suffix);
+    if (!units_) {
+        throw std::length_error("Market symbol exceeds string capacity");
+    }
+
+    std::u16string result;
+    result.reserve(*units_);
+    result.append(prefix);
+
+    if (exchange_) {
+        result.push_back(u'&');
+        result.push_back(exchange_);
+    }
+
+    result.append(tail_);
 
     return result;
+}
+
+std::optional<std::u16string> BorrowedMarketSymbolConstruction::materializeOptional() const {
+    return prefix_ ? std::optional(materialize()) : std::nullopt;
+}
+} // namespace detail
+
+std::optional<std::u16string> getBaseSymbol(std::optional<std::u16string_view> symbol) {
+    return detail::BorrowedMarketSymbolConstruction::base(symbol).materializeOptional();
+}
+
+std::optional<std::u16string> changeExchangeCode(std::optional<std::u16string_view> symbol, char16_t exchangeCode) {
+    return detail::BorrowedMarketSymbolConstruction::regional(symbol, exchangeCode).materializeOptional();
+}
+
+std::optional<std::u16string> changeBaseSymbol(std::optional<std::u16string_view> symbol,
+                                               std::optional<std::u16string_view> baseSymbol) {
+    return detail::BorrowedMarketSymbolConstruction::replaceBase(symbol, baseSymbol).materializeOptional();
 }
 
 bool hasAttributes(std::optional<std::u16string_view> symbol) noexcept {

@@ -4,6 +4,7 @@
 #include "qd/events/nuam_time_and_sale.hpp"
 
 #include "decimal_projection.hpp"
+#include "market_event_symbols.hpp"
 #include "qd/events/event_flags.hpp"
 #include "qd/events/market_event_symbols.hpp"
 #include "qd/events/short_string.hpp"
@@ -95,17 +96,18 @@ project(std::u16string_view symbol, std::span<const Value> values, std::span<con
     };
     const auto buyer = text(Field::BUYER);
     const auto seller = text(Field::SELLER);
-    const auto symbolUnits = symbol.size() + (exchange && !market_symbols::hasExchangeCode(symbol) ? 2 : 0);
+    const auto construction =
+        market_symbols::detail::BorrowedMarketSymbolConstruction::forProjection(symbol, exchange, limits.symbolUnits);
     const auto conditionsUnits = shortStringUnits(raw(Field::SALE_CONDITIONS));
     const auto buyerUnits = buyer ? buyer->size() : 0;
     const auto sellerUnits = seller ? seller->size() : 0;
 
-    if (symbolUnits < symbol.size() || symbolUnits > limits.symbolUnits || symbolUnits > limits.totalUnits ||
-        conditionsUnits > limits.stringUnits || buyerUnits > limits.stringUnits || sellerUnits > limits.stringUnits) {
+    if (!construction || *construction->units() > limits.totalUnits || conditionsUnits > limits.stringUnits ||
+        buyerUnits > limits.stringUnits || sellerUnits > limits.stringUnits) {
         return std::unexpected(MappingError::RESOURCE_LIMIT);
     }
 
-    auto remaining = limits.totalUnits - symbolUnits;
+    auto remaining = limits.totalUnits - *construction->units();
 
     for (const auto units : {conditionsUnits, buyerUnits, sellerUnits}) {
         if (units > remaining)
@@ -116,7 +118,7 @@ project(std::u16string_view symbol, std::span<const Value> values, std::span<con
 
     try {
         TimeAndSale result;
-        result.symbol = exchange ? *market_symbols::changeExchangeCode(symbol, exchange) : std::u16string(symbol);
+        result.symbol = construction->materialize();
         result.eventTime = eventTime;
         result.eventFlags = eventFlags;
         result.index = std::bit_cast<std::int64_t>(

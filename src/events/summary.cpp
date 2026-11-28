@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/summary.hpp"
 #include "decimal_projection.hpp"
+#include "market_event_symbols.hpp"
 #include "qd/events/event_flags.hpp"
 #include "qd/events/market_event_symbols.hpp"
 #include "wide_integer_projection.hpp"
@@ -118,8 +119,10 @@ std::expected<Summary, MappingError> projectSummary(std::u16string_view symbol, 
                                                     std::span<const std::optional<std::size_t>> selections,
                                                     std::size_t symbolUnits, std::int64_t eventTime,
                                                     char16_t exchange) {
-    if (symbol.size() > symbolUnits ||
-        (exchange && !market_symbols::hasExchangeCode(symbol) && symbolUnits - symbol.size() < 2)) {
+    const auto construction =
+        market_symbols::detail::BorrowedMarketSymbolConstruction::forProjection(symbol, exchange, symbolUnits);
+
+    if (!construction) {
         return std::unexpected(MappingError::RESOURCE_LIMIT);
     }
 
@@ -130,7 +133,7 @@ std::expected<Summary, MappingError> projectSummary(std::u16string_view symbol, 
     };
     try {
         Summary result;
-        result.symbol = exchange ? *market_symbols::changeExchangeCode(symbol, exchange) : std::u16string(symbol);
+        result.symbol = construction->materialize();
         result.eventTime = eventTime;
         result.dayId = raw(0);
         result.prevDayId = raw(5);

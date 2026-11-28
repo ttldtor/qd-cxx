@@ -548,18 +548,18 @@ void field(std::vector<std::byte> &out, const c::FieldValue &value) {
 /** Transfer actual parsed records into the existing queue, with bounded explicit busy progress.
  * @param graph Real source/queue graph.
  * @param inputs Complete ordered source records.
+ * @param symbol Physical UTF-16 symbol encoded for each record in this frame.
  */
-void send(Fixture &graph, std::initializer_list<Input> inputs) {
+void send(Fixture &graph, std::initializer_list<Input> inputs, std::u16string_view symbol = u"SYM") {
     std::vector<std::byte> payload;
 
     for (const auto &input : inputs) {
         payload.push_back(std::byte{0xf9});
         number(payload, input.flags);
         payload.push_back(std::byte{0xfd});
-        constexpr std::u16string_view SYMBOL = u"SYM";
-        number(payload, static_cast<std::int64_t>(SYMBOL.size()));
+        number(payload, static_cast<std::int64_t>(symbol.size()));
 
-        for (const auto unit : SYMBOL) {
+        for (const auto unit : symbol) {
             std::array<std::byte, 4> encoded{};
             const auto result = e::writeUtfChar(unit, encoded);
             REQUIRE(result.status == e::Status::OK);
@@ -1245,8 +1245,11 @@ TEST_CASE("receiver pre-offer prepares the full selected Quote group without inv
     auto graph = fixture(schema(), false, false, true);
     auto statistics = std::make_shared<c::detail::DeliveryStatisticsState>();
     auto observer = std::make_shared<Observer>(statistics);
-    const auto routes = bindings();
+    const std::u16string symbol = u"LONG-NATIVE-QUOTE#PHYSICAL";
+    auto routes = bindings();
+    routes[0].valueLimits.symbolUnits = symbol.size();
     a::PreparedSubscriptionBinding derived{0, a::PreparedEventKind::ORDER, MAPPING_LIMITS, {16, 128, 256}};
+    derived.valueLimits.symbolUnits = symbol.size();
     derived.projection = q::EventProjection::QUOTE_ORDERS;
     const std::array selected{routes[0], derived};
 
@@ -1302,7 +1305,7 @@ TEST_CASE("receiver pre-offer prepares the full selected Quote group without inv
     };
     auto handle = std::move(*opened);
     const std::array desired{
-        c::SubscriptionRequest{{graph.local.recordContext(0), u"SYM"}, {}, c::ALL_DELIVERY_PROJECTIONS}};
+        c::SubscriptionRequest{{graph.local.recordContext(0), symbol}, {}, c::ALL_DELIVERY_PROJECTIONS}};
     auto submission = submitTurn();
     auto ticket = handle.replace(desired, submission);
     REQUIRE(ticket);
@@ -1317,12 +1320,14 @@ TEST_CASE("receiver pre-offer prepares the full selected Quote group without inv
         REQUIRE(preparation->groups.size() == 1);
         const auto &group = preparation->groups.front();
         REQUIRE(group.size == 5);
-        CHECK(std::get<q::Quote>(group.values[0].value).bidPrice.toDouble() == 12);
+        const auto &quote = std::get<q::Quote>(group.values[0].value);
+        CHECK(quote.symbol == symbol);
+        CHECK(quote.bidPrice.toDouble() == 12);
         constexpr std::array sourceIds{1, 2, 7, 7};
 
         for (std::size_t index = 0; index < sourceIds.size(); ++index) {
             const auto &order = std::get<q::Order>(group.values[index + 1].value);
-            CHECK(order.symbol == u"SYM");
+            CHECK(order.symbol == symbol);
             CHECK(order.getSourceId() == sourceIds[index]);
             CHECK(order.getPrice() == (index % 2 ? 56 : 12));
             CHECK(order.eventFlags == (index == 2 ? 1 : 0));
@@ -1330,7 +1335,7 @@ TEST_CASE("receiver pre-offer prepares the full selected Quote group without inv
 
         return m::BatchAction::CONTINUE;
     };
-    send(graph, {{0}});
+    send(graph, {{0}}, symbol);
     stageBatch(graph, handle, 1);
     const auto pendingBefore = statistics->snapshot().pendingEvents;
     CHECK(pendingBefore == 5);
