@@ -41,16 +41,30 @@ namespace detail {
 struct SubscriptionStateAccess {
     using PreparedReplace = SubscriptionState::Candidate; ///< Sole owning candidate; keep on the serialized thread.
 
+    /** Construct a desired index whose schema metadata, replacements and detached token controls share one byte domain.
+     * @param schema Immutable origin for validated record contexts.
+     * @param family Immutable selector family.
+     * @param policy Accepted selector domain.
+     * @param index Detached byte bank shared with the enclosing lane's remaining indexes.
+     * @param pressure Optional precise byte rejection on RESOURCE_LIMIT.
+     * @return Empty desired index or a typed error. Detached memberships keep only their own control charged.
+     */
+    [[nodiscard]] static std::expected<SubscriptionState, SubscriptionError>
+    createFunded(const LocalSchema &schema, SubscriptionFamily family, SubscriptionSelectorPolicy policy,
+                 const std::shared_ptr<RecordByteState> &index, RecordBlockError *pressure = nullptr);
+
     /** Stage a complete replacement without publishing entries, memberships or revisions.
      * @param owner Current desired-state owner, which may later move with its reservation.
      * @param requests Borrowed inputs, copied as needed before return.
      * @param work Remaining turn credits, including disposal work for either outcome.
+     * @param pressure Optional byte rejection for a funded index. Other failures leave the value untouched.
      * @return One owning candidate, or typed rejection with the current state preserved. Mutations on the same
      * owner report INVALID_STATE while the candidate is outstanding. Reads remain available.
      */
     [[nodiscard]] static std::expected<PreparedReplace, SubscriptionError>
-    prepareReplace(SubscriptionState &owner, std::span<const SubscriptionRequest> requests, SubscriptionWork &work) {
-        return owner.prepare(SubscriptionState::Command::REPLACE, requests, {}, work);
+    prepareReplace(SubscriptionState &owner, std::span<const SubscriptionRequest> requests, SubscriptionWork &work,
+                   RecordBlockError *pressure = nullptr) {
+        return owner.prepare(SubscriptionState::Command::REPLACE, requests, {}, work, pressure);
     }
 
     /** Borrow staged entries for private collector planning until the next owner move or candidate consumption.

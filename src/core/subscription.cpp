@@ -3,6 +3,9 @@
 
 #include "subscription_state_access.hpp"
 
+#include "funded_record_array.hpp"
+#include "qualified_record_control.hpp"
+
 #include <algorithm>
 #include <limits>
 #include <new>
@@ -12,7 +15,25 @@ namespace org::ttldtor::qdcxx::core {
 
 /** Fixed owner token retained independently of desired entries to prevent address-reuse ABA. */
 struct SubscriptionMembership::Identity {
+    struct Funding;
+    bool funded = false;                    ///< Set only on the allocator-backed Funding subtype.
     mutable bool candidateReserved = false; ///< Accessed only by the serialized desired-state owner and candidate.
+};
+
+/** Pure accounting retained by tokens. Array ownership and mutation stay in the serialized owner/candidate. */
+struct SubscriptionMembership::Identity::Funding final : SubscriptionMembership::Identity {
+    std::shared_ptr<detail::RecordByteState> index; ///< Shared index domain; no operational owner.
+    std::size_t baseBytes = 0; ///< Own control and schema facts are required throughout desired-state operations.
+    mutable detail::RecordByteReservation records;   ///< Schema facts until the serialized owner releases them.
+    mutable detail::RecordByteReservation published; ///< Published desired entries and UTF-16 backing.
+    mutable detail::RecordByteReservation staged;    ///< Candidate, or replaced backing until its destructor finishes.
+
+    /** Bind bookkeeping to the existing lane index.
+     * @param bank Pure domain retained until the last membership control is deallocated.
+     */
+    explicit Funding(std::shared_ptr<detail::RecordByteState> bank) noexcept : index(std::move(bank)) {
+        funded = true;
+    }
 };
 
 SubscriptionState::Candidate::Candidate(const SubscriptionState &owner) noexcept
@@ -24,6 +45,11 @@ SubscriptionState::Candidate::~Candidate() {
     if (identity_) {
         entries_.reset();
         symbols_.reset();
+
+        if (identity_->funded) {
+            static_cast<const SubscriptionMembership::Identity::Funding &>(*identity_).staged = {};
+        }
+
         identity_->candidateReserved = false;
     }
 }
@@ -173,7 +199,21 @@ SubscriptionSelectorPolicy SubscriptionState::selectorPolicy() const noexcept {
 }
 
 SubscriptionState::SubscriptionState() noexcept = default;
-SubscriptionState::~SubscriptionState() = default;
+
+void SubscriptionState::releaseFundedBacking() noexcept {
+    if (identity_ && identity_->funded) {
+        const auto &funding = static_cast<const SubscriptionMembership::Identity::Funding &>(*identity_);
+        records_.reset();
+        entries_.reset();
+        symbols_.reset();
+        funding.records = {};
+        funding.published = {};
+    }
+}
+
+SubscriptionState::~SubscriptionState() {
+    releaseFundedBacking();
+}
 
 SubscriptionState::SubscriptionState(SubscriptionState &&other) noexcept {
     *this = std::move(other);
@@ -184,6 +224,7 @@ SubscriptionState &SubscriptionState::operator=(SubscriptionState &&other) noexc
         return *this;
     }
 
+    releaseFundedBacking();
     records_ = std::move(other.records_);
     recordCount_ = std::exchange(other.recordCount_, 0);
     identity_ = std::move(other.identity_);
@@ -204,6 +245,28 @@ std::expected<SubscriptionState, SubscriptionError> SubscriptionState::create(co
                                                                               SubscriptionFamily family,
                                                                               SubscriptionLimits limits,
                                                                               SubscriptionSelectorPolicy policy) {
+    return createImpl(schema, family, limits, policy, {}, nullptr);
+}
+
+std::expected<SubscriptionState, SubscriptionError> detail::SubscriptionStateAccess::createFunded(
+    const LocalSchema &schema, SubscriptionFamily family, SubscriptionSelectorPolicy policy,
+    const std::shared_ptr<RecordByteState> &index, RecordBlockError *pressure) {
+    if (!index) {
+        return std::unexpected(SubscriptionError::INVALID_STATE);
+    }
+
+    // Borrowed duplicate inputs consume work only. Physical arrays are admitted together by their actual bytes.
+    constexpr auto REPRESENTABLE = std::numeric_limits<std::size_t>::max();
+    const SubscriptionLimits limits{schema.records().size(), REPRESENTABLE, REPRESENTABLE, REPRESENTABLE,
+                                    REPRESENTABLE,           REPRESENTABLE, REPRESENTABLE};
+
+    return SubscriptionState::createImpl(schema, family, limits, policy, index, pressure);
+}
+
+std::expected<SubscriptionState, SubscriptionError>
+SubscriptionState::createImpl(const LocalSchema &schema, SubscriptionFamily family, SubscriptionLimits limits,
+                              SubscriptionSelectorPolicy policy, const std::shared_ptr<detail::RecordByteState> &index,
+                              detail::RecordBlockError *pressure) {
     if (family != SubscriptionFamily::STREAM && family != SubscriptionFamily::TICKER &&
         family != SubscriptionFamily::HISTORY) {
         return std::unexpected(SubscriptionError::INVALID_STATE);
@@ -227,10 +290,31 @@ std::expected<SubscriptionState, SubscriptionError> SubscriptionState::create(co
         state.family_ = family;
         state.selectorPolicy_ = policy;
         state.limits_ = limits;
-        state.identity_ = std::make_shared<SubscriptionMembership::Identity>();
 
-        if (count != 0) {
-            state.records_ = std::make_unique<Record[]>(count);
+        if (index) {
+            using Funding = SubscriptionMembership::Identity::Funding;
+            constexpr auto qualified = detail::qualifiedRecordControlBytes<Funding>();
+
+            if (!qualified) {
+                return std::unexpected(SubscriptionError::INVALID_STATE);
+            }
+
+            const auto control = *qualified;
+            const auto records = detail::recordArrayBytes<Record>(count);
+            detail::RecordByteReservation all(index, detail::recordByteSum(control, records));
+            auto paid = all.transferToAllocator(control);
+            auto identity =
+                std::allocate_shared<Funding>(detail::RecordBlockAllocator<Funding>{*paid, false, true}, index);
+            identity->baseBytes = detail::recordByteSum(control, records);
+            state.identity_ = identity;
+            identity->records = std::move(all);
+            state.records_ = detail::prepaidRecordArray<Record>(count, records);
+        } else {
+            state.identity_ = std::make_shared<SubscriptionMembership::Identity>();
+
+            if (count != 0) {
+                state.records_ = std::make_unique<Record[]>(count);
+            }
         }
 
         for (std::size_t i = 0; i < count; ++i) {
@@ -241,6 +325,12 @@ std::expected<SubscriptionState, SubscriptionError> SubscriptionState::create(co
         state.recordCount_ = count;
 
         return state;
+    } catch (detail::RecordBlockError error) {
+        if (pressure) {
+            *pressure = error;
+        }
+
+        return std::unexpected(SubscriptionError::RESOURCE_LIMIT);
     } catch (const std::bad_alloc &) {
         return std::unexpected(SubscriptionError::ALLOCATION_FAILURE);
     }
@@ -248,7 +338,8 @@ std::expected<SubscriptionState, SubscriptionError> SubscriptionState::create(co
 
 std::expected<SubscriptionState::Candidate, SubscriptionError>
 SubscriptionState::prepare(Command command, std::span<const SubscriptionRequest> requests,
-                           std::span<const SubscriptionKey> keys, SubscriptionWork &work) {
+                           std::span<const SubscriptionKey> keys, SubscriptionWork &work,
+                           detail::RecordBlockError *pressure) {
     try {
         charge(work.commands, 1);
 
@@ -463,12 +554,28 @@ SubscriptionState::prepare(Command command, std::span<const SubscriptionRequest>
 
         Candidate candidate(*this);
 
-        if (candidateSize != 0) {
-            candidate.entries_ = std::make_unique<SubscriptionEntry[]>(candidateSize);
-        }
+        if (identity_->funded) {
+            const auto &funding = static_cast<const SubscriptionMembership::Identity::Funding &>(*identity_);
+            const auto entries = detail::recordArrayBytes<SubscriptionEntry>(candidateSize);
+            const auto symbols = detail::recordArrayBytes<char16_t>(candidateUnits);
+            const auto bytes = detail::recordByteSum(entries, symbols);
 
-        if (candidateUnits != 0) {
-            candidate.symbols_ = std::make_unique_for_overwrite<char16_t[]>(candidateUnits);
+            // This operation must preserve its own published arrays until candidate commit.
+            if (bytes > funding.index->capacity - funding.baseBytes - funding.published.size()) {
+                throw detail::RecordBlockError::CAPACITY_EXCEEDED;
+            }
+
+            funding.staged = detail::RecordByteReservation(funding.index, bytes);
+            candidate.entries_ = detail::prepaidRecordArray<SubscriptionEntry>(candidateSize, entries);
+            candidate.symbols_ = detail::prepaidRecordArray<char16_t>(candidateUnits, symbols);
+        } else {
+            if (candidateSize != 0) {
+                candidate.entries_ = std::make_unique<SubscriptionEntry[]>(candidateSize);
+            }
+
+            if (candidateUnits != 0) {
+                candidate.symbols_ = std::make_unique_for_overwrite<char16_t[]>(candidateUnits);
+            }
         }
 
         std::size_t entryOffset = 0;
@@ -526,6 +633,12 @@ SubscriptionState::prepare(Command command, std::span<const SubscriptionRequest>
         candidate.changed_ = true;
 
         return candidate;
+    } catch (detail::RecordBlockError error) {
+        if (pressure) {
+            *pressure = error;
+        }
+
+        return std::unexpected(SubscriptionError::RESOURCE_LIMIT);
     } catch (const Rejected &rejection) {
         return std::unexpected(rejection.error);
     } catch (const std::bad_alloc &) {
@@ -545,6 +658,12 @@ std::expected<SubscriptionChange, SubscriptionError> SubscriptionState::publish(
     if (candidate.changed_) {
         entries_.swap(candidate.entries_);
         symbols_.swap(candidate.symbols_);
+
+        if (identity_->funded) {
+            const auto &funding = static_cast<const SubscriptionMembership::Identity::Funding &>(*identity_);
+            std::swap(funding.staged, funding.published);
+        }
+
         size_ = candidate.size_;
         symbolUnits_ = candidate.symbolUnits_;
         lastActivation_ = candidate.lastActivation_;

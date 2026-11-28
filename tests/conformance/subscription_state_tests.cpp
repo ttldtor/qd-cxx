@@ -3,6 +3,8 @@
 
 #include "qd/core/subscription.hpp"
 
+#include "../../src/core/funded_record_array.hpp"
+#include "../../src/core/qualified_record_control.hpp"
 #include "../../src/core/subscription_state_access.hpp"
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
@@ -20,6 +22,8 @@ namespace c = org::ttldtor::qdcxx::core;
 
 bool allocationFaultActive = false;       ///< Scoped only around the production API call, never assertions.
 std::size_t allocationsBeforeFailure = 0; ///< Successful requests permitted in the active fault scope.
+std::size_t observedArrayDeletes = 0;     ///< Matching global array releases while the allocation witness is active.
+std::size_t observedBytes = 0;            ///< Total actual requests seen during the current isolated allocation scope.
 std::size_t observedAllocations = 0;      ///< Requests actually observed in the most recent fault scope.
 
 /** Limit ordinary allocations in this isolated single-threaded test executable. */
@@ -31,6 +35,8 @@ class AllocationFault {
     explicit AllocationFault(std::size_t successful) {
         allocationsBeforeFailure = successful;
         observedAllocations = 0;
+        observedBytes = 0;
+        observedArrayDeletes = 0;
         allocationFaultActive = true;
     }
 
@@ -119,6 +125,7 @@ void unchanged(const c::SubscriptionState &owner, const c::SubscriptionMembershi
 void *operator new(std::size_t count) {
     if (allocationFaultActive) {
         ++observedAllocations;
+        observedBytes += count;
 
         if (allocationsBeforeFailure == 0) {
             throw std::bad_alloc{};
@@ -142,6 +149,42 @@ void *operator new[](std::size_t count) {
     return ::operator new(count);
 }
 
+/** Route the nonthrowing allocation form through the same observed replaceable scalar allocator.
+ * @param count Actual request size.
+ * @param tag Standard nonthrowing allocation selection.
+ * @return Matching ordinary storage, or null when the observed allocator rejects the request.
+ */
+void *operator new(std::size_t count, const std::nothrow_t &tag) noexcept {
+    static_cast<void>(tag);
+    try {
+        return ::operator new(count);
+    } catch (const std::bad_alloc &) {
+        return nullptr;
+    }
+}
+
+/** Pair nonthrowing array allocation with this executable's ordinary array release. */
+void *operator new[](std::size_t count, const std::nothrow_t &tag) noexcept {
+    static_cast<void>(tag);
+    try {
+        return ::operator new[](count);
+    } catch (const std::bad_alloc &) {
+        return nullptr;
+    }
+}
+
+/** Match nonthrowing scalar allocation if element construction throws. */
+void operator delete(void *storage, const std::nothrow_t &tag) noexcept {
+    static_cast<void>(tag);
+    ::operator delete(storage);
+}
+
+/** Match nonthrowing array allocation if element construction throws. */
+void operator delete[](void *storage, const std::nothrow_t &tag) noexcept {
+    static_cast<void>(tag);
+    ::operator delete[](storage);
+}
+
 /** Release ordinary test storage.
  * @param storage Pointer supplied by the matching allocation route.
  */
@@ -153,6 +196,10 @@ void operator delete(void *storage) noexcept {
  * @param storage Pointer supplied by the matching allocation route.
  */
 void operator delete[](void *storage) noexcept {
+    if (allocationFaultActive) {
+        ++observedArrayDeletes;
+    }
+
     std::free(storage);
 }
 
@@ -171,6 +218,11 @@ void operator delete(void *storage, std::size_t count) noexcept {
  */
 void operator delete[](void *storage, std::size_t count) noexcept {
     static_cast<void>(count);
+
+    if (allocationFaultActive) {
+        ++observedArrayDeletes;
+    }
+
     std::free(storage);
 }
 
@@ -763,4 +815,200 @@ TEST_CASE("subscription creation allocation failures and allocation-free clear a
     REQUIRE(result);
     CHECK(result->changed);
     CHECK(observedAllocations == 0);
+}
+
+TEST_CASE("funded desired index pays exact allocation requests and preserves detached membership lifetime") {
+    using Access = c::detail::SubscriptionStateAccess;
+    using Error = c::detail::RecordBlockError;
+    const auto source = schema();
+    const std::array first{request(source, u"ALPHA")};
+    const std::array next{request(source, u"BRAVO")};
+    constexpr std::size_t ROOM = 1024 * 1024;
+    constexpr auto NO_FAULT = std::numeric_limits<std::size_t>::max();
+    const auto create = [&](const c::detail::RecordByteBudget &budget, Error *pressure = nullptr) {
+        return Access::createFunded(source, c::SubscriptionFamily::TICKER, c::SubscriptionSelectorPolicy::EXACT_ONLY,
+                                    budget.state(), pressure);
+    };
+
+    if constexpr (!c::detail::qualifiedRecordControlBytes<int>()) {
+        c::detail::RecordByteBudget probe(ROOM);
+        auto result = [&] {
+            AllocationFault noBacking(0);
+
+            return create(probe);
+        }();
+        REQUIRE_FALSE(result);
+        CHECK(result.error() == c::SubscriptionError::INVALID_STATE);
+        CHECK(observedAllocations == 0);
+        CHECK(probe.usedBytes() == 0);
+
+        return;
+    }
+
+    std::size_t base = 0;
+    std::size_t entry = 0;
+    std::size_t createAllocations = 0;
+    std::size_t entryAllocations = 0;
+
+    {
+        c::detail::RecordByteBudget probe(ROOM);
+        auto owner = [&] {
+            AllocationFault scope(NO_FAULT);
+
+            return create(probe);
+        }();
+        base = observedBytes;
+        createAllocations = observedAllocations;
+        REQUIRE(owner);
+        REQUIRE(probe.usedBytes() == base);
+        auto work = turn();
+        const auto applied = [&] {
+            AllocationFault scope(NO_FAULT);
+
+            return owner->replace(first, work);
+        }();
+        entry = observedBytes;
+        entryAllocations = observedAllocations;
+        REQUIRE(applied);
+        REQUIRE(entry > 0);
+        CHECK(probe.usedBytes() == base + entry);
+    }
+
+    for (std::size_t ordinal = 0; ordinal < createAllocations; ++ordinal) {
+        c::detail::RecordByteBudget probe(ROOM);
+        const auto failed = [&] {
+            AllocationFault scope(ordinal);
+
+            return create(probe);
+        }();
+        REQUIRE_FALSE(failed);
+        CHECK(failed.error() == c::SubscriptionError::ALLOCATION_FAILURE);
+        CHECK(probe.usedBytes() == 0);
+    }
+
+    c::detail::RecordByteBudget exact(base + 2 * entry);
+    c::SubscriptionMembership token;
+    {
+        auto owner = create(exact);
+        REQUIRE(owner);
+        auto work = turn();
+        REQUIRE(owner->replace(first, work));
+        token = owner->entries().front().membership;
+
+        for (std::size_t ordinal = 0; ordinal < entryAllocations; ++ordinal) {
+            work = turn();
+            const auto failed = [&] {
+                AllocationFault scope(ordinal);
+
+                return owner->replace(next, work);
+            }();
+            REQUIRE_FALSE(failed);
+            CHECK(failed.error() == c::SubscriptionError::ALLOCATION_FAILURE);
+            unchanged(*owner, token, 1, u"ALPHA");
+            CHECK(exact.usedBytes() == base + entry);
+        }
+
+        {
+            c::detail::RecordByteReservation occupied(exact.state(), 1);
+            Error reason{};
+            work = turn();
+            auto refused = Access::prepareReplace(*owner, next, work, &reason);
+            REQUIRE_FALSE(refused);
+            CHECK(reason == Error::WOULD_BLOCK);
+            unchanged(*owner, token, 1, u"ALPHA");
+        }
+
+        work = turn();
+        auto retry = Access::prepareReplace(*owner, next, work);
+        REQUIRE(retry);
+        CHECK(exact.usedBytes() == exact.state()->capacity);
+        REQUIRE(Access::commitReplace(*owner, std::move(*retry)));
+        CHECK(exact.usedBytes() == base + entry);
+        CHECK_FALSE(owner->isCurrent(token));
+    }
+    REQUIRE(exact.usedBytes() > 0);
+    CHECK(exact.usedBytes() < base);
+    token = {};
+    CHECK(exact.usedBytes() == 0);
+
+    c::detail::RecordByteBudget shortBase(base - 1);
+    Error reason{};
+    REQUIRE_FALSE(create(shortBase, &reason));
+    CHECK(reason == Error::CAPACITY_EXCEEDED);
+    CHECK(shortBase.usedBytes() == 0);
+
+    c::detail::RecordByteBudget shortEntry(base + entry - 1);
+    auto owner = create(shortEntry);
+    REQUIRE(owner);
+    auto work = turn();
+    REQUIRE_FALSE(Access::prepareReplace(*owner, first, work, &reason));
+    CHECK(reason == Error::CAPACITY_EXCEEDED);
+    CHECK(shortEntry.usedBytes() == base);
+
+    c::detail::RecordByteBudget shortReplace(base + 2 * entry - 1);
+    auto published = create(shortReplace);
+    REQUIRE(published);
+    work = turn();
+    REQUIRE(published->replace(first, work));
+    work = turn();
+    REQUIRE_FALSE(Access::prepareReplace(*published, next, work, &reason));
+    CHECK(reason == Error::CAPACITY_EXCEEDED);
+    CHECK(shortReplace.usedBytes() == base + entry);
+    CHECK(published->entries().front().key.symbol == u"ALPHA");
+}
+
+namespace {
+/** Nontrivial element exercises array cookies and matching placement delete on partial construction. */
+struct PartialElement {
+    struct Failed {};
+
+    static inline std::size_t attempts = 0;
+    static inline std::size_t destroyed = 0;
+
+    PartialElement() {
+        if (++attempts == 3) {
+            throw Failed{};
+        }
+    }
+
+    ~PartialElement() {
+        ++destroyed;
+    }
+};
+
+struct alignas(2 * __STDCPP_DEFAULT_NEW_ALIGNMENT__) OverAlignedElement {};
+
+struct CustomArrayDelete {
+    static void operator delete[](void *, std::size_t) noexcept;
+};
+
+static_assert(!c::detail::FundedArrayElement<OverAlignedElement>);
+static_assert(!c::detail::FundedArrayElement<CustomArrayDelete>);
+} // namespace
+
+TEST_CASE("funded array measurement and partial construction use one matching physical request") {
+    constexpr std::size_t COUNT = 4;
+    PartialElement::attempts = PartialElement::destroyed = 0;
+    std::size_t bytes = 0;
+    {
+        AllocationFault noAllocation(0);
+        bytes = c::detail::recordArrayBytes<PartialElement>(COUNT);
+    }
+    REQUIRE(observedAllocations == 0);
+    REQUIRE(PartialElement::attempts == 0);
+    c::detail::RecordByteBudget domain(bytes);
+    bool failed = false;
+    try {
+        c::detail::RecordByteReservation paid(domain.state(), bytes);
+        AllocationFault allowOne(1);
+        (void)c::detail::prepaidRecordArray<PartialElement>(COUNT, paid.size());
+    } catch (PartialElement::Failed) {
+        failed = true;
+    }
+    REQUIRE(failed);
+    CHECK(observedAllocations == 1);
+    CHECK(observedBytes == bytes);
+    CHECK(observedArrayDeletes == 1);
+    CHECK(PartialElement::destroyed == 2);
+    CHECK(domain.usedBytes() == 0);
 }
