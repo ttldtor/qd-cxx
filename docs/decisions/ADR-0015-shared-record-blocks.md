@@ -63,9 +63,20 @@ There is no record-count ceiling: byte capacity and representable sizes bound ad
 `payloadCopyBytes` counts symbol and engaged payload bytes; scalar/tag/nullable descriptor storage is
 reported as `fieldDescriptorBytes`. `rowDescriptorBytes`, `recordMetadataBytes` and `paddingBytes`
 complete the packed-array equation. `backingAllocationBytes`, `controlAllocationBytes` and the observed
-allocation count describe actual allocator requests for the block. Control-layout measurement is cached per concrete type and constructor signature; argument values do not change this allocator/control layout. Cold probes allocate no memory and are counted separately from runtime allocations. Binding control and byte-domain
-control requests are reported separately; they are not repeated per block. Instrumented allocation
-checks compare the two block requests to these counters on the qualified implementations.
+allocation count describe actual allocator requests for the block. Control-layout measurement is
+cached per concrete type and constructor signature; argument values do not change this layout.
+The first probe stops before allocating the control or constructing the object. Its internal exception
+can allocate temporary exception storage, as in the [GCC runtime](https://github.com/gcc-mirror/gcc/blob/releases/gcc-13.3.0/libstdc%2B%2B-v3/libsupc%2B%2B/eh_alloc.cc#L369-L399).
+An observer that intercepts only operator new does not account for that storage. These counters describe block
+requests; they do not measure the whole process heap. Binding and byte-domain control requests are
+reported separately and are not repeated per block. Instrumented checks compare the two block
+requests to these counters on the qualified implementations.
+
+When an admission transaction needs the complete control fee before its first allocation, the private
+qualified path uses the size of the actual STL rebound control type. It checks the compiler, STL and
+ABI profile and rejects an unsupported layout before probing or allocating. This path makes no
+runtime measurement allocation. Ordinary failure handling can still use exceptions; process heap
+usage and RSS require separate measurement.
 
 `schemaStorageBytes` is the existing `LocalSchema::storageBytes()` capacity model. It includes fixed
 objects, container capacities, conservative inline string capacity and shared provenance attribution;
