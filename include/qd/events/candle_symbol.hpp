@@ -15,6 +15,10 @@
 #include <variant>
 
 namespace org::ttldtor::qdcxx::events {
+namespace detail {
+struct CandleRestore;
+}
+
 /** One of the seven supported Candle attribute values; custom data-type strings remain open-ended. */
 using CandleAttribute = std::variant<CandleExchange, CandlePrice, CandleSession, CandlePeriod, CandleAlignment,
                                      CandlePriceLevel, CandleDataType>;
@@ -26,6 +30,7 @@ using CandleAttribute = std::variant<CandleExchange, CandlePrice, CandleSession,
  * No ambient properties, runtime, callbacks or caches are used.
  */
 class CandleSymbol final {
+    friend struct detail::CandleRestore;
     struct State;
     std::shared_ptr<const State> state_;
     /** @param state Fully initialized immutable owned candidate. */

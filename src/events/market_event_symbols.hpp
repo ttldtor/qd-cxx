@@ -4,6 +4,7 @@
 
 #include "owned_event_fields.hpp"
 #include <cstddef>
+#include <initializer_list>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -11,6 +12,63 @@
 namespace org::ttldtor::qdcxx::events::market_symbols::detail {
 namespace fields = events::detail::owned_fields;
 using SymbolBuilder = fields::StringBuilder;
+
+/** Shared physical symbol boundaries and Java attribute scanner for caller-owned editing storage. */
+std::size_t attributeOffset(std::u16string_view symbol) noexcept;
+std::u16string_view baseView(std::u16string_view symbol) noexcept;
+std::size_t nextAttribute(std::u16string_view symbol, std::size_t equals) noexcept;
+std::optional<std::u16string_view> attributeView(std::u16string_view symbol, std::u16string_view key);
+
+/** Scan the current text after each edit. Replacements consist solely of independent borrowed parts.
+ * Positions deliberately follow Java's ordering, including a search for '=' across commas.
+ */
+template <class Read, class Replace>
+void editAttribute(Read read, Replace replace, std::u16string_view key, std::optional<std::u16string_view> value) {
+    const auto offset = attributeOffset(read());
+
+    if (offset == read().size()) {
+        if (value)
+            replace(offset, 0, {u"{", key, u"=", *value, u"}"});
+
+        return;
+    }
+
+    auto position = offset + 1;
+    bool added = false;
+
+    while (position < read().size()) {
+        const auto text = read();
+        const auto equals = text.find(u'=', position);
+
+        if (equals == text.npos)
+            break;
+
+        const auto next = nextAttribute(text, equals);
+        const auto comparison = text.substr(position, equals - position).compare(key);
+
+        if (comparison == 0 && (!value || added)) {
+            if (next != text.size())
+                replace(position, next - position, {});
+            else if (position == offset + 1)
+                replace(offset, text.size() - offset, {});
+            else
+                replace(position - 1, next - position, {});
+        } else if (value && (comparison == 0 || (comparison > 0 && !added))) {
+            if (comparison == 0)
+                replace(position, next - position - 1, {key, u"=", *value});
+            else
+                replace(position, 0, {key, u"=", *value, u","});
+
+            added = true;
+            position += key.size() + value->size() + 2;
+        } else {
+            position = next;
+        }
+    }
+
+    if (value && !added)
+        replace(position - 1, 0, {u",", key, u"=", *value});
+}
 
 /** Count prefix, regional suffix and tail without wrapping.
  * @param prefix First slice length in UTF-16 units.

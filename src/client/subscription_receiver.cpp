@@ -147,6 +147,7 @@ struct ReceiverRoute {
 struct ReceiverPlan {
     // Members are destroyed in reverse declaration order. Keep the backing charged until all routes are gone.
     core::detail::RecordByteReservation backing;
+    std::shared_ptr<core::detail::RecordByteState> callbackChild; ///< Exact detached generation supplied at open.
     ReceiverPlan() = default;
     ReceiverPlan(ReceiverPlan &&) noexcept = default;
     ReceiverPlan &operator=(ReceiverPlan &&) = delete;
@@ -401,7 +402,7 @@ void prepayProjection(ReceiverProjectionWork &work, ReceiverProjectionWork amoun
  */
 std::expected<SubscriptionProjection, ReceiverProjectionFailure>
 projectPrepared(const mux::MuxRecordView &record, const detail::ReceiverRoute &route,
-                std::optional<events::DerivedOrderRole> role) {
+                std::optional<events::DerivedOrderRole> role, const events::detail::CandleFunding *funding = nullptr) {
     const bool textMessage = std::holds_alternative<events::PreparedTextMessage>(route.mapping);
     const bool textConfiguration = std::holds_alternative<events::PreparedTextConfiguration>(route.mapping);
     const bool order = std::holds_alternative<events::PreparedOrder>(route.mapping);
@@ -654,7 +655,9 @@ projectPrepared(const mux::MuxRecordView &record, const detail::ReceiverRoute &r
     }
 
     if (const auto *prepared = std::get_if<detail::CandleReceiverMapping>(&route.mapping)) {
-        const auto symbol = prepared->routes.restore(prepared->localId, record.symbol);
+        const auto symbol = funding ? events::detail::CandleRestore::restore(prepared->routes, prepared->localId,
+                                                                             record.symbol, *funding)
+                                    : prepared->routes.restore(prepared->localId, record.symbol);
 
         if (!symbol)
             return std::unexpected(candleFailure(symbol.error()));
@@ -843,9 +846,11 @@ std::size_t SubscriptionBatch::eventCount() const noexcept {
     return count;
 }
 
+namespace detail {
+namespace {
 std::expected<SubscriptionProjectionGroup, ReceiverProjectionFailure>
-detail::projectReceiverRecord(const ReceiverPlan &plan, const mux::MuxRecordView &record,
-                              ReceiverProjectionWork &work) {
+projectRecord(const ReceiverPlan &plan, const mux::MuxRecordView &record, ReceiverProjectionWork &work,
+              const events::detail::CandleFunding *funding) {
     try {
         debit(work.visits, 1);
         const auto mask = record.projections.mask;
@@ -911,7 +916,7 @@ detail::projectReceiverRecord(const ReceiverPlan &plan, const mux::MuxRecordView
                 return {};
             }
 
-            auto projected = projectPrepared(record, *native, {});
+            auto projected = projectPrepared(record, *native, {}, funding);
 
             if (!projected) {
                 return std::unexpected(projected.error());
@@ -954,6 +959,34 @@ detail::projectReceiverRecord(const ReceiverPlan &plan, const mux::MuxRecordView
         return std::unexpected(ReceiverProjectionFailure{error});
     }
 }
+
+} // namespace
+
+std::expected<SubscriptionProjectionGroup, ReceiverProjectionFailure>
+projectReceiverRecord(const ReceiverPlan &plan, const mux::MuxRecordView &record, ReceiverProjectionWork &work) {
+    return projectRecord(plan, record, work, nullptr);
+}
+
+std::expected<SubscriptionProjectionGroup, FundedProjectionFailure>
+projectFundedReceiverRecord(const ReceiverPlan &plan, const mux::MuxRecordView &record, ReceiverProjectionWork &work,
+                            const events::detail::CandleFunding &funding) {
+    try {
+        if (!plan.callbackChild || plan.callbackChild != funding.child ||
+            plan.callbackChild.owner_before(funding.child) || funding.child.owner_before(plan.callbackChild))
+            return std::unexpected(FundedProjectionFailure{core::detail::RecordBlockError::WRONG_CONTEXT});
+
+        const events::detail::CandleFunding registered{plan.callbackChild, funding.fixedBytes};
+        auto projected = projectRecord(plan, record, work, &registered);
+
+        if (!projected)
+            return std::unexpected(FundedProjectionFailure{projected.error()});
+
+        return std::move(*projected);
+    } catch (core::detail::RecordBlockError pressure) {
+        return std::unexpected(FundedProjectionFailure{pressure});
+    }
+}
+} // namespace detail
 
 std::expected<SubscriptionProjectionGroup, ReceiverProjectionFailure>
 SubscriptionBatch::projectAll(std::size_t index, ReceiverProjectionWork &work) const {
@@ -1149,6 +1182,7 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
                 prepaid = &*standalone;
             }
 
+            plan.callbackChild = admission->grants.callback;
             plan.backing = prepaid->takePlan(bytes);
         }
 

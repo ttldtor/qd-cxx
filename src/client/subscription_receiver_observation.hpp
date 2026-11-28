@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 #pragma once
 
+#include "../events/candle_restore_plan.hpp"
 #include "../mux/queue_schedule.hpp"
 #include "qd/client/subscription_receiver.hpp"
 #include "qd/collectors/ticker.hpp"
@@ -77,6 +78,14 @@ struct ReceiverPreOffer {
  */
 [[nodiscard]] std::expected<SubscriptionProjectionGroup, ReceiverProjectionFailure>
 projectReceiverRecord(const ReceiverPlan &plan, const mux::MuxRecordView &record, ReceiverProjectionWork &work);
+/** Materialize the prospective row through its actual route with the same detached callback child supplied at
+ * registration. Physical pressure remains distinguishable from public mapping and logical-work errors. Only a pre-offer
+ * transaction may use this entry point.
+ */
+using FundedProjectionFailure = std::variant<ReceiverProjectionFailure, core::detail::RecordBlockError>;
+[[nodiscard]] std::expected<SubscriptionProjectionGroup, FundedProjectionFailure>
+projectFundedReceiverRecord(const ReceiverPlan &plan, const mux::MuxRecordView &record, ReceiverProjectionWork &work,
+                            const events::detail::CandleFunding &funding);
 /** Project one actual owner-borrowed TICKER value through its already prepared native route.
  * @param plan Exact live adapter plan, borrowed only within the validated queue visitor.
  * @param value Current collector value, borrowed until the visitor returns.

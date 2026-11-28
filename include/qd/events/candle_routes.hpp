@@ -60,6 +60,7 @@ struct CandlePhysicalRoute {
  */
 class PreparedCandleRoutes {
     friend struct detail::CandleRouteStorage;
+    friend struct detail::CandleRestore;
 
     struct Entry {
         std::int32_t recordId;

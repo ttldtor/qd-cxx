@@ -178,7 +178,15 @@ bool hasAttributes(std::optional<std::u16string_view> symbol) noexcept {
     return symbol && lengthWithoutAttributes(*symbol) < symbol->size();
 }
 
-namespace {
+namespace detail {
+std::size_t attributeOffset(std::u16string_view symbol) noexcept {
+    return lengthWithoutAttributes(symbol);
+}
+
+std::u16string_view baseView(std::u16string_view symbol) noexcept {
+    return symbol.substr(0, baseLength(symbol, lengthWithoutAttributes(symbol)));
+}
+
 /** Locate the next attribute after an already found value separator.
  * Attribute scanning deliberately searches past commas for '=' as Java does.
  * @param symbol Borrowed exact UTF-16 input; no storage is retained.
@@ -191,25 +199,34 @@ std::size_t nextAttribute(std::u16string_view symbol, std::size_t equals) noexce
     return comma == std::u16string_view::npos ? symbol.size() : comma + 1;
 }
 
-/** Erase a scanned attribute and its adjoining separator, or the sole attribute block.
- * @param symbol Caller-owned mutable UTF-16 string; no reference is retained.
- * @param length Recognized opening-brace offset, preserved while removing attributes.
- * @param begin Scanned key offset, at least length + 1 and within symbol.
- * @param next Scanned next-key offset, at most symbol.size() and greater than begin.
- * @throws std::out_of_range A supplied erase offset is outside symbol; valid scanner offsets cannot cause this.
- */
-void dropAttribute(std::u16string &symbol, std::size_t length, std::size_t begin, std::size_t next) {
-    if (next == symbol.size()) {
-        if (begin == length + 1) {
-            symbol.resize(length);
-        } else {
-            symbol.erase(begin - 1, next - begin);
-        }
-    } else {
-        symbol.erase(begin, next - begin);
-    }
-}
+std::optional<std::u16string_view> attributeView(std::u16string_view symbol, std::u16string_view key) {
+    const auto offset = attributeOffset(symbol);
 
+    if (offset == symbol.size())
+        return std::nullopt;
+
+    auto position = offset + 1;
+
+    while (position < symbol.size()) {
+        const auto equals = symbol.find(u'=', position);
+
+        if (equals == symbol.npos)
+            break;
+
+        const auto next = nextAttribute(symbol, equals);
+
+        if (symbol.substr(position, equals - position) == key) {
+            return symbol.substr(equals + 1, next - equals - 2);
+        }
+
+        position = next;
+    }
+
+    return std::nullopt;
+}
+} // namespace detail
+
+namespace {
 /** Check key presence before inspecting a symbol or allocating its result.
  * @param key Optional borrowed UTF-16 key; empty is valid and nullopt is invalid.
  * @return Borrowed key view with the same lifetime as the caller's input; no storage is retained.
@@ -228,33 +245,7 @@ std::optional<std::u16string> getAttributeStringByKey(std::optional<std::u16stri
                                                       std::optional<std::u16string_view> key) {
     const auto requiredKey = requireKey(key);
 
-    if (!hasAttributes(symbol)) {
-        return std::nullopt;
-    }
-
-    auto position = lengthWithoutAttributes(*symbol) + 1;
-
-    while (position < symbol->size()) {
-        const auto equals = symbol->find(u'=', position);
-
-        if (equals == std::u16string_view::npos) {
-            break;
-        }
-
-        const auto next = nextAttribute(*symbol, equals);
-
-        if (symbol->substr(position, equals - position) == requiredKey) {
-            if (next - 1 < equals + 1) {
-                throw std::out_of_range("Invalid attribute value substring range");
-            }
-
-            return std::u16string(symbol->substr(equals + 1, next - equals - 2));
-        }
-
-        position = next;
-    }
-
-    return std::nullopt;
+    return detail::fields::ownNullableText(detail::attributeView(symbol.value_or(u""), requiredKey));
 }
 
 std::optional<std::u16string> changeAttributeStringByKey(std::optional<std::u16string_view> symbol,
@@ -267,55 +258,26 @@ std::optional<std::u16string> changeAttributeStringByKey(std::optional<std::u16s
     }
 
     std::u16string result(symbol.value_or(u""));
-    const auto length = lengthWithoutAttributes(result);
-
-    if (length == result.size()) {
-        if (value) {
-            result.append(u"{").append(requiredKey).append(u"=").append(*value).append(u"}");
-        }
-
-        return result;
-    }
-
-    auto position = length + 1;
-    bool added = false;
-
-    while (position < result.size()) {
-        const auto equals = result.find(u'=', position);
-
-        if (equals == std::u16string::npos) {
-            break;
-        }
-
-        const auto next = nextAttribute(result, equals);
-        const auto comparison = std::u16string_view(result).substr(position, equals - position).compare(requiredKey);
-
-        if (comparison == 0 && (!value || added)) {
-            dropAttribute(result, length, position, next);
-        } else if (value && (comparison == 0 || (comparison > 0 && !added))) {
-            std::u16string attribute(requiredKey);
-            attribute.append(u"=").append(*value);
-            const auto advance = attribute.size() + 1;
-
-            if (comparison == 0) {
-                result.replace(position, next - position - 1, attribute);
+    detail::editAttribute(
+        [&] {
+            return std::u16string_view(result);
+        },
+        [&](std::size_t at, std::size_t count, std::initializer_list<std::u16string_view> parts) {
+            if (parts.size() == 0) {
+                result.erase(at, count);
+            } else if (at == result.size()) {
+                for (const auto part : parts)
+                    result.append(part);
             } else {
-                attribute.push_back(u',');
-                result.insert(position, attribute);
+                std::u16string attribute;
+
+                for (const auto part : parts)
+                    attribute.append(part);
+
+                result.replace(at, count, attribute);
             }
-
-            added = true;
-            position += advance;
-        } else {
-            position = next;
-        }
-    }
-
-    if (value && !added) {
-        std::u16string attribute(u",");
-        attribute.append(requiredKey).append(u"=").append(*value);
-        result.insert(position - 1, attribute);
-    }
+        },
+        requiredKey, value);
 
     return result;
 }

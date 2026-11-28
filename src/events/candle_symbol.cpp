@@ -1,10 +1,15 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/candle_symbol.hpp"
+#include "../core/shared_record_block.hpp"
+#include "../detail/java_double.hpp"
+#include "candle_restore_plan.hpp"
+#include "market_event_symbols.hpp"
 #include "qd/events/market_event_symbols.hpp"
 
 #include <array>
 #include <bit>
+#include <cmath>
 #include <stdexcept>
 #include <utility>
 
@@ -104,6 +109,259 @@ OwnedSymbol change(Symbol symbol, const CandleAttribute &attribute) {
         },
         attribute);
 }
+namespace bytes = core::detail;
+namespace attributes = market_symbols::detail;
+namespace numeric = qdcxx::detail;
+using detail::CandleFunding;
+
+struct ParsedCandle {
+    std::u16string_view canonical, base;
+    Symbol dataType;
+    CandleExchange exchange;
+    CandlePrice price = DEFAULT_CANDLE_PRICE;
+    CandleSession session = DEFAULT_CANDLE_SESSION;
+    CandlePeriod period;
+    CandleAlignment alignment = DEFAULT_CANDLE_ALIGNMENT;
+    CandlePriceLevel level;
+};
+
+numeric::CandleNumberText periodText(CandlePeriod period) noexcept {
+    auto text = period.getValue() == 1 ? numeric::CandleNumberText{} : numeric::renderCandleDouble(period.getValue());
+
+    for (auto unit : candleTypeShortName(period.getType()))
+        text.units[text.size++] = unit;
+
+    return text;
+}
+
+/** One exact native allocation, returned before its allocator releases the detached credit. */
+template <class T> struct Scratch {
+    bytes::RecordBlockAllocator<T> allocator;
+    T *address = nullptr;
+    std::size_t count = 0;
+
+    explicit Scratch(const CandleFunding &funding) : allocator(funding.child) {
+    }
+
+    Scratch(const Scratch &) = delete;
+    Scratch &operator=(const Scratch &) = delete;
+
+    ~Scratch() {
+        if (address)
+            allocator.deallocate(address, count);
+    }
+
+    T *allocate(std::size_t n, const CandleFunding &funding, std::size_t live) {
+        if (n > std::numeric_limits<std::size_t>::max() / sizeof(T))
+            throw bytes::RecordBlockError::SIZE_OVERFLOW;
+
+        funding.check(live, n * sizeof(T));
+        address = allocator.allocate(n);
+        count = n;
+
+        return address;
+    }
+};
+
+class RestoreWorkspace {
+    const CandleFunding &funding_;
+    std::u16string_view text_;
+    std::array<char16_t, 192> local_{};
+    Scratch<char16_t> heap_;
+    char16_t *writable_ = nullptr;
+    std::size_t capacity_;
+
+    void replace(std::size_t position, std::size_t removed, std::initializer_list<std::u16string_view> parts) {
+        if (!writable_) {
+            writable_ = capacity_ <= local_.size() ? local_.data() : heap_.allocate(capacity_, funding_, 0);
+            std::ranges::copy(text_, writable_);
+        }
+
+        std::size_t inserted = 0;
+
+        for (auto part : parts)
+            inserted = bytes::recordByteSum(inserted, part.size());
+
+        const auto size = bytes::recordByteSum(text_.size() - removed, inserted);
+
+        if (size > capacity_)
+            throw bytes::RecordBlockError::SIZE_OVERFLOW;
+
+        std::char_traits<char16_t>::move(writable_ + position + inserted, writable_ + position + removed,
+                                         text_.size() - position - removed);
+
+        for (auto part : parts) {
+            std::ranges::copy(part, writable_ + position);
+            position += part.size();
+        }
+
+        text_ = {writable_, size};
+    }
+
+    public:
+    RestoreWorkspace(std::u16string_view physical, std::optional<CandlePeriod> period, std::optional<CandlePrice> price,
+                     const CandleFunding &funding)
+        : funding_(funding), text_(physical), heap_(funding), capacity_(physical.size()) {
+        // A change inserts at most one key and value, '=' and two delimiters. Later duplicate removals only shrink it.
+        const auto allow = [&](std::u16string_view key, std::size_t valueUnits) {
+            capacity_ = bytes::recordByteSum(capacity_, key.size() + valueUnits + 3);
+        };
+
+        if (period && *period != CandlePeriod{})
+            allow(u"", periodText(*period).size);
+
+        if (price && *price != DEFAULT_CANDLE_PRICE)
+            allow(CANDLE_PRICE_ATTRIBUTE_KEY, candlePriceText(*price).size());
+
+        allow(CANDLE_PRICE_ATTRIBUTE_KEY, 4);            // longest selection: "last" or "mark"
+        allow(CANDLE_SESSION_ATTRIBUTE_KEY, 4);          // only "true" is rewritten
+        allow(u"", numeric::CandleNumberText::CAPACITY); // includes short unit suffix
+        allow(CANDLE_ALIGNMENT_ATTRIBUTE_KEY, 1);
+        allow(CandlePriceLevel::ATTRIBUTE_KEY, numeric::CandleNumberText::NUMBER_UNITS);
+        // An empty data type is removed, never inserted during normalization.
+    }
+
+    std::size_t heapBytes() const noexcept {
+        return heap_.count * sizeof(char16_t);
+    }
+
+    Symbol get(std::u16string_view key) const {
+        return attributes::attributeView(text_, key);
+    }
+
+    void change(std::u16string_view key, Symbol value) {
+        attributes::editAttribute(
+            [&] {
+                return text_;
+            },
+            [&](std::size_t at, std::size_t count, std::initializer_list<std::u16string_view> parts) {
+                replace(at, count, parts);
+            },
+            key, value);
+    }
+
+    std::optional<double> number(std::u16string_view value) const {
+        std::array<char, 96> local;
+
+        if (value.size() <= local.size())
+            return numeric::parseJavaDouble(value, local);
+
+        Scratch<char> scratch(funding_);
+
+        return numeric::parseJavaDouble(value, {scratch.allocate(value.size(), funding_, heapBytes()), value.size()});
+    }
+
+    std::optional<CandlePeriod> parsePeriod(std::u16string_view value) const {
+        const auto n = detail::periodNumberUnits(value);
+        auto multiplier = n == 0 ? std::optional<double>{1} : number(value.substr(0, n));
+
+        if (!multiplier)
+            return std::nullopt;
+
+        auto type = detail::tryCandleType(value.substr(n));
+
+        if (!type)
+            return std::nullopt;
+
+        return CandlePeriod(*multiplier, *type);
+    }
+
+    std::optional<CandlePriceLevel> parseLevel(std::u16string_view text) const {
+        const auto value = number(text);
+
+        if (!value || (!std::isnan(*value) && (std::signbit(*value) || !std::isfinite(*value))))
+            return std::nullopt;
+
+        return CandlePriceLevel(*value);
+    }
+
+    void normalize(std::optional<CandlePeriod> period, std::optional<CandlePrice> price) {
+        if (period)
+            change(u"", *period == CandlePeriod{} ? Symbol{} : Symbol(periodText(*period).view()));
+
+        if (price)
+            change(CANDLE_PRICE_ATTRIBUTE_KEY,
+                   *price == DEFAULT_CANDLE_PRICE ? Symbol{} : Symbol(candlePriceText(*price)));
+
+        // The reference discards its default-removal result. Its erase-only scan cannot invalidate a scanner offset.
+        const auto canonical = [&](std::u16string_view key, std::u16string_view original, std::u16string_view next) {
+            if (original != next)
+                change(key, next);
+        };
+
+        if (auto v = get(CANDLE_PRICE_ATTRIBUTE_KEY))
+            if (auto parsed = detail::tryPrice(*v))
+                canonical(CANDLE_PRICE_ATTRIBUTE_KEY, *v, candlePriceText(*parsed));
+
+        if (auto v = get(CANDLE_SESSION_ATTRIBUTE_KEY); v && detail::regularSession(*v))
+            canonical(CANDLE_SESSION_ATTRIBUTE_KEY, *v, u"true");
+
+        if (auto v = get(u""))
+            if (auto parsed = parsePeriod(*v))
+                canonical(u"", *v, periodText(*parsed).view());
+
+        if (auto v = get(CANDLE_ALIGNMENT_ATTRIBUTE_KEY))
+            if (auto parsed = detail::tryAlignment(*v))
+                canonical(CANDLE_ALIGNMENT_ATTRIBUTE_KEY, *v, candleAlignmentText(*parsed));
+
+        if (auto v = get(CandlePriceLevel::ATTRIBUTE_KEY))
+            if (auto parsed = parseLevel(*v))
+                canonical(CandlePriceLevel::ATTRIBUTE_KEY, *v, numeric::renderCandleDouble(parsed->getValue()).view());
+
+        if (auto v = get(CandleDataType::ATTRIBUTE_KEY); v && v->empty())
+            change(CandleDataType::ATTRIBUTE_KEY, {});
+    }
+
+    std::optional<ParsedCandle> parse(std::optional<CandlePeriod> period, std::optional<CandlePrice> price) const {
+        ParsedCandle out;
+        out.canonical = text_;
+        out.base = attributes::baseView(text_);
+        out.exchange = CandleExchange::getAttributeForSymbol(text_);
+
+        if (auto v = price ? Symbol{} : get(CANDLE_PRICE_ATTRIBUTE_KEY)) {
+            price = detail::tryPrice(*v);
+
+            if (!price)
+                return std::nullopt;
+        }
+
+        out.price = price.value_or(DEFAULT_CANDLE_PRICE);
+
+        if (auto v = get(CANDLE_SESSION_ATTRIBUTE_KEY); v && detail::regularSession(*v))
+            out.session = CandleSession::REGULAR;
+
+        if (auto v = period ? Symbol{} : get(u"")) {
+            period = parsePeriod(*v);
+
+            if (!period)
+                return std::nullopt;
+        }
+
+        out.period = period.value_or(CandlePeriod{});
+
+        if (auto v = get(CANDLE_ALIGNMENT_ATTRIBUTE_KEY)) {
+            auto parsed = detail::tryAlignment(*v);
+
+            if (!parsed)
+                return std::nullopt;
+
+            out.alignment = *parsed;
+        }
+
+        if (auto v = get(CandlePriceLevel::ATTRIBUTE_KEY)) {
+            auto parsed = parseLevel(*v);
+
+            if (!parsed)
+                return std::nullopt;
+
+            out.level = *parsed;
+        }
+
+        out.dataType = get(CandleDataType::ATTRIBUTE_KEY);
+
+        return out;
+    }
+};
 } // namespace
 
 struct CandleSymbol::State {
@@ -116,6 +374,12 @@ struct CandleSymbol::State {
     CandleAlignment alignment = DEFAULT_CANDLE_ALIGNMENT;
     CandlePriceLevel level;
     CandleDataType dataType;
+
+    explicit State(const ParsedCandle &parsed)
+        : symbol(std::in_place, parsed.canonical), base(std::in_place, parsed.base), exchange(parsed.exchange),
+          price(parsed.price), session(parsed.session), period(parsed.period), alignment(parsed.alignment),
+          level(parsed.level), dataType(parsed.dataType) {
+    }
 
     /** @param text Fully normalized nullable owned text.
      * @param attributes Complete explicit attribute list, borrowed only during construction.
@@ -188,6 +452,78 @@ struct CandleSymbol::State {
         }
     }
 };
+
+void detail::CandleFunding::check(std::size_t scratch, std::size_t next) const {
+    if (!child)
+        throw bytes::RecordBlockError::INVALID_RANGE;
+
+    if (bytes::recordByteSum(bytes::recordByteSum(fixedBytes, scratch), next) > child->capacity)
+        throw bytes::RecordBlockError::CAPACITY_EXCEEDED;
+}
+
+std::expected<CandleSymbol, CandleRouteFailure> detail::CandleRestore::build(std::u16string_view physical,
+                                                                             std::optional<CandlePeriod> period,
+                                                                             std::optional<CandlePrice> price,
+                                                                             std::size_t limit, std::int32_t recordId,
+                                                                             const CandleFunding &funding) {
+    const auto failure = [&](CandleRouteError error) {
+        return std::unexpected(CandleRouteFailure{error, recordId, {}});
+    };
+    const auto profile = owned_fields::buildProfile();
+
+    if (profile == owned_fields::Profile::UNKNOWN)
+        return failure(CandleRouteError::RESOURCE_LIMIT);
+
+    try {
+        RestoreWorkspace workspace(physical, period, price, funding);
+        workspace.normalize(period, price);
+        const auto parsed = workspace.parse(period, price);
+
+        if (!parsed || !validPhysicalCandle(parsed->canonical))
+            return failure(CandleRouteError::INVALID_INPUT);
+
+        if (parsed->canonical.size() > limit)
+            return failure(CandleRouteError::RESOURCE_LIMIT);
+
+        const auto fee = [&](std::size_t units) {
+            auto result = owned_fields::textRequest(profile, units);
+
+            if (!result)
+                throw bytes::RecordBlockError::SIZE_OVERFLOW;
+
+            return *result;
+        };
+        const auto strings =
+            bytes::recordByteSum(bytes::recordByteSum(fee(parsed->canonical.size()), fee(parsed->base.size())),
+                                 fee(parsed->dataType.value_or(u"").size()));
+
+        struct Storage {
+            bytes::RecordByteReservation backing;
+            CandleSymbol::State state;
+
+            Storage(bytes::RecordByteReservation &&reservation, const ParsedCandle &plan)
+                : backing(std::move(reservation)), state(plan) {
+            }
+        };
+
+        static_assert(std::is_nothrow_move_constructible_v<bytes::RecordByteReservation>);
+        const auto control = bytes::recordControlBytes<Storage>(bytes::RecordByteReservation{}, *parsed);
+        const auto total = bytes::recordByteSum(strings, control);
+        funding.check(workspace.heapBytes(), total);
+        funding.child->reserve(total);
+        auto backing = bytes::RecordByteReservation::adopt(funding.child, strings);
+        // The prepaid allocator owns the other part immediately. Allocation failure or last weak release refunds it.
+        auto owner = std::allocate_shared<Storage>(bytes::RecordBlockAllocator<Storage>{funding.child, false, true},
+                                                   std::move(backing), *parsed);
+        const auto *state = &owner->state;
+
+        return CandleSymbol(std::shared_ptr<const CandleSymbol::State>(std::move(owner), state));
+    } catch (const std::bad_alloc &) {
+        return failure(CandleRouteError::ALLOCATION_FAILURE);
+    } catch (const std::length_error &) {
+        return failure(CandleRouteError::ALLOCATION_FAILURE);
+    }
+}
 
 CandleSymbol::CandleSymbol(std::shared_ptr<const State> state) noexcept : state_(std::move(state)) {
 }

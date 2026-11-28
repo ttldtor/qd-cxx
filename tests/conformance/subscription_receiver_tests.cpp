@@ -3,6 +3,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "../../src/client/subscription_receiver_observation.hpp"
 #include "../../src/core/delivery_statistics.hpp"
+#include "../../src/events/owned_event_fields.hpp"
 #include "../../src/mux/queue_schedule.hpp"
 #include "qd/client/subscription_receiver.hpp"
 #include "qd/encoding/char_array.hpp"
@@ -1638,4 +1639,197 @@ TEST_CASE("receiver pre-offer plan follows registration lifetime while generic r
     CHECK(observer->batches.front().records().front().typedValues.data() == original);
     quiet(graph);
     CHECK(secondObserver->callbacks == 1);
+}
+
+TEST_CASE("Candle pre-offer funds normal and indexed removal through the selected HISTORY mapper") {
+    namespace b = c::detail;
+
+    if (q::detail::owned_fields::buildProfile() == q::detail::owned_fields::Profile::UNKNOWN)
+        return;
+
+    const std::u16string physical = u"LONG-CANDLE&Q{dt=custom-market,pl=2.50,price=A}";
+    const auto expected =
+        q::CandleSymbol::valueOf(physical, q::CandlePeriod(1, q::CandleType::MINUTE), q::CandlePrice::BID);
+    constexpr std::int64_t index = (std::int64_t{7} << 32) | 3;
+
+    struct Preparation final : a::detail::ReceiverPreOffer {
+        const a::detail::ReceiverPlan *expectedPlan = nullptr;
+        std::shared_ptr<b::RecordByteState> child, foreign;
+        std::size_t fixed = 0, attempts = 0, commits = 0, aborts = 0;
+        std::optional<b::RecordBlockError> refusal;
+        std::optional<q::Candle> prepared;
+
+        std::expected<bool, m::QueueFailure> prepare(const a::detail::ReceiverPlan &plan,
+                                                     const m::detail::QueuePreOfferSelection &selection,
+                                                     m::QueueWork &) override {
+            ++attempts;
+            REQUIRE(&plan == expectedPlan);
+            REQUIRE(selection.records().size() == 1);
+            const auto &record = selection.records().front();
+            REQUIRE(record.projections.mask == c::NATIVE_DELIVERY_PROJECTION);
+            auto work = projectionTurn();
+            const auto before = child->used.load();
+            auto wrong = work;
+            const auto previousPeak = child->peak.load();
+            auto rejected = a::detail::projectFundedReceiverRecord(plan, record, wrong, {foreign, fixed});
+            REQUIRE_FALSE(rejected);
+            REQUIRE(std::get<b::RecordBlockError>(rejected.error()) == b::RecordBlockError::WRONG_CONTEXT);
+            CHECK(wrong.visits == work.visits);
+            CHECK(wrong.textUnits == work.textUnits);
+            CHECK(wrong.bytes == work.bytes);
+            CHECK(foreign->used.load() == 0);
+            CHECK(foreign->peak.load() == 0);
+            CHECK(child->used.load() == before);
+            CHECK(child->peak.load() == previousPeak);
+            auto exhausted = work;
+            exhausted.bytes = 0;
+            auto limited = a::detail::projectFundedReceiverRecord(plan, record, exhausted, {child, fixed});
+            REQUIRE_FALSE(limited);
+            REQUIRE(std::get<a::ReceiverError>(std::get<a::ReceiverProjectionFailure>(limited.error())) ==
+                    a::ReceiverError::WORK_LIMIT);
+            CHECK(child->used.load() == before);
+            auto result = a::detail::projectFundedReceiverRecord(plan, record, work, {child, fixed});
+
+            if (!result) {
+                REQUIRE(std::holds_alternative<b::RecordBlockError>(result.error()));
+                refusal = std::get<b::RecordBlockError>(result.error());
+
+                return false;
+            }
+
+            refusal.reset();
+            REQUIRE(result->size == 1);
+            prepared = std::get<q::Candle>(std::move(result->values[0].value));
+
+            return true;
+        }
+
+        void commit(m::detail::QueuePreOfferCommit &token) noexcept override {
+            if (token.consume())
+                ++commits;
+        }
+
+        void abort() noexcept override {
+            ++aborts;
+            prepared.reset();
+        }
+    };
+    enum class Mode { MEASURE, SHORT, EXACT };
+    std::size_t fee = 0;
+
+    for (auto mode : {Mode::MEASURE, Mode::SHORT, Mode::EXACT}) {
+        auto standard = q::defaultCandleSchema(SCHEMA_LIMITS);
+        REQUIRE(standard);
+        auto record = standard->records()[0];
+        record.name = u"Candle{=m,price=bid}";
+        auto local = c::LocalSchema::create(std::span(&record, 1), SCHEMA_LIMITS, c::LocalProfile::BINARY_FIELDS_V1);
+        REQUIRE(local);
+        auto graph = fixture(std::move(*local), true, false);
+        auto observer = std::make_shared<Observer>();
+        const a::PreparedSubscriptionBinding route{0, a::PreparedEventKind::CANDLE, MAPPING_LIMITS, {128, 128, 256}};
+        const auto fixed =
+            a::detail::registrationAdapterBytes(false) + a::detail::registrationRouteBytes(graph.local, route);
+        const auto capacity = mode == Mode::MEASURE ? 1024 * 1024 : fixed + fee - (mode == Mode::SHORT ? 1 : 0);
+        a::detail::ReceiverGrants grants{std::make_shared<b::RecordByteState>(capacity), {}};
+        a::detail::ReceiverGrantOpen admission{grants};
+        auto preparation = std::make_shared<Preparation>();
+        preparation->child = grants.callback;
+        preparation->foreign = std::make_shared<b::RecordByteState>(capacity);
+        preparation->fixed = fixed;
+        auto queueWork = turn();
+        a::ReceiverWork receiverWork{100000, 1000000};
+        const a::detail::ReceiverPlan *plan = nullptr;
+        auto opened = a::detail::openObservedSubscriptionReceiver(
+            graph.queue, graph.local, graph.family, c::SubscriptionSelectorPolicy::EXACT_ONLY, std::span(&route, 1),
+            observer, {1, 128, 128}, clientLimits(), receiverWork, queueWork, &plan, preparation, &admission);
+        REQUIRE(opened);
+        auto handle = std::move(*opened);
+        preparation->expectedPlan = plan;
+        REQUIRE(grants.callback->used.load() == fixed);
+        const c::SubscriptionRequest desired{{graph.local.recordContext(0), physical},
+                                             std::numeric_limits<std::int64_t>::min()};
+        auto submit = submitTurn();
+        auto ticket = handle.replace(std::span(&desired, 1), submit);
+        REQUIRE(ticket);
+        until(graph, [&] {
+            return ticket->result().has_value() && handle.state() == m::QueueClientState::ACTIVE;
+        });
+        std::optional<q::CandleSymbol> application;
+        observer->action = [&](const a::SubscriptionBatch &batch) {
+            REQUIRE(preparation->commits == observer->callbacks);
+            REQUIRE(preparation->prepared);
+            auto &candle = *preparation->prepared;
+            REQUIRE(candle.eventSymbol);
+            CHECK(candle.eventSymbol->getSymbol() == expected.getSymbol());
+            CHECK(candle.eventSymbol->getDataType() == expected.getDataType());
+            CHECK(candle.eventSymbol->getPrice() == expected.getPrice());
+            CHECK(candle.eventSymbol->getPeriod() == expected.getPeriod());
+            CHECK(candle.index == index);
+            CHECK((candle.eventFlags & 2) == (observer->callbacks == 1 ? 0 : 2));
+            const auto charged = grants.callback->used.load();
+            auto logical = projectionTurn();
+            auto legacy = batch.projectAll(0, logical);
+            REQUIRE(legacy);
+            CHECK(std::get<q::Candle>(legacy->values[0].value).eventSymbol == candle.eventSymbol);
+            CHECK(grants.callback->used.load() == charged);
+            application = candle.eventSymbol;
+            preparation->prepared.reset();
+
+            return m::BatchAction::CONTINUE;
+        };
+        std::optional<b::RecordByteReservation> occupied;
+
+        if (mode == Mode::EXACT)
+            occupied.emplace(grants.callback, 1);
+
+        std::vector<c::FieldValue> fields(record.fields.size(), c::FieldValue{c::SerialFieldType::COMPACT_INT, 0});
+        fields[0].raw = 7;
+        fields[1].raw = 3;
+        send(graph, {{0, index, SNAPSHOT_BEGIN | SNAPSHOT_END, {}, std::move(fields)}}, physical);
+        stageBatch(graph, handle, 1);
+        until(graph, [&] {
+            return preparation->attempts > 0;
+        });
+
+        if (mode != Mode::MEASURE) {
+            REQUIRE(preparation->refusal);
+            CHECK(*preparation->refusal ==
+                  (mode == Mode::SHORT ? b::RecordBlockError::CAPACITY_EXCEEDED : b::RecordBlockError::WOULD_BLOCK));
+            CHECK(preparation->commits == 0);
+            CHECK(observer->callbacks == 0);
+            CHECK(preparation->aborts > 0);
+            CHECK(graph.queue.resources(handle)->queuedRecords == 1);
+            occupied.reset();
+        }
+
+        if (mode != Mode::SHORT) {
+            until(graph, [&] {
+                return observer->callbacks == 1;
+            });
+
+            if (mode == Mode::MEASURE) {
+                fee = grants.callback->peak.load() - fixed;
+                REQUIRE(fee > 0);
+            }
+
+            application.reset();
+            REQUIRE(grants.callback->used.load() == fixed);
+            std::vector<c::FieldValue> removal{{c::SerialFieldType::LONG, index}};
+            send(graph, {{0, index, 2, {}, std::move(removal)}}, physical);
+            until(graph, [&] {
+                return observer->callbacks == 2;
+            });
+            CHECK(graph.queue.resources(handle)->queuedRecords == 0);
+        }
+
+        handle.requestStop(m::StopMode::ABORT);
+        until(graph, [&] {
+            return handle.state() == m::QueueClientState::TERMINAL;
+        });
+
+        if (application) {
+            CHECK(application->getBaseSymbol() == u"LONG-CANDLE");
+            CHECK(application->getDataType().getValue() == u"custom-market");
+        }
+    }
 }
