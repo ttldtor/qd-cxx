@@ -7,6 +7,7 @@
 
 namespace org::ttldtor::qdcxx::core::detail {
 struct RecordByteState;
+enum class RecordBlockError;
 class RecordByteReservation;
 } // namespace org::ttldtor::qdcxx::core::detail
 
@@ -29,7 +30,15 @@ struct CandleFunding {
     const std::shared_ptr<core::detail::RecordByteState> &child;
     std::size_t fixedBytes; ///< Intrinsic backing already used by this live logical registration.
     CandlePacketCredit *packet = nullptr;
-    void check(std::size_t ownScratch, std::size_t next) const;
+    std::optional<core::detail::RecordBlockError> *refusal =
+        nullptr; ///< Synchronous status for an explicitly funded routing attempt.
+    [[nodiscard]] std::expected<void, core::detail::RecordBlockError> tryCheck(std::size_t ownScratch,
+                                                                               std::size_t next) const noexcept;
+    [[nodiscard]] bool check(std::size_t ownScratch, std::size_t next) const;
+
+    [[nodiscard]] bool refused() const noexcept {
+        return refusal && refusal->has_value();
+    }
 };
 
 /** Reference parsers returning status without creating exception text for ordinary invalid input. */

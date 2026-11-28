@@ -3,6 +3,10 @@
 #pragma once
 #include "qd/api/event_registry.hpp"
 
+namespace org::ttldtor::qdcxx::core::detail {
+class RecordByteReservation;
+}
+
 namespace org::ttldtor::qdcxx::api {
 enum class DeliveryContract;
 
@@ -17,6 +21,8 @@ inline constexpr std::size_t TIME_AND_SALE_DEFAULT_RECORDS =
  * @return Complete independent owning registry or original atomic failure.
  */
 [[nodiscard]] std::expected<EventRegistry, EventRegistryFailure> defaultReceivingRegistry(DeliveryContract contract);
+[[nodiscard]] std::expected<EventRegistry, EventRegistryFailure>
+defaultReceivingRegistry(DeliveryContract contract, core::detail::RecordByteReservation *prepaid);
 
 /** Three owning route sets whose schema copies retain one exact immutable origin. */
 struct ReceivingRegistries {
@@ -33,11 +39,16 @@ struct ReceivingRegistries {
  */
 [[nodiscard]] std::expected<ReceivingRegistries, EventRegistryFailure>
 combineReceivingRegistries(const ReceivingRegistries &source, EventRegistryLimits limits, EventRegistryWork &work);
+[[nodiscard]] std::expected<ReceivingRegistries, EventRegistryFailure>
+combineReceivingRegistries(const ReceivingRegistries &source, EventRegistryLimits limits, EventRegistryWork &work,
+                           core::detail::RecordByteReservation *prepaid);
 
 /** Prepare the three SDK default route sets with explicit aggregate construction and retention bounds.
  * @return Complete owning default registry set or atomic failure.
  */
 [[nodiscard]] std::expected<ReceivingRegistries, EventRegistryFailure> defaultCombinedReceivingRegistries();
+[[nodiscard]] std::expected<ReceivingRegistries, EventRegistryFailure>
+defaultCombinedReceivingRegistries(core::detail::RecordByteReservation *prepaid);
 
 /** Prepare SDK-owned STREAM defaults, including composite and A..Z TimeAndSale.
  * @param limits Complete finite schema, route and storage bounds.
@@ -46,6 +57,9 @@ combineReceivingRegistries(const ReceivingRegistries &source, EventRegistryLimit
  */
 [[nodiscard]] std::expected<EventRegistry, EventRegistryFailure> defaultStreamEventRegistry(EventRegistryLimits limits,
                                                                                             EventRegistryWork &work);
+[[nodiscard]] std::expected<EventRegistry, EventRegistryFailure>
+defaultStreamEventRegistry(EventRegistryLimits limits, EventRegistryWork &work,
+                           core::detail::RecordByteReservation *prepaid);
 /** Prepare SDK-owned TICKER defaults, including real A..Z Quote-derived Order routes.
  * @param limits Complete finite schema, route and storage bounds.
  * @param work Remaining preparation credits; failures consume attempted work.
@@ -53,6 +67,9 @@ combineReceivingRegistries(const ReceivingRegistries &source, EventRegistryLimit
  */
 [[nodiscard]] std::expected<EventRegistry, EventRegistryFailure> defaultTickerEventRegistry(EventRegistryLimits limits,
                                                                                             EventRegistryWork &work);
+[[nodiscard]] std::expected<EventRegistry, EventRegistryFailure>
+defaultTickerEventRegistry(EventRegistryLimits limits, EventRegistryWork &work,
+                           core::detail::RecordByteReservation *prepaid);
 /** Prepare SDK-owned HISTORY defaults without changing the ordinary built-in catalog.
  * @param limits Complete finite schema, route and storage bounds.
  * @param work Caller preparation credits, consumed on attempted construction/refusal.
@@ -60,5 +77,8 @@ combineReceivingRegistries(const ReceivingRegistries &source, EventRegistryLimit
  */
 [[nodiscard]] std::expected<EventRegistry, EventRegistryFailure> defaultHistoryEventRegistry(EventRegistryLimits limits,
                                                                                              EventRegistryWork &work);
+[[nodiscard]] std::expected<EventRegistry, EventRegistryFailure>
+defaultHistoryEventRegistry(EventRegistryLimits limits, EventRegistryWork &work,
+                            core::detail::RecordByteReservation *prepaid);
 } // namespace detail
 } // namespace org::ttldtor::qdcxx::api

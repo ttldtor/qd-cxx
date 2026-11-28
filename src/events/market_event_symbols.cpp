@@ -7,20 +7,7 @@
 
 namespace org::ttldtor::qdcxx::events::detail::owned_fields {
 Profile buildProfile() noexcept {
-#if defined(_MSC_VER) && _MSC_VER == 1942 && defined(_M_X64) && defined(_DLL) && !defined(_DEBUG) &&                   \
-    defined(NDEBUG) && _MSVC_STL_VERSION == 143 && _MSVC_STL_UPDATE == 202408L && _ITERATOR_DEBUG_LEVEL == 0 &&        \
-    !defined(__clang__)
-
-    return Profile::MSVC_1442;
-#elif defined(__linux__) && defined(__x86_64__) && __SIZEOF_SIZE_T__ == 8 && defined(__GNUC__) && __GNUC__ == 13 &&    \
-    __GNUC_MINOR__ == 3 && !defined(__clang__) && __GLIBCXX__ == 20240904 && _GLIBCXX_USE_CXX11_ABI == 1 &&            \
-    !defined(_GLIBCXX_DEBUG)
-
-    return Profile::LIBSTDCXX_13;
-#else
-
-    return Profile::UNKNOWN;
-#endif
+    return qdcxx::detail::storage_geometry::translationUnitProfile();
 }
 } // namespace org::ttldtor::qdcxx::events::detail::owned_fields
 

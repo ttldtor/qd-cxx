@@ -11,6 +11,7 @@
 #include "event_selection.hpp"
 
 #include <array>
+#include <limits>
 #include <string>
 #include <utility>
 #include <variant>
@@ -54,6 +55,41 @@ struct ReceivingRoutingLimits {
     std::size_t retainedMetadataBytes = 0; ///< Fixed exchange array backing, separately retained in the profile.
     mux::QueueSubmitWork work{};           ///< Conservative per-attempt scans, copies, backing and disposal charge.
 };
+
+/** One physical binding's contribution to checked native open/projection work. */
+/** Propagate checked work overflow to the caller without throwing from an ordinary byte-profile refusal. */
+struct ReceivingWorkArithmetic {
+    bool overflow = false;
+
+    std::size_t add(std::size_t a, std::size_t b) noexcept {
+        if (b > std::numeric_limits<std::size_t>::max() - a) {
+            overflow = true;
+
+            return 0;
+        }
+
+        return a + b;
+    }
+
+    std::size_t multiply(std::size_t a, std::size_t b) noexcept {
+        if (a && b > std::numeric_limits<std::size_t>::max() / a) {
+            overflow = true;
+
+            return 0;
+        }
+
+        return a * b;
+    }
+};
+
+struct ReceivingBindingWork {
+    client::ReceiverLimits limits{};
+    client::ReceiverWork work{};
+    client::ReceiverProjectionWork projectionWork{};
+};
+
+bool accumulateReceivingBindingWork(ReceivingBindingWork &total, const client::PreparedSubscriptionBinding &binding,
+                                    std::size_t fields, std::size_t position, std::size_t rows);
 
 /** Complete independently bounded plan for every registered record in one supported type selection. */
 struct ReceivingEventPlan {
@@ -246,6 +282,11 @@ void prepareReceivingSymbols(const ReceivingProfile &profile, const ReceivingEve
 [[nodiscard]] bool receivingSymbolMatches(const ReceivingProfile &profile, std::size_t bindingIndex,
                                           const ReceivingSymbol &symbol) noexcept;
 
+/** Shared native/derived matching for a prepared selector in either receiving profile. */
+[[nodiscard]] core::DeliveryProjectionMask
+receivingBindingProjectionMask(const client::PreparedSubscriptionBinding &binding, char16_t exchange,
+                               std::optional<std::int32_t> source, bool unitaryOrderSources,
+                               const ReceivingSymbol &symbol) noexcept;
 /** Select captured delegate bits from explicit source identity and immutable verified route facts.
  * @param profile Complete immutable route metadata.
  * @param bindingIndex Exact prepared binding position.

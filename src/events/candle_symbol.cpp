@@ -1,6 +1,7 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/candle_symbol.hpp"
+#include "../core/qualified_record_control.hpp"
 #include "../core/shared_record_block.hpp"
 #include "../detail/java_double.hpp"
 #include "candle_restore_plan.hpp"
@@ -155,7 +156,9 @@ template <class T> struct Scratch {
         if (n > std::numeric_limits<std::size_t>::max() / sizeof(T))
             throw bytes::RecordBlockError::SIZE_OVERFLOW;
 
-        funding.check(live, n * sizeof(T));
+        if (!funding.check(live, n * sizeof(T)))
+            return nullptr;
+
         address = allocator.allocate(n);
         count = n;
 
@@ -174,6 +177,10 @@ class RestoreWorkspace {
     void replace(std::size_t position, std::size_t removed, std::initializer_list<std::u16string_view> parts) {
         if (!writable_) {
             writable_ = capacity_ <= local_.size() ? local_.data() : heap_.allocate(capacity_, funding_, 0);
+
+            if (!writable_)
+                return;
+
             std::ranges::copy(text_, writable_);
         }
 
@@ -226,13 +233,17 @@ class RestoreWorkspace {
     }
 
     Symbol get(std::u16string_view key) const {
-        return attributes::attributeView(text_, key);
+        return funding_.refused() ? Symbol{} : attributes::attributeView(text_, key);
     }
 
     void change(std::u16string_view key, Symbol value) {
+        if (funding_.refused())
+            return;
+
         attributes::editAttribute(
             [&] {
-                return text_;
+                // A refused edit ends the attribute scan before another mutation.
+                return funding_.refused() ? std::u16string_view{} : text_;
             },
             [&](std::size_t at, std::size_t count, std::initializer_list<std::u16string_view> parts) {
                 replace(at, count, parts);
@@ -248,7 +259,12 @@ class RestoreWorkspace {
 
         Scratch<char> scratch(funding_);
 
-        return numeric::parseJavaDouble(value, {scratch.allocate(value.size(), funding_, heapBytes()), value.size()});
+        auto *data = scratch.allocate(value.size(), funding_, heapBytes());
+
+        if (!data)
+            return {};
+
+        return numeric::parseJavaDouble(value, {data, value.size()});
     }
 
     std::optional<CandlePeriod> parsePeriod(std::u16string_view value) const {
@@ -462,30 +478,61 @@ struct detail::CandleRestore::Storage {
     }
 };
 
-void detail::CandleFunding::check(std::size_t scratch, std::size_t next) const {
+std::expected<void, bytes::RecordBlockError> detail::CandleFunding::tryCheck(std::size_t scratch,
+                                                                             std::size_t next) const noexcept {
+    using Error = bytes::RecordBlockError;
+
     if (!child)
-        throw bytes::RecordBlockError::INVALID_RANGE;
+        return std::unexpected(Error::INVALID_RANGE);
 
     if (packet && !packet->loan.belongsTo(child))
-        throw bytes::RecordBlockError::WRONG_CONTEXT;
+        return std::unexpected(Error::WRONG_CONTEXT);
 
-    const auto row = bytes::recordByteSum(scratch, next);
-    const auto total = packet ? bytes::recordByteSum(packet->preceding, row) : row;
+    constexpr auto maximum = std::numeric_limits<std::size_t>::max();
 
-    if (bytes::recordByteSum(fixedBytes, total) > child->capacity)
-        throw bytes::RecordBlockError::CAPACITY_EXCEEDED;
+    if (next > maximum - scratch)
+        return std::unexpected(Error::SIZE_OVERFLOW);
+
+    const auto row = scratch + next;
+    const auto preceding = packet ? packet->preceding : 0;
+
+    if (preceding > maximum - row)
+        return std::unexpected(Error::SIZE_OVERFLOW);
+
+    const auto total = preceding + row;
+
+    if (fixedBytes > maximum - total)
+        return std::unexpected(Error::SIZE_OVERFLOW);
+
+    if (fixedBytes + total > child->capacity)
+        return std::unexpected(Error::CAPACITY_EXCEEDED);
 
     if (packet) {
         if (total > packet->loan.size()) {
             if (packet->sealed)
-                throw bytes::RecordBlockError::INVALID_RANGE;
+                return std::unexpected(Error::INVALID_RANGE);
 
-            if (auto grown = packet->loan.tryGrowTo(total); !grown)
-                throw grown.error();
+            if (auto result = packet->loan.tryGrowTo(total); !result)
+                return result;
         }
 
         packet->peak = std::max(packet->peak, row);
     }
+
+    return {};
+}
+
+bool detail::CandleFunding::check(std::size_t scratch, std::size_t next) const {
+    if (auto admitted = tryCheck(scratch, next); !admitted) {
+        if (!refusal)
+            throw admitted.error();
+
+        *refusal = admitted.error();
+
+        return false;
+    }
+
+    return true;
 }
 
 std::expected<CandleSymbol, CandleRouteFailure> detail::CandleRestore::build(std::u16string_view physical,
@@ -512,7 +559,14 @@ detail::CandleRestore::buildImpl(std::u16string_view physical, std::optional<Can
     try {
         RestoreWorkspace workspace(physical, period, price, funding);
         workspace.normalize(period, price);
+
+        if (funding.refused())
+            return failure(CandleRouteError::RESOURCE_LIMIT);
+
         const auto parsed = workspace.parse(period, price);
+
+        if (funding.refused())
+            return failure(CandleRouteError::RESOURCE_LIMIT);
 
         if (!parsed || !validPhysicalCandle(parsed->canonical))
             return failure(CandleRouteError::INVALID_INPUT);
@@ -533,9 +587,16 @@ detail::CandleRestore::buildImpl(std::u16string_view physical, std::optional<Can
                                  fee(parsed->dataType.value_or(u"").size()));
 
         static_assert(std::is_nothrow_move_constructible_v<bytes::RecordByteReservation>);
-        const auto control = bytes::recordControlBytes<Storage>(bytes::RecordByteReservation{}, *parsed);
+        const auto size = bytes::qualifiedRecordControlBytes<Storage>();
+
+        if (!size)
+            return failure(CandleRouteError::RESOURCE_LIMIT);
+
+        const auto control = *size;
         const auto total = bytes::recordByteSum(strings, control);
-        funding.check(workspace.heapBytes(), total);
+
+        if (!funding.check(workspace.heapBytes(), total))
+            return failure(CandleRouteError::RESOURCE_LIMIT);
 
         if constexpr (Price) {
             return CandleFieldPrice{total, parsed->canonical.size()};

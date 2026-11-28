@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: BSL-1.0
 #pragma once
 
+#include "../detail/owned_storage_geometry.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -14,68 +16,11 @@
 #include <vector>
 
 namespace org::ttldtor::qdcxx::events::detail::owned_fields {
-/** Explicit geometry of a qualified native allocator and STL. */
-enum class Profile {
-    UNKNOWN,     ///< No proven physical request.
-    MSVC_1442,   ///< x64 Release /MD.
-    LIBSTDCXX_13 ///< x86-64 C++11 string ABI.
-};
-/** Operation used to allocate the final UTF-16 character sequence. */
-enum class StringBuilder {
-    RANGE,         ///< Fresh contiguous range constructor.
-    RESERVED_PARTS ///< Fresh reserve followed by bounded appends.
-};
-/** @return The supported profile of the compiled event-symbol library, or UNKNOWN. */
+using qdcxx::detail::storage_geometry::byteRequest;
+using qdcxx::detail::storage_geometry::Profile;
+using qdcxx::detail::storage_geometry::StringBuilder;
+using qdcxx::detail::storage_geometry::textRequest;
 Profile buildProfile() noexcept;
-
-/** @param profile Qualified target profile.
- * @param units Exact final UTF-16 length excluding the terminator.
- * @param builder Actual fresh string construction operation.
- * @return Requested allocator element bytes, or nullopt for unsupported or unrepresentable geometry.
- */
-inline constexpr std::optional<std::size_t> textRequest(Profile profile, std::size_t units,
-                                                        StringBuilder builder = StringBuilder::RANGE) noexcept {
-    if (profile == Profile::UNKNOWN) {
-        return std::nullopt;
-    }
-
-    constexpr std::size_t LOCAL_CAPACITY = 7;
-
-    if (units <= LOCAL_CAPACITY) {
-        return 0;
-    }
-
-    constexpr auto ALLOC_MAX = std::numeric_limits<std::size_t>::max() / sizeof(char16_t);
-    // Both ABIs reserve the terminator; C++23 libstdc++ additionally halves this upper bound.
-    const auto maxUnits = profile == Profile::MSVC_1442 ? ALLOC_MAX - 1 : (ALLOC_MAX - 1) / 2;
-
-    if (units > maxUnits) {
-        return std::nullopt;
-    }
-
-    auto capacity = units;
-
-    if (profile == Profile::MSVC_1442) {
-        constexpr std::size_t CAPACITY_MASK = 7;
-        capacity = std::min(units | CAPACITY_MASK, maxUnits);
-    } else if (builder == StringBuilder::RESERVED_PARTS) {
-        capacity = std::max(units, 2 * LOCAL_CAPACITY);
-    }
-
-    return (capacity + 1) * sizeof(char16_t);
-}
-
-/** @param profile Qualified target profile.
- * @param bytes Number of byte elements in the contiguous range.
- * @return Exact byte-vector allocator request, or nullopt on unsupported or unrepresentable geometry.
- */
-inline constexpr std::optional<std::size_t> byteRequest(Profile profile, std::size_t bytes) noexcept {
-    if (profile == Profile::UNKNOWN || bytes > static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max())) {
-        return std::nullopt;
-    }
-
-    return bytes;
-}
 
 /** @param text Borrowed unchanged UTF-16 range.
  * @return Independent literal copy, preserving all code units.

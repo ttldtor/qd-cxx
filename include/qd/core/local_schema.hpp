@@ -16,6 +16,10 @@
 #include <vector>
 
 namespace org::ttldtor::qdcxx::core {
+namespace detail {
+struct FundedSchemaFactory;
+class RecordByteReservation;
+} // namespace detail
 
 /** Validation failures for the bounded resolved local input. */
 enum class SchemaError {
@@ -139,6 +143,7 @@ class SchemaIdentity {
  * See spec/schema/RECORD-OWNERSHIP.md for copy, move, thread and foreign-schema rules.
  */
 class LocalSchema {
+    friend struct detail::FundedSchemaFactory;
     std::vector<LocalRecord> records_;
     LocalProfile profile_;
     std::shared_ptr<const RecordContext::Identity> identity_;
@@ -153,7 +158,8 @@ class LocalSchema {
      * @param records Borrowed validated records, copied into this object.
      * @param profile Validated exact-type policy retained with the schema.
      */
-    explicit LocalSchema(std::span<const LocalRecord> records, LocalProfile profile);
+    explicit LocalSchema(std::span<const LocalRecord> records, LocalProfile profile,
+                         detail::RecordByteReservation *prepaid = nullptr);
 
     public:
     /** Copy declarations and recompute their actual new capacities, preserving provenance.

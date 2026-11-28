@@ -16,7 +16,8 @@ namespace org::ttldtor::qdcxx::events {
 
 namespace detail {
 struct CandleRouteStorage;
-}
+struct ByteCandleCatalogBuilder;
+} // namespace detail
 
 /** Refusal while preparing a candidate catalog or resolving one Candle symbol. */
 enum class CandleRouteError {
@@ -61,6 +62,7 @@ struct CandlePhysicalRoute {
 class PreparedCandleRoutes {
     friend struct detail::CandleRouteStorage;
     friend struct detail::CandleRestore;
+    friend struct detail::ByteCandleCatalogBuilder;
 
     struct Entry {
         std::int32_t recordId;

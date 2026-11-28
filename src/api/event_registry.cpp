@@ -1,6 +1,8 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/api/event_registry.hpp"
+#include "../core/funded_schema_copy.hpp"
+#include "receiving_byte_catalog.hpp"
 
 #include "../events/order_index_coordinate.hpp"
 #include "event_registry_defaults.hpp"
@@ -295,11 +297,16 @@ struct EventRegistry::State {
      * @param storageBytes Checked logical retained backing.
      */
     State(core::LocalSchema schema, std::vector<EventRegistration> registrations,
-          std::vector<std::optional<std::size_t>> versionFields, std::size_t storageBytes)
+          std::vector<std::optional<std::size_t>> versionFields, std::size_t storageBytes) noexcept
         : schema(std::move(schema)), registrations(std::move(registrations)), versionFields(std::move(versionFields)),
           storageBytes(storageBytes) {
     }
 };
+
+std::span<const std::optional<std::size_t>>
+detail::ByteRegistryAccess::versions(const EventRegistry &registry) noexcept {
+    return registry.state_->versionFields;
+}
 
 EventRegistry::EventRegistry(std::shared_ptr<const State> state) noexcept : state_(std::move(state)) {
 }
@@ -307,6 +314,14 @@ EventRegistry::EventRegistry(std::shared_ptr<const State> state) noexcept : stat
 std::expected<EventRegistry, EventRegistryFailure>
 EventRegistry::create(const core::LocalSchema &schema, std::span<const EventRegistration> registrations,
                       EventRegistryLimits limits, EventRegistryWork &work) {
+    return detail::ByteRegistryAccess::create(schema, registrations, limits, work, nullptr);
+}
+
+std::expected<EventRegistry, EventRegistryFailure>
+detail::ByteRegistryAccess::create(const core::LocalSchema &schema, std::span<const EventRegistration> registrations,
+                                   EventRegistryLimits limits, EventRegistryWork &work,
+                                   core::detail::RecordByteReservation *prepaid) {
+    using State = EventRegistry::State;
     std::optional<std::size_t> index;
 
     try {
@@ -621,6 +636,48 @@ EventRegistry::create(const core::LocalSchema &schema, std::span<const EventRegi
             return std::unexpected(EventRegistryFailure{EventRegistryError::RESOURCE_LIMIT, {}});
         }
 
+        if (prepaid) {
+            // Keep array credit in the escaping registry. The control allocator and schema identity release
+            // independently.
+            struct Storage {
+                core::detail::RecordByteReservation backing;
+                State state;
+            };
+
+            const auto schemaArrays = core::detail::schemaCopyBytes(*ownedSchema, limits.schema);
+
+            if (!schemaArrays)
+                throw EventRegistryError::RESOURCE_LIMIT;
+
+            const auto arrays =
+                add(*schemaArrays, add(multiply(routes.capacity(), sizeof(EventRegistration)),
+                                       multiply(versionFields.capacity(), sizeof(std::optional<std::size_t>))));
+            const auto control = *core::detail::qualifiedRecordControlBytes<Storage>();
+            const auto storageBytes = add(backingBytes, control);
+
+            if (storageBytes > limits.storageBytes)
+                throw EventRegistryError::RESOURCE_LIMIT;
+
+            auto backing = prepaid->split(arrays);
+
+            if (!backing)
+                throw backing.error();
+
+            Storage staged{std::move(*backing),
+                           State{std::move(*ownedSchema), std::move(routes), std::move(versionFields), storageBytes}};
+            static_assert(std::is_nothrow_move_constructible_v<Storage>);
+            auto domain = prepaid->transferToAllocator(control);
+
+            if (!domain)
+                throw domain.error();
+
+            auto storage = std::allocate_shared<Storage>(
+                core::detail::RecordBlockAllocator<Storage>{std::move(*domain), false, true}, std::move(staged));
+            const auto *state = &storage->state;
+
+            return EventRegistry(std::shared_ptr<const State>(std::move(storage), state));
+        }
+
         std::size_t sharedBytes = 0;
         auto state =
             std::allocate_shared<State>(StateAllocator<State>{sharedBytes, limits.storageBytes - backingBytes},
@@ -855,6 +912,31 @@ EventRegistration derivedRegistration(std::int32_t id, events::EventProjection f
 
 std::expected<EventRegistry, EventRegistryFailure> defaultStreamEventRegistry(EventRegistryLimits limits,
                                                                               EventRegistryWork &work) {
+    return defaultStreamEventRegistry(limits, work, nullptr);
+}
+
+std::expected<EventRegistry, EventRegistryFailure> defaultTickerEventRegistry(EventRegistryLimits limits,
+                                                                              EventRegistryWork &work) {
+    return defaultTickerEventRegistry(limits, work, nullptr);
+}
+
+std::expected<EventRegistry, EventRegistryFailure> defaultHistoryEventRegistry(EventRegistryLimits limits,
+                                                                               EventRegistryWork &work) {
+    return defaultHistoryEventRegistry(limits, work, nullptr);
+}
+
+std::expected<ReceivingRegistries, EventRegistryFailure> defaultCombinedReceivingRegistries() {
+    return defaultCombinedReceivingRegistries(nullptr);
+}
+
+std::expected<ReceivingRegistries, EventRegistryFailure>
+combineReceivingRegistries(const ReceivingRegistries &source, EventRegistryLimits limits, EventRegistryWork &work) {
+    return combineReceivingRegistries(source, limits, work, nullptr);
+}
+
+std::expected<EventRegistry, EventRegistryFailure>
+defaultStreamEventRegistry(EventRegistryLimits limits, EventRegistryWork &work,
+                           core::detail::RecordByteReservation *prepaid) {
     try {
         const auto base = defaultNativeSchema(limits, work);
 
@@ -876,13 +958,14 @@ std::expected<EventRegistry, EventRegistryFailure> defaultStreamEventRegistry(Ev
         if (const auto nuam = appendNuamTimeAndSaleRecord(records, routes, limits, work); !nuam)
             return std::unexpected(nuam.error());
 
-        const auto schema = core::LocalSchema::create(records, limits.schema, core::LocalProfile::BINARY_FIELDS_V1);
+        const auto schema = core::detail::FundedSchemaFactory::create(records, limits.schema,
+                                                                      core::LocalProfile::BINARY_FIELDS_V1, prepaid);
 
         if (!schema) {
             return std::unexpected(EventRegistryFailure{schema.error(), {}});
         }
 
-        return EventRegistry::create(*schema, routes, limits, work);
+        return ByteRegistryAccess::create(*schema, routes, limits, work, prepaid);
     } catch (EventRegistryError error) {
         return std::unexpected(EventRegistryFailure{error, {}});
     } catch (const std::bad_alloc &) {
@@ -892,8 +975,9 @@ std::expected<EventRegistry, EventRegistryFailure> defaultStreamEventRegistry(Ev
     }
 }
 
-std::expected<EventRegistry, EventRegistryFailure> defaultTickerEventRegistry(EventRegistryLimits limits,
-                                                                              EventRegistryWork &work) {
+std::expected<EventRegistry, EventRegistryFailure>
+defaultTickerEventRegistry(EventRegistryLimits limits, EventRegistryWork &work,
+                           core::detail::RecordByteReservation *prepaid) {
     try {
         // Fixed catalogs are prepaid before their first candidate allocation.
         constexpr std::size_t REGIONAL_CONSTRUCTION_WORK = 16384;
@@ -1010,13 +1094,14 @@ std::expected<EventRegistry, EventRegistryFailure> defaultTickerEventRegistry(Ev
             return std::unexpected(nuam.error());
         }
 
-        auto schema = core::LocalSchema::create(records, limits.schema, core::LocalProfile::BINARY_FIELDS_V1);
+        auto schema = core::detail::FundedSchemaFactory::create(records, limits.schema,
+                                                                core::LocalProfile::BINARY_FIELDS_V1, prepaid);
 
         if (!schema) {
             return std::unexpected(EventRegistryFailure{schema.error(), {}});
         }
 
-        return EventRegistry::create(*schema, routes, limits, work);
+        return ByteRegistryAccess::create(*schema, routes, limits, work, prepaid);
     } catch (EventRegistryError error) {
         return std::unexpected(EventRegistryFailure{error, {}});
     } catch (const std::bad_alloc &) {
@@ -1026,8 +1111,9 @@ std::expected<EventRegistry, EventRegistryFailure> defaultTickerEventRegistry(Ev
     }
 }
 
-std::expected<EventRegistry, EventRegistryFailure> defaultHistoryEventRegistry(EventRegistryLimits limits,
-                                                                               EventRegistryWork &work) {
+std::expected<EventRegistry, EventRegistryFailure>
+defaultHistoryEventRegistry(EventRegistryLimits limits, EventRegistryWork &work,
+                            core::detail::RecordByteReservation *prepaid) {
     try {
         constexpr std::size_t DEFAULT_INDEXED_CONSTRUCTION_WORK = 2560;
         debit(work.visits, DEFAULT_INDEXED_CONSTRUCTION_WORK);
@@ -1129,12 +1215,13 @@ std::expected<EventRegistry, EventRegistryFailure> defaultHistoryEventRegistry(E
         if (const auto nuam = appendNuamOrderRecords(records, routes, limits, work); !nuam)
             return std::unexpected(nuam.error());
 
-        auto schema = core::LocalSchema::create(records, limits.schema, core::LocalProfile::BINARY_FIELDS_V1);
+        auto schema = core::detail::FundedSchemaFactory::create(records, limits.schema,
+                                                                core::LocalProfile::BINARY_FIELDS_V1, prepaid);
 
         if (!schema)
             return std::unexpected(EventRegistryFailure{schema.error(), {}});
 
-        return EventRegistry::create(*schema, routes, limits, work);
+        return ByteRegistryAccess::create(*schema, routes, limits, work, prepaid);
     } catch (EventRegistryError error) {
         return std::unexpected(EventRegistryFailure{error, {}});
     } catch (const std::bad_alloc &) {
@@ -1239,7 +1326,8 @@ void chargeCombinedRecord(const core::LocalRecord &record, std::size_t preceding
 } // namespace
 
 std::expected<ReceivingRegistries, EventRegistryFailure>
-combineReceivingRegistries(const ReceivingRegistries &source, EventRegistryLimits limits, EventRegistryWork &work) {
+combineReceivingRegistries(const ReceivingRegistries &source, EventRegistryLimits limits, EventRegistryWork &work,
+                           core::detail::RecordByteReservation *prepaid) {
     try {
         std::vector<core::LocalRecord> records;
         std::array<std::vector<EventRegistration>, 3> routes;
@@ -1296,24 +1384,25 @@ combineReceivingRegistries(const ReceivingRegistries &source, EventRegistryLimit
             }
         }
 
-        const auto schema = core::LocalSchema::create(records, limits.schema, core::LocalProfile::BINARY_FIELDS_V1);
+        const auto schema = core::detail::FundedSchemaFactory::create(records, limits.schema,
+                                                                      core::LocalProfile::BINARY_FIELDS_V1, prepaid);
 
         if (!schema)
             return std::unexpected(EventRegistryFailure{schema.error(), {}});
 
-        auto ticker = EventRegistry::create(*schema, routes[0], limits, work);
+        auto ticker = ByteRegistryAccess::create(*schema, routes[0], limits, work, prepaid);
 
         if (!ticker)
             return std::unexpected(ticker.error());
 
         limits.storageBytes -= ticker->storageBytes();
-        auto stream = EventRegistry::create(*schema, routes[1], limits, work);
+        auto stream = ByteRegistryAccess::create(*schema, routes[1], limits, work, prepaid);
 
         if (!stream)
             return std::unexpected(stream.error());
 
         limits.storageBytes -= stream->storageBytes();
-        auto history = EventRegistry::create(*schema, routes[2], limits, work);
+        auto history = ByteRegistryAccess::create(*schema, routes[2], limits, work, prepaid);
 
         if (!history)
             return std::unexpected(history.error());
@@ -1328,7 +1417,8 @@ combineReceivingRegistries(const ReceivingRegistries &source, EventRegistryLimit
     }
 }
 
-std::expected<ReceivingRegistries, EventRegistryFailure> defaultCombinedReceivingRegistries() {
+std::expected<ReceivingRegistries, EventRegistryFailure>
+defaultCombinedReceivingRegistries(core::detail::RecordByteReservation *prepaid) {
     try {
         auto ticker = defaultReceivingRegistry(DeliveryContract::TICKER);
 
@@ -1377,7 +1467,7 @@ std::expected<ReceivingRegistries, EventRegistryFailure> defaultCombinedReceivin
                 work.preparation = add(work.preparation, mappingWork(route.mappingLimits));
         }
 
-        return combineReceivingRegistries(defaults, limits, work);
+        return combineReceivingRegistries(defaults, limits, work, prepaid);
     } catch (EventRegistryError error) {
         return std::unexpected(EventRegistryFailure{error, {}});
     }
