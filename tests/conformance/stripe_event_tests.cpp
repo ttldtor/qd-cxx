@@ -301,6 +301,36 @@ TEST_CASE("stripe slice failures preserve the complete source ownership and curr
     REQUIRE(detail::StripeEventAccess::select(source, valid, sliceLimits(), work));
 }
 
+TEST_CASE("a stripe selection materializes the selected bound row without projecting the source") {
+    const std::array types{c::SerialFieldType::COMPACT_INT};
+    auto catalog = schema(types);
+    const auto context = catalog.recordContext(0);
+    d::RecordByteBudget physical(1024 * 1024);
+    auto binding = d::RecordBlockBinding::create(std::move(catalog), {19, 7}, physical);
+    REQUIRE(binding);
+    const std::array<c::FieldValueView, 1> fields{{{types[0], -42, {}, {}}}};
+    const std::array inputs{d::RecordBlockInput{context, u"ALPHA", fields, {}},
+                            d::RecordBlockInput{context, u"BETA", fields, {}}};
+    auto block = d::SharedRecordBlock::copy(*binding, inputs, physical, d::RecordPayloadResidency::SEPARATE_BINDING);
+    REQUIRE(block);
+    auto work = turn();
+    auto owner = detail::LocalEventOwner::create(limits(), work, *binding);
+    REQUIRE(owner);
+    const std::array ranges{detail::BoundLocalRange{*block, 0, inputs.size()}};
+    auto source = owner->boundStream(ranges, p::LiveDataMessage::STREAM_DATA, work);
+    REQUIRE(source);
+    const std::array selection{std::size_t{1}};
+    auto slice = detail::StripeEventAccess::select(*source, selection, sliceLimits(), work);
+    REQUIRE(slice);
+    REQUIRE(slice->records().size() == 1);
+    CHECK(slice->records()[0].context.matches(context));
+    CHECK(slice->records()[0].symbol == u"BETA");
+    const auto raw = detail::SharedRecordAccess::rows(*source);
+    REQUIRE(raw.records.size() == 2);
+    CHECK_FALSE(raw.records[0].context.valid());
+    CHECK_FALSE(raw.records[1].context.valid());
+}
+
 TEST_CASE("stripe mixed slices preserve pure aliases and release every operational source before detached release") {
     std::shared_ptr<const d::SharedRecordPayload> retained;
     std::shared_ptr<d::RecordByteState> operational;

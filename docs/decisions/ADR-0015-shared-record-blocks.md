@@ -48,6 +48,30 @@ Retention allocates and copies no payload. Independent contiguous copying create
 with the same binding, copies only the selected records and uses no temporary descriptor array.
 There is no record-count ceiling: byte capacity and representable sizes bound admission.
 
+## Local publisher record contexts
+
+The local publisher passes verified ranges of immutable bound batches to its source event. Each
+range retains its batch; the event's existing epoch snapshot pins the exact schema binding. Internal
+rows carry validated local IDs, including mixed IDs from that schema. Creating the event does not
+require an owning `RecordContext` for each row. Symbols and field payloads retain their existing
+pure batch owners.
+
+Public `LiveEvent::records()` and public collector projections establish full owning contexts in
+stable, prepaid row slots. This materialization allocates no memory and follows the existing
+serialized event-access contract. Already exposed slots are not rewritten. Creation reserves work
+for the possible projections. A copied public context retains its fixed identity independently of
+the event; borrowed field and symbol views retain their existing lifetime requirements.
+
+A private homogeneous STREAM range acquires one owning context before source acknowledgement.
+Its detached `StreamRun` retains that context and independent payload leases. Mixed IDs or symbols
+can use the existing public row projection and materialize contexts for the offered rows. Detached
+public batches are fully prepared before publication and remain safe for concurrent immutable reads.
+
+Selection processes only already-ready publications, including a single record; it never waits to
+fill a batch. The publisher preallocates range descriptors for its existing source window. Event
+storage and retained payloads still use the existing byte accounting. No new record-count limit or
+queue-capacity policy is introduced.
+
 ## Copy and capacity accounting
 
 | Boundary | Payload copying | Metadata and allocation accounting |

@@ -7,6 +7,13 @@
 
 namespace org::ttldtor::qdcxx::protocol::detail {
 
+/** Contiguous immutable portion of one published block, in commit order. */
+struct BoundLocalRange {
+    std::shared_ptr<const core::detail::BoundRecordBatch> block; ///< Immutable payload, metadata and schema binding.
+    std::size_t first;                                           ///< First selected row in the block.
+    std::size_t count;                                           ///< Positive number of contiguous selected rows.
+};
+
 /** Borrowed local STREAM row for one bounded event owner. */
 struct LocalStreamRow {
     std::int32_t localId;
@@ -24,6 +31,20 @@ class LocalEventOwner {
     std::size_t eventBytes_;
 
     LocalEventOwner(LiveSnapshot epoch, std::size_t eventBytes) noexcept;
+
+    /** Fund and reserve the exact stable view arrays and retained payloads of one local event.
+     * @param rows Number of record descriptors.
+     * @param fields Total logical field descriptors.
+     * @param units UTF-16 units copied into the event, excluding retained payloads.
+     * @param opaque Byte payload copied into the event.
+     * @param retained Retained external backing charge.
+     * @param type Existing local data family.
+     * @param work Mutable construction credits.
+     * @return Counted local event state with stable construction capacity.
+     */
+    std::unique_ptr<LiveEvent::State> compactEvent(std::size_t rows, std::size_t fields, std::size_t units,
+                                                   std::size_t opaque, std::size_t retained, LiveDataMessage type,
+                                                   LiveWork &work) const;
 
     template <typename Field>
     static void appendRecord(LiveEvent::State &event, std::int32_t localId, const core::RecordContext &context,
@@ -59,6 +80,15 @@ class LocalEventOwner {
      */
     [[nodiscard]] static std::expected<LocalEventOwner, LiveError>
     create(LiveLimits limits, LiveWork &work, std::shared_ptr<const core::detail::RecordBlockBinding> binding = {});
+
+    /** Retain ready ranges from this epoch's fixed schema without constructing per-row provenance.
+     * @param ranges Nonempty immutable publication portions in source order.
+     * @param type Existing local data family.
+     * @param work Mutable construction credits, including later public row projection.
+     * @return Fully owned event or atomic range, binding, work or storage failure.
+     */
+    [[nodiscard]] std::expected<LiveEvent, LiveError> boundStream(std::span<const BoundLocalRange> ranges,
+                                                                  LiveDataMessage type, LiveWork &work) const;
 
     /** Project an ordered selection into one ordinary event, retaining matching shared payloads.
      * @param rows Borrowed rows with exact owning payload aliases, if supplied.

@@ -2532,9 +2532,8 @@ struct MuxQueue::State {
 
         run->payloads.reserve(payloadCount);
         previous = nullptr;
-        const auto &first = rows.front();
         run->common.family = family;
-        run->common.context = first.context;
+        run->common.context = input.context;
         run->common.symbol = input.payloads.front()->symbol();
         run->common.membership = selected.physical;
         run->common.projections = selected;
@@ -4004,7 +4003,7 @@ std::expected<bool, QueueFailure> MuxQueue::State::routeStream(QueueWork &work) 
             if (range) {
                 const auto &first = range->records.front();
                 auto selected =
-                    interest.selectProjections(c->interest, {first.context, first.symbol}, {}, work.interest);
+                    interest.selectProjections(c->interest, {range->context, first.symbol}, {}, work.interest);
 
                 if (!selected)
                     return std::unexpected(sourceFailure(selected.error()));
@@ -4030,9 +4029,9 @@ std::expected<bool, QueueFailure> MuxQueue::State::routeStream(QueueWork &work) 
                                                         r.removalTime,      r.fieldTime, range->bindingGeneration,
                                                         r.tapeMessageTimeMs};
                             candidates[v * limits.routeRecords + i] =
-                                record(*c, {r.context, r.symbol}, {}, r.eventFlags, r.values, r.typedValues, *selected,
-                                       range->revision, raw, {}, work, false, false, false, {}, std::move(lease),
-                                       share ? payload.get() : nullptr);
+                                record(*c, {range->context, r.symbol}, {}, r.eventFlags, r.values, r.typedValues,
+                                       *selected, range->revision, raw, {}, work, false, false, false, {},
+                                       std::move(lease), share ? payload.get() : nullptr);
                         }
                     }
                 } catch (QueueError error) {
@@ -5259,16 +5258,18 @@ std::expected<QueueAdmission, QueueFailure> MuxQueue::admit(protocol::LiveEvent 
         if (data && event.messageType() != type)
             throw QueueError::INVALID_EVENT;
 
-        if (event.records().size() > s.limits.sourceRecords)
+        const auto rows = protocol::detail::SharedRecordAccess::rows(event);
+
+        if (rows.records.size() > s.limits.sourceRecords)
             throw QueueError::RESOURCE_LIMIT;
 
-        spend(work, product(event.records().size(), s.contexts.size()));
+        spend(work, product(rows.records.size(), s.contexts.size()));
 
-        for (const auto &record : event.records()) {
+        for (const auto &record : rows.records) {
             bool matched = false;
 
             for (const auto &entry : s.contexts) {
-                if (entry.id == record.localId && entry.context.matches(record.context)) {
+                if (entry.id == record.localId && rows.matches(record, entry.context)) {
                     matched = true;
                     break;
                 }
@@ -5278,7 +5279,7 @@ std::expected<QueueAdmission, QueueFailure> MuxQueue::admit(protocol::LiveEvent 
                 throw QueueError::INVALID_CONTEXT;
         }
 
-        for (const auto &payload : protocol::detail::SharedRecordAccess::payloads(event, event.records())) {
+        for (const auto &payload : protocol::detail::SharedRecordAccess::payloads(event, rows.records)) {
             spend(work, 1);
 
             if (payload && payload->fixedOwnerIdentity() &&
@@ -5293,7 +5294,7 @@ std::expected<QueueAdmission, QueueFailure> MuxQueue::admit(protocol::LiveEvent 
         if (s.sourceIdentity && !s.sourceIdentity->sameEpoch(identity))
             throw QueueError::INVALID_EPOCH;
 
-        const auto n = event.records().size();
+        const auto n = rows.records.size();
         const auto kind = data ? AdmissionKind::DATA : AdmissionKind::RELEASE_ONLY;
         s.sourceIdentity = identity;
         s.pending.emplace(std::move(event));
