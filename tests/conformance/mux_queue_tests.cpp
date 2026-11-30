@@ -775,6 +775,14 @@ TEST_CASE("publisher delivery revokes held and unstarted TICKER and STREAM frame
             SUBCASE("partially written revoked frame requires retirement") {
                 partialWritten = true;
             }
+
+            if (family == c::SubscriptionFamily::STREAM) {
+                SUBCASE("partially written byte-bounded STREAM frame requires retirement") {
+                    streamBytes = a::PublisherStreamByteLimits{};
+                    partialWritten = true;
+                }
+            }
+
             std::vector<std::int64_t> delivered;
             std::vector<std::u16string> symbols;
             const auto writeWholeFrame = [&] {
@@ -818,6 +826,7 @@ TEST_CASE("publisher delivery revokes held and unstarted TICKER and STREAM frame
             if (partialWritten) {
                 REQUIRE(pending->consume(1));
                 const auto suffix = pending->pendingBytes().size();
+                REQUIRE(suffix > 0);
                 CHECK(a::detail::revokesPartialOutput(output, *delivery, outputFamily, revoked));
                 CHECK(pending->pendingBytes().size() == suffix);
                 CHECK_FALSE(delivery->suppressed.any());
@@ -1548,12 +1557,18 @@ TEST_CASE("compact legacy receive frames preserve values in split and heterogene
 
 TEST_CASE("flat local STREAM batch shares backing across split route groups and clients") {
     bool separateBinding = false;
+    bool boundRanges = false;
     SUBCASE("whole retained binding") {
     }
     SUBCASE("binding reserved once by detached context") {
         separateBinding = true;
     }
     auto bounds = queueLimits();
+    SUBCASE("deferred bound rows retain provenance across separate route acknowledgements") {
+        separateBinding = true;
+        boundRanges = true;
+        bounds.routeRecords = 1;
+    }
     SUBCASE("independent route groups") {
         bounds.routeRecords = 1;
     }
@@ -1630,7 +1645,9 @@ TEST_CASE("flat local STREAM batch shares backing across split route groups and 
             values[i][2].raw = -1;
         }
 
-        auto event = source->stream(rows, work, true);
+        const std::array ranges{p::detail::BoundLocalRange{batch, 0, rows.size()}};
+        auto event = boundRanges ? source->boundStream(ranges, p::LiveDataMessage::STREAM_DATA, work)
+                                 : source->stream(rows, work, true);
         REQUIRE(event);
         auto queueWork = turn();
         REQUIRE(f.queue.admit(std::move(*event), queueWork));
@@ -1641,6 +1658,8 @@ TEST_CASE("flat local STREAM batch shares backing across split route groups and 
     });
 
     for (std::size_t i = 0; i < original.size(); ++i) {
+        CHECK(first->retained[i].records().front().context.matches(f.schema.recordContext(0)));
+        CHECK(second->retained[i].records().front().context.matches(f.schema.recordContext(0)));
         CHECK(first->retained[i].records().front().typedValues.data() == original[i]);
         CHECK(second->retained[i].records().front().typedValues.data() == original[i]);
         CHECK(first->retained[i].records().front().typedValues[2].raw == 40 + static_cast<std::int64_t>(i));
@@ -1664,10 +1683,12 @@ TEST_CASE("flat local STREAM batch shares backing across split route groups and 
     std::atomic<bool> valid{false};
     std::optional<m::MuxQueue> owner(std::move(f.queue));
     owner.reset();
-    std::thread release([held = std::move(second->retained.back()), &valid]() mutable {
-        valid = held.records().front().typedValues[2].raw == 41;
-        held = {};
-    });
+    std::thread release(
+        [held = std::move(second->retained.back()), expected = f.schema.recordContext(0), &valid]() mutable {
+            const auto &record = held.records().front();
+            valid = record.context.matches(expected) && record.typedValues[2].raw == 41;
+            held = {};
+        });
     release.join();
     CHECK(valid.load());
     CHECK(lifetime.expired());

@@ -568,8 +568,8 @@ class SharedRecordBlock {
             block->metadata = reinterpret_cast<BoundRecordBatch::Metadata *>(block->backing.get() + metadataOffset);
 
             for (std::size_t i = 0; i < rows.size(); ++i) {
-                std::construct_at(block->metadata + i, *block->binding->schema.recordId(rows[i].context),
-                                  rows[i].metadata);
+                const auto &row = rows[i];
+                std::construct_at(block->metadata + i, *block->binding->schema.recordId(row.context), row.metadata);
             }
 
             // Existing collector/MUX accounting sees the complete retained capacity through the base row.

@@ -3,6 +3,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "../../src/collectors/stream_retention.hpp"
 #include "../../src/protocol/local_event_owner.hpp"
+#include "../../src/protocol/shared_record_access.hpp"
 #include "qd/collectors/stream.hpp"
 #include "qd/encoding/compact.hpp"
 #include "qd/encoding/utf_char.hpp"
@@ -1665,4 +1666,139 @@ TEST_CASE("STREAM one private offer spans separate immutable publisher batches w
 
     REQUIRE(f.collector.acknowledgeBatch(work));
     CHECK(f.collector.queuedRecords() == 0);
+}
+
+TEST_CASE("bound STREAM ranges share provenance until a public row is offered") {
+    namespace d = c::detail;
+    using Range = p::detail::BoundLocalRange;
+    using Access = p::detail::SharedRecordAccess;
+    constexpr auto type = p::LiveDataMessage::STREAM_DATA;
+    c::RecordContext escaped, expected;
+    std::weak_ptr<const d::RecordBlockBinding> bindingLifetime;
+    {
+        auto f = fixture();
+        d::RecordByteBudget physical(1024 * 1024);
+        auto binding = d::RecordBlockBinding::create(c::LocalSchema(f.schema), {1, 1}, physical);
+        REQUIRE(binding);
+        bindingLifetime = *binding;
+        const auto zero = f.schema.recordContext(0);
+        const auto one = f.schema.recordContext(1);
+        const std::array fields{c::FieldValueView{c::SerialFieldType::COMPACT_INT, 0},
+                                c::FieldValueView{c::SerialFieldType::COMPACT_INT, 1},
+                                c::FieldValueView{c::SerialFieldType::COMPACT_INT, 10}};
+        auto tail = fields;
+        tail[2].raw = 12;
+        const std::array inputs{
+            d::RecordBlockInput{zero, u"ALPHA", fields, {}}, d::RecordBlockInput{one, u"ALPHA", fields, {}},
+            d::RecordBlockInput{zero, u"BETA", fields, {}}, d::RecordBlockInput{zero, u"ALPHA", tail, {}}};
+        auto block =
+            d::SharedRecordBlock::copy(*binding, inputs, physical, d::RecordPayloadResidency::SEPARATE_BINDING);
+        REQUIRE(block);
+        auto live = liveTurn();
+        auto owner = p::detail::LocalEventOwner::create(liveLimits(), live, *binding);
+        REQUIRE(owner);
+        const std::array all{Range{*block, 0, inputs.size()}};
+        auto event = owner->boundStream(all, type, live);
+        REQUIRE(event);
+        const auto raw = Access::rows(*event);
+        REQUIRE(raw.schema == &(*binding)->schema);
+        REQUIRE(raw.records.size() == inputs.size());
+
+        for (const auto &row : raw.records)
+            CHECK_FALSE(row.context.valid());
+
+        SUBCASE("public contiguous projection survives an earlier single-row projection and event move") {
+            const auto &published = Access::publicRow(*event, raw.records[1]);
+            escaped = published.context;
+            expected = one;
+            CHECK_FALSE(raw.records[0].context.valid());
+            CHECK_FALSE(escaped.matches(schema().recordContext(1)));
+            auto moved = std::move(*event);
+            const auto records = moved.records();
+            REQUIRE(records.size() == inputs.size());
+            CHECK(&records[1] == &published);
+            CHECK(records.data() == moved.records().data());
+
+            for (std::size_t i = 0; i < inputs.size(); ++i)
+                CHECK(records[i].context.matches(inputs[i].context));
+        }
+        SUBCASE("mixed IDs and symbols keep their own memberships in public batch offers") {
+            add(f, u"ALPHA", 1);
+            add(f, u"BETA", 0);
+            auto work = turn();
+            auto staged = f.collector.stage(std::move(*event), work);
+            REQUIRE(staged);
+            CHECK(staged->selected == 2);
+            CHECK(staged->ignored == 2);
+            std::array<s::StreamDelivery, 3> storage{};
+            auto offered = f.collector.prepareBatch(storage, work);
+            REQUIRE(offered);
+            REQUIRE(offered->size() == 2);
+            CHECK((*offered)[0].record->context.matches(one));
+            CHECK((*offered)[0].record->symbol == u"ALPHA");
+            CHECK((*offered)[1].record->context.matches(zero));
+            CHECK((*offered)[1].record->symbol == u"BETA");
+            escaped = (*offered)[0].record->context;
+            expected = one;
+            REQUIRE(f.collector.acknowledgeBatch(work));
+        }
+        SUBCASE("private suffix keeps its effective context after a partial acknowledgement") {
+            const std::array pieces{Range{*block, 0, 1}, Range{*block, 3, 1}};
+            auto sameKey = owner->boundStream(pieces, type, live);
+            REQUIRE(sameKey);
+            add(f, u"ALPHA");
+            auto work = turn();
+            REQUIRE(f.collector.stage(std::move(*sameKey), work));
+
+            for (const auto value : {10, 12}) {
+                auto range = s::detail::StreamRetentionAccess::prepareRange(f.collector, 1, work);
+                REQUIRE(range);
+                REQUIRE(*range);
+                REQUIRE((**range).records.size() == 1);
+                CHECK_FALSE((**range).records[0].context.valid());
+                CHECK((**range).context.matches(zero));
+                CHECK((**range).payloads.front()->fields()[2].raw == value);
+                escaped = (**range).context;
+                expected = zero;
+                REQUIRE(f.collector.acknowledgeBatch(work));
+            }
+
+            CHECK(f.collector.queuedRecords() == 0);
+        }
+        SUBCASE("invalid ranges, foreign bindings and exhausted work preserve the ready owner") {
+            const auto domain = Access::physicalState(*event);
+            const auto used = domain->used.load();
+            const auto invalid = [&](Range range) {
+                auto work = liveTurn();
+                auto result = owner->boundStream(std::span(&range, 1), type, work);
+                REQUIRE_FALSE(result);
+                CHECK(result.error() == p::LiveError::INVALID_CONFIGURATION);
+            };
+            invalid({});
+            invalid({*block, 0, 0});
+            invalid({*block, 3, std::numeric_limits<std::size_t>::max()});
+            auto foreign = d::RecordBlockBinding::create(c::LocalSchema(f.schema), {1, 2}, physical);
+            REQUIRE(foreign);
+            auto other = d::SharedRecordBlock::copy(*foreign, inputs, physical);
+            REQUIRE(other);
+            invalid({*other, 0, 1});
+            auto noWork = liveTurn();
+            noWork.bytes = 0;
+            auto refused = owner->boundStream(all, type, noWork);
+            REQUIRE_FALSE(refused);
+            CHECK(refused.error() == p::LiveError::WORK_LIMIT);
+            auto failed = [&] {
+                AllocationFault fault(0);
+
+                return owner->boundStream(all, type, live);
+            }();
+            REQUIRE_FALSE(failed);
+            CHECK(failed.error() == p::LiveError::ALLOCATION_FAILURE);
+            CHECK(domain->used.load() == used);
+            escaped = event->records().front().context;
+            expected = zero;
+        }
+    }
+    CHECK(bindingLifetime.expired());
+    CHECK(escaped.matches(expected));
 }

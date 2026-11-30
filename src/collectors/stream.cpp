@@ -133,15 +133,16 @@ struct StreamCollector::Impl {
     }
 
     /** Locate an exact current subscription; no work or allocation occurs here.
+     * @param rows Immutable event rows and their optional batch provenance.
      * @param record Whole-frame local record.
      * @return Original matched activation(s), or absent for unsolicited data; no event owner is copied.
      */
     [[nodiscard]] std::optional<core::SubscriptionMembership>
-    match(const protocol::LiveRecordView &record) const noexcept {
+    match(const protocol::detail::EventRecordRows &rows, const protocol::LiveRecordView &record) const noexcept {
         std::optional<core::SubscriptionMembership> selected;
 
         for (const auto &entry : desired.entries()) {
-            if (entry.key.context.matches(record.context) &&
+            if (rows.matches(record, entry.key.context) &&
                 (entry.key.selector == core::SubscriptionSelectorKind::ALL || entry.key.symbol == record.symbol)) {
                 selected =
                     selected ? core::SubscriptionMembership::anyOf(*selected, entry.membership) : entry.membership;
@@ -160,11 +161,14 @@ struct StreamCollector::Impl {
 
     /** Retain only core eligibility and scalar provenance in a delivery offer.
      * @param item Selected immutable queued item.
+     * @param offset Public row index relative to this contiguous selection.
      * @return Borrowed record plus independently owning fixed core membership.
      */
-    [[nodiscard]] StreamDelivery delivery(const Item &item) const noexcept {
-        return {item.record, item.revision, item.membership,
-                frames[item.frame].event->snapshot().identity().generation()};
+    [[nodiscard]] StreamDelivery delivery(const Item &item, std::size_t offset = 0) const noexcept {
+        const auto &event = *frames[item.frame].event;
+
+        return {&protocol::detail::SharedRecordAccess::publicRow(event, item.record[offset]), item.revision,
+                item.membership, event.snapshot().identity().generation()};
     }
 
     /** Remove one front item after all possible failures and work charges.
@@ -404,18 +408,19 @@ std::expected<StreamStage, StreamError> StreamCollector::stage(protocol::LiveEve
         }
 
         std::size_t selected = 0;
+        const auto rows = protocol::detail::SharedRecordAccess::rows(event);
         const bool sharedInput = protocol::detail::SharedRecordAccess::hasSharedRecords(event);
-        bool homogeneous = sharedInput && !event.records().empty();
+        bool homogeneous = sharedInput && !rows.records.empty();
         bool previousRequested = false;
 
         if (homogeneous) {
-            const auto &first = event.records().front();
+            const auto &first = rows.records.front();
 
-            for (const auto &record : event.records()) {
+            for (const auto &record : rows.records) {
                 debit(1, work.visits);
                 debit(record.symbol.size(), work.textUnits);
 
-                if (!record.context.matches(first.context) || record.symbol != first.symbol) {
+                if (!rows.sameRecord(record, first) || record.symbol != first.symbol) {
                     homogeneous = false;
 
                     break;
@@ -424,7 +429,7 @@ std::expected<StreamStage, StreamError> StreamCollector::stage(protocol::LiveEve
         }
 
         // Reserve both matching passes before writing any free ring slot or transferring ownership.
-        for (const auto &record : event.records()) {
+        for (const auto &record : rows.records) {
             debit(1, work.visits);
 
             if (impl_->desired.selectorPolicy() != core::SubscriptionSelectorPolicy::EXACT_ONLY) {
@@ -439,7 +444,7 @@ std::expected<StreamStage, StreamError> StreamCollector::stage(protocol::LiveEve
 
             bool requested = false;
 
-            if (homogeneous && &record != event.records().data()) {
+            if (homogeneous && &record != rows.records.data()) {
                 requested = previousRequested;
             } else
                 for (const auto &entry : impl_->desired.entries()) {
@@ -449,7 +454,7 @@ std::expected<StreamStage, StreamError> StreamCollector::stage(protocol::LiveEve
                     debit(record.symbol.size(), work.textUnits);
                     debit(entry.key.symbol.size(), work.textUnits);
 
-                    if (entry.key.context.matches(record.context) &&
+                    if (rows.matches(record, entry.key.context) &&
                         (entry.key.selector == core::SubscriptionSelectorKind::ALL ||
                          entry.key.symbol == record.symbol)) {
                         requested = true;
@@ -463,7 +468,7 @@ std::expected<StreamStage, StreamError> StreamCollector::stage(protocol::LiveEve
             previousRequested = requested;
         }
 
-        const auto ignored = event.records().size() - selected;
+        const auto ignored = rows.records.size() - selected;
         const auto revision = impl_->desired.revision();
 
         if (selected == 0) {
@@ -491,7 +496,7 @@ std::expected<StreamStage, StreamError> StreamCollector::stage(protocol::LiveEve
 
         if (homogeneous) {
             debit(selected, work.visits);
-            const auto payloads = protocol::detail::SharedRecordAccess::payloads(event, event.records());
+            const auto payloads = protocol::detail::SharedRecordAccess::payloads(event, rows.records);
             sharedRange = std::ranges::all_of(payloads, [](const auto &payload) {
                 return bool(payload);
             });
@@ -499,10 +504,10 @@ std::expected<StreamStage, StreamError> StreamCollector::stage(protocol::LiveEve
 
         if (homogeneous) {
             auto &item = impl_->items[impl_->index(offset)];
-            item = {event.records().data(), *impl_->match(event.records().front()), revision, frameIndex, selected};
+            item = {rows.records.data(), *impl_->match(rows, rows.records.front()), revision, frameIndex, selected};
         } else
-            for (const auto &record : event.records()) {
-                if (const auto membership = impl_->match(record)) {
+            for (const auto &record : rows.records) {
+                if (const auto membership = impl_->match(rows, record)) {
                     auto &item = impl_->items[impl_->index(offset++)];
                     item.record = &record;
                     item.membership = *membership;
@@ -666,8 +671,7 @@ StreamCollector::prepareBatch(std::span<StreamDelivery> storage, StreamWork &wor
 
             if (impl_->desired.isCurrent(item.membership)) {
                 for (std::size_t i = 0; i < count; ++i) {
-                    storage[output] = impl_->delivery(item);
-                    storage[output++].record += i;
+                    storage[output++] = impl_->delivery(item, i);
                 }
             }
 
@@ -711,11 +715,14 @@ detail::StreamRetentionAccess::prepareRange(StreamCollector &collector, std::siz
         state.batchPrefix = count;
         state.batchSelected = count;
 
+        const auto rows = protocol::detail::SharedRecordAccess::rows(event);
+
         return std::optional<StreamRangeDelivery>{
             {{item.record, count},
              protocol::detail::SharedRecordAccess::payloads(event, {item.record, count}),
              item.revision,
-             event.snapshot().identity().generation()}};
+             event.snapshot().identity().generation(),
+             rows.schema ? rows.schema->recordContext(item.record->localId) : item.record->context}};
     } catch (Error error) {
         return std::unexpected(error);
     }

@@ -9,6 +9,7 @@
 #include "../mux/queue_replace.hpp"
 #include "../mux/queue_schedule.hpp"
 #include "../protocol/local_event_owner.hpp"
+#include "../protocol/shared_record_access.hpp"
 #include "../transport/raw_byte_owner.hpp"
 #include "qd/events/event_flags.hpp"
 #include "qd/events/short_string.hpp"
@@ -1540,7 +1541,7 @@ class PublisherServer {
     const std::size_t streamSourceRows_;
     const std::size_t streamDeliveryRows_;
     const std::optional<PublisherStreamByteLimits> streamBytes_;
-    std::vector<protocol::detail::LocalStreamRow> sourceViews_;
+    std::vector<protocol::detail::BoundLocalRange> sourceRanges_;
     std::vector<protocol::LiveDataRecordView> outgoingViews_;
     QueueSet queues_;
     transport::TcpListener listener_;
@@ -1942,6 +1943,9 @@ class PublisherServer {
         if (!peer.output->consume(written->bytes))
             return false;
 
+        // A positive short write can continue on the next turn without waiting for a new publication.
+        streamAdvanced |= peer.outputKind == OutputKind::DATA && streamBytes_ && peer.outputFamily == STREAM_FAMILY;
+
         if (!peer.output->pendingBytes().empty())
             return true;
 
@@ -1960,7 +1964,6 @@ class PublisherServer {
             stats.sentFrames.add(1);
             stats.maxSentFrameRecords = std::max(stats.maxSentFrameRecords, peer.outputRecordCount);
             stats.maxSentFrameBytes = std::max(stats.maxSentFrameBytes, frameBytes);
-            streamAdvanced |= streamBytes_ && peer.outputFamily == STREAM_FAMILY;
 
             if (FAMILIES[peer.outputFamily] == Family::HISTORY) {
                 try {
@@ -2438,6 +2441,7 @@ class PublisherServer {
         const auto maximum = family == STREAM_FAMILY ? streamSourceRows_ : std::size_t{1};
         const auto window = streamBytes_ && family == STREAM_FAMILY ? streamClientLimits_.recordBytes / 2 : 0;
         auto charged = std::size_t{2 * EVENT_OWNER_ALLOWANCE};
+        std::size_t rangeCount = 0;
         const auto select = [&](const detail::Publication &publication, std::size_t first, std::size_t remainingRows,
                                 std::size_t offset) {
             const auto remainingBytes = charged < window ? window - charged : 0;
@@ -2447,19 +2451,7 @@ class PublisherServer {
                 return std::size_t{0};
             }
 
-            for (std::size_t i = 0; i < selected->count; ++i) {
-                const auto index = selected->first + i;
-                const auto &payload = selected->block->rows[index];
-                const auto &metadata = selected->block->metadata[index];
-                sourceViews_[offset + i] = {metadata.localId,
-                                            schema_.recordContext(metadata.localId),
-                                            payload.symbol(),
-                                            metadata.source.removalTime ? std::span<const core::FieldValueView>{}
-                                                                        : payload.fields(),
-                                            core::detail::SharedRecordPayload::row(selected->block, index),
-                                            metadata.source.flags,
-                                            metadata.source.removalTime};
-            }
+            sourceRanges_[rangeCount++] = {std::move(selected->block), selected->first, selected->count};
 
             charged = core::detail::recordByteSum(charged, selected->charge);
 
@@ -2474,10 +2466,10 @@ class PublisherServer {
         }
 
         auto work = liveTurn(true);
-        auto event = source_->stream(std::span(sourceViews_).first(count), work, true, DATA_MESSAGES[family]);
+        auto event = source_->boundStream(std::span(sourceRanges_).first(rangeCount), DATA_MESSAGES[family], work);
 
-        for (std::size_t i = 0; i < count; ++i) {
-            sourceViews_[i] = {};
+        for (std::size_t i = 0; i < rangeCount; ++i) {
+            sourceRanges_[i] = {};
         }
 
         if (!event) {
@@ -2510,7 +2502,7 @@ class PublisherServer {
         if (streamOnly && family != STREAM_FAMILY)
             return 0;
 
-        const auto records = pendingSource_->records().size();
+        const auto records = protocol::detail::SharedRecordAccess::rows(*pendingSource_).records.size();
         const auto admitted = queues_[family]->admit(std::move(*pendingSource_), work[family]);
 
         if (!admitted) {
@@ -2698,7 +2690,7 @@ class PublisherServer {
           catalogNames_(catalogNames(options, schema_)), clientLimits_(publisherClientLimits(options)),
           streamClientLimits_(publisherClientLimits(options, options.streamBytes.has_value())),
           streamSourceRows_(sourceWindowRows(options)), streamDeliveryRows_(deliveryWindowRows(options)),
-          streamBytes_(options.streamBytes), sourceViews_(options.source ? 0 : streamSourceRows_),
+          streamBytes_(options.streamBytes), sourceRanges_(options.source ? 0 : streamSourceRows_),
           outgoingViews_(streamDeliveryRows_), listener_(listen(bootstrap, options.listener)),
           peers_(options.listener.maxConnections), demandPolicies_(std::move(demand)),
           familyCount_(enabledFamilies(options)) {

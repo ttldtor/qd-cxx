@@ -12,6 +12,7 @@ struct StreamRangeDelivery {
     std::span<const std::shared_ptr<const core::detail::SharedRecordPayload>> payloads;
     std::uint64_t revision;
     std::uint64_t bindingGeneration;
+    core::RecordContext context; ///< Effective owning provenance for every row, including a partial-ACK suffix.
 };
 
 /** Retain the payloads of an already prepared prefix before its atomic acknowledgement. */
