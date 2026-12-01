@@ -20,6 +20,14 @@ struct SourceSession {
     core::detail::RecordBlockError *pressure = nullptr; ///< Synchronous output written only on physical refusal.
     bool outputPressure = false; ///< Identifies the domain when the current creation encounters output refusal.
 
+    /** Borrowed only by create(), after both domains pass their intrinsic size checks. */
+    struct StartupBacking {
+        std::size_t bytes;
+        core::detail::RecordByteReservation credit{};
+    };
+
+    StartupBacking *startupBacking = nullptr;
+
     [[nodiscard]] std::expected<LiveSession, LiveError> create(LiveLimits limits, LiveWork &work);
     [[nodiscard]] static SourceOutputQuota *outputQuota(LiveSession &session) noexcept;
     [[nodiscard]] static bool retryInput(const LiveSession &session) noexcept;

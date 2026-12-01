@@ -10,6 +10,7 @@
 #include "fixed_arena.hpp"
 #include "runtime_bootstrap.hpp"
 #include "runtime_session_slot.hpp"
+#include "source_raw_admission.hpp"
 
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
@@ -28,6 +29,12 @@
 #include <thread>
 
 namespace org::ttldtor::qdcxx::transport::detail {
+
+/** Synchronous recovery admission immediately before constructing the first native SDK object. */
+struct SourceSdkEntry {
+    void *context{};
+    bool (*tryEnter)(void *) noexcept {};
+};
 
 using Clock = std::chrono::steady_clock;           ///< Monotonic owner-driven runtime clock.
 using Socket = asio::ip::tcp::socket;              ///< Sole native TCP descriptor owner.
@@ -161,7 +168,8 @@ struct RuntimeCore {
      * @param borrow Independent counted borrow, retained before fallible native members.
      * @param config Validated explicit settings.
      */
-    RuntimeCore(RuntimeBootstrap::State &process, BootstrapLease &&borrow, TcpOptions config);
+    RuntimeCore(RuntimeBootstrap::State &process, BootstrapLease &&borrow, TcpOptions config,
+                SourceSdkEntry entry = {});
 
     /** Release the bootstrap borrow after every owned descriptor/handler is retired. */
     ~RuntimeCore();
@@ -303,11 +311,12 @@ struct RuntimeCore {
     [[nodiscard]] static std::expected<std::unique_ptr<RuntimeCore>, TcpDiagnostic>
     createForSource(RuntimeBootstrap::State *bootstrap, protocol::detail::SourceSession &source,
                     protocol::LiveLimits limits, TcpOptions options, protocol::LiveWork &work,
-                    core::detail::RecordBlockError *pressure = nullptr);
+                    core::detail::RecordBlockError *pressure = nullptr, SourceSdkEntry entry = {});
     [[nodiscard]] static std::expected<std::unique_ptr<RuntimeCore>, TcpDiagnostic>
     createSession(RuntimeBootstrap::State *bootstrap, core::LocalSchema *schema, protocol::SubscriptionWriter *composer,
                   protocol::LiveLimits limits, TcpOptions options, protocol::LiveWork &work,
-                  std::unique_ptr<ByteEngine> engine, protocol::detail::SourceSession *source);
+                  std::unique_ptr<ByteEngine> engine, protocol::detail::SourceSession *source,
+                  SourceSdkEntry entry = {});
 
     /** Prepare the same native spine with an explicit raw-state borrow and no QTP configuration.
      * @param bootstrap Stable process state retained by the enclosing outer lease.
@@ -321,6 +330,29 @@ struct RuntimeCore {
     [[nodiscard]] static std::expected<std::unique_ptr<RuntimeCore>, TcpDiagnostic>
     createRaw(RuntimeBootstrap::State *bootstrap, RawByteState &raw, std::size_t externalBytes, TcpOptions options,
               protocol::LiveWork &work, std::unique_ptr<ByteEngine> engine = {});
+
+    private:
+    friend class RawByteOwner;
+
+    struct RawPreparation {
+        asio::ip::address address;
+        bool namedEndpoint;
+        std::size_t nativeBytes;
+        std::size_t resolverBytes;
+        std::size_t totalBytes;
+    };
+
+    /** Validate, size and debit the source's native preparation without materializing any native owner. */
+    static std::expected<RawPreparation, TcpDiagnostic> prepareRaw(RuntimeBootstrap::State *bootstrap,
+                                                                   std::size_t externalBytes, TcpOptions options,
+                                                                   protocol::LiveWork &work, bool funded,
+                                                                   core::detail::RecordBlockError *pressure = nullptr);
+    /** Construct from a validated plan, transferring each source loan to its actual owner. */
+    static std::expected<std::unique_ptr<RuntimeCore>, TcpDiagnostic>
+    createRawPrepared(RuntimeBootstrap::State *bootstrap, RawByteState &raw, const RawPreparation &plan,
+                      TcpOptions options, std::unique_ptr<ByteEngine> codec, SourceRawLoans *funding);
+
+    public:
     /** Inspect conservative DNS-only preparation credits without SDK/bootstrap access.
      * @param serverCount Explicit server cardinality in1..4.
      * @return Sufficient unchanged DNS preparation credits, or invalid configuration.

@@ -1551,6 +1551,35 @@ struct LiveSnapshot::State {
         }
     }
 
+    /** Price the two arrays complete() reserves for an initial snapshot with no peer declarations.
+     * Both element types have the same alignment. Their successive arrays need no padding inside
+     * a suitably aligned byte-array allocation. Default field values own no text or byte payload.
+     */
+    static std::size_t initialArenaBytes(const core::LocalSchema &schema, std::size_t room, LiveWork &work) {
+        namespace geometry = qdcxx::detail::storage_geometry;
+        static_assert(geometry::translationUnitProfile() == geometry::Profile::UNKNOWN ||
+                      (alignof(detail::PmrDefaultShape) == alignof(detail::PmrFieldValue) &&
+                       alignof(detail::PmrDefaultShape) <= alignof(std::max_align_t)));
+        std::size_t total = 0;
+        const auto addArray = [&](std::size_t count, std::size_t width) {
+            if (count > (room - total) / width)
+                throw core::detail::RecordBlockError::CAPACITY_EXCEEDED;
+
+            total += count * width;
+        };
+
+        addArray(schema.records().size(), sizeof(detail::PmrDefaultShape));
+
+        if (schema.profile() != core::LocalProfile::COMPACT_INT_V1) {
+            debit(schema.records().size(), work.visits);
+
+            for (const auto &record : schema.records())
+                addArray(record.fields.size(), sizeof(detail::PmrFieldValue));
+        }
+
+        return total;
+    }
+
     /** Build complete shared-algorithm bindings and stable published views.
      * @param schema Immutable local schema.
      * @param limits Complete-generation finite bounds.
@@ -3833,7 +3862,7 @@ std::expected<LiveSession, LiveError> LiveSession::createImpl(const core::LocalS
 
         debit(schema.records().size(), work.visits);
         std::optional<detail::SourceFrameStorage> sourceFraming;
-        std::size_t initialRoom = 0;
+        std::size_t initialArena = limits.snapshotBytes;
         std::size_t fixedOutput = 0;
         core::detail::RecordByteReservation writerObject;
 
@@ -3850,8 +3879,8 @@ std::expected<LiveSession, LiveError> LiveSession::createImpl(const core::LocalS
             if (needed > source->domains.input()->capacity)
                 throw core::detail::RecordBlockError::CAPACITY_EXCEEDED;
 
-            initialRoom = source->domains.input()->capacity - needed;
-            sourceFraming.emplace(source->domains.input(), fixed);
+            initialArena =
+                LiveSnapshot::State::initialArenaBytes(schema, source->domains.input()->capacity - needed, work);
 
             try {
                 const auto root = *core::detail::qualifiedRecordControlBytes<core::detail::RecordByteState>();
@@ -3867,6 +3896,11 @@ std::expected<LiveSession, LiveError> LiveSession::createImpl(const core::LocalS
                 source->outputPressure = true;
                 throw;
             }
+
+            sourceFraming.emplace(source->domains.input(), fixed);
+
+            if (auto *startup = source->startupBacking)
+                startup->credit = core::detail::RecordByteReservation(source->domains.input(), startup->bytes);
         }
 
         /** Release only the factory's initial root lease, after candidate owners die.
@@ -3881,8 +3915,7 @@ std::expected<LiveSession, LiveError> LiveSession::createImpl(const core::LocalS
             release);
         auto framer =
             source ? sourceFraming->allocatedReader(limits.frame) : std::make_unique<FrameReader>(limits.frame);
-        auto snapshot = makeOwner<LiveSnapshot::State>(*storage, source ? 0 : limits.snapshotBytes, schema.profile(), 0,
-                                                       initialRoom);
+        auto snapshot = makeOwner<LiveSnapshot::State>(*storage, initialArena, schema.profile(), 0);
         snapshot->complete(schema, limits.context, limits.fieldTime, limits.protocol, work);
 
         if (source)

@@ -13,6 +13,8 @@ namespace org::ttldtor::qdcxx::transport::detail {
  * only outside an active method, after future facade callbacks release their operation lease.
  */
 class RawByteOwner {
+    core::detail::RecordByteReservation inputBacking_;
+    core::detail::RecordByteReservation outputBacking_;
     BootstrapLease bootstrap_;          ///< Outer borrow, released after the native child and all byte backing.
     RawByteState bytes_;                ///< Whole input/output backing, released after core/engine retirement.
     std::unique_ptr<RuntimeCore> core_; ///< Single existing DNS/socket/completion spine.
@@ -43,11 +45,17 @@ class RawByteOwner {
      */
     [[nodiscard]] static std::expected<std::unique_ptr<RawByteOwner>, TcpDiagnostic>
     createImpl(RuntimeBootstrap *facade, const BootstrapLease *lease, TcpOptions options, RawByteLimits limits,
-               protocol::LiveWork &work, std::unique_ptr<ByteEngine> engine);
+               protocol::LiveWork &work, std::unique_ptr<ByteEngine> engine, const SourceRawAdmission *source = nullptr,
+               core::detail::RecordBlockError *pressure = nullptr);
 
     public:
     /** Drain native callbacks before byte backing, engine configuration or outer lease retirement. */
     ~RawByteOwner();
+    static void operator delete(RawByteOwner *owner, std::destroying_delete_t) noexcept;
+    /** Prepare a plain raw source under the existing endpoint domains. The admission is borrowed only by this call. */
+    [[nodiscard]] static std::expected<std::unique_ptr<RawByteOwner>, TcpDiagnostic>
+    createForSource(const BootstrapLease &bootstrap, const SourceRawAdmission &source, TcpOptions options,
+                    RawByteLimits limits, protocol::LiveWork &work, core::detail::RecordBlockError *pressure = nullptr);
     RawByteOwner(const RawByteOwner &) = delete;
     RawByteOwner &operator=(const RawByteOwner &) = delete;
     /** Prepare one bounded unactivated operation without any QTP schema or session.

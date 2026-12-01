@@ -233,6 +233,8 @@ TEST_CASE("funded network settings retain the same immutable schema and release 
         CHECK(network->settings().host == "127.0.0.1");
         CHECK(input->used > metadata);
         exact = input->used.load();
+        REQUIRE(d::detail::FundedEndpointOptions::controlBytes());
+        CHECK(*d::detail::FundedEndpointOptions::controlBytes() == exact - metadata);
         CHECK(domains->output()->used == metadata);
     }
     CHECK(input->used == metadata);

@@ -3193,6 +3193,41 @@ TEST_CASE("source OUTPUT keeps both SDK blueprint and epoch copy with exact sepa
     const auto size = first->backing.size();
     REQUIRE(size > 0);
     CHECK(trackedBytes == size);
+    auto pinned = std::make_shared<c::LocalSchema>(*local);
+    auto pricing = credits();
+    auto plan = [&] {
+        AllocationTracking tracking;
+
+        return Layouts::planFromSchema(pinned, pricing);
+    }();
+    REQUIRE(plan);
+    CHECK(trackedRequests == 0);
+    CHECK(plan->bytes() == size);
+    const auto quoted = pricing;
+
+    {
+        auto approved = [&] {
+            AllocationTracking tracking;
+
+            return Layouts::fromSchema(*plan, witness->output(), fee, pricing);
+        }();
+        REQUIRE(approved);
+        CHECK(approved->backing.size() == size);
+        CHECK(approved->records.front().fields.front().wireName == row.lookups.front().name);
+        CHECK(trackedBytes == 2 * size);
+        CHECK(pricing.operations + 1 == w.operations);
+        CHECK(pricing.visits == w.visits);
+        CHECK(pricing.textUnits == w.textUnits);
+        CHECK(quoted.visits > pricing.visits);
+    }
+
+    // A mutable alias replacing the object between quote and construction invalidates the plan.
+    auto replacement = c::LocalSchema::create({}, {1, 2, 3, 64, 256}, c::LocalProfile::BINARY_FIELDS_V1);
+    REQUIRE(replacement);
+    *pinned = std::move(*replacement);
+    const auto invalid = Layouts::fromSchema(*plan, witness->output(), fee, pricing);
+    REQUIRE_FALSE(invalid);
+    CHECK(invalid.error() == Failure::INVALID_LAYOUT);
     REQUIRE(first->records[0].fields.size() == 2);
     CHECK(first->records[0].fields[0].wireName == row.lookups[0].name);
 

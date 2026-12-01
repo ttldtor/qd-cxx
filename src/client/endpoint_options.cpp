@@ -202,6 +202,10 @@ std::expected<EndpointOptions, EndpointDiagnostic> EndpointOptions::create(const
     }
 }
 
+std::optional<std::size_t> detail::FundedEndpointOptions::controlBytes() noexcept {
+    return core::detail::qualifiedRecordControlBytes<EndpointOptions::State>();
+}
+
 std::expected<EndpointOptions, EndpointDiagnostic>
 detail::FundedEndpointOptions::create(std::shared_ptr<const core::LocalSchema> origin, EndpointSettings &&settings,
                                       core::detail::RecordByteReservation &&settingsBacking,
@@ -218,7 +222,7 @@ detail::FundedEndpointOptions::create(std::shared_ptr<const core::LocalSchema> o
 
     try {
         using State = EndpointOptions::State;
-        const auto control = core::detail::qualifiedRecordControlBytes<State>();
+        const auto control = controlBytes();
         const auto root = core::detail::qualifiedRecordControlBytes<core::detail::RecordByteState>();
 
         if (!control || !root)

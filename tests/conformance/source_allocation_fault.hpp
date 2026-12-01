@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 #pragma once
 
+#include <cstdint>
 #include <cstdlib>
 #include <new>
 #include <optional>
@@ -34,6 +35,22 @@ inline void beforeRequest() {
     }
 }
 
+/** Observe ordinary storage deallocation only while an isolated test has a live observer. */
+inline thread_local void (*ordinaryDeleteObserver)(std::uintptr_t, bool) noexcept = nullptr;
+
+inline void freeOrdinary(void *memory) noexcept {
+    const auto observer = ordinaryDeleteObserver;
+    const auto address = reinterpret_cast<std::uintptr_t>(memory);
+
+    if (observer)
+        observer(address, false);
+
+    std::free(memory);
+
+    if (observer)
+        observer(address, true);
+}
+
 inline void freeAligned(void *memory) noexcept {
 #ifdef _WIN32
     _aligned_free(memory);
@@ -57,19 +74,19 @@ void *operator new[](std::size_t bytes) {
 }
 
 void operator delete(void *memory) noexcept {
-    std::free(memory);
+    source_allocation_test::freeOrdinary(memory);
 }
 
 void operator delete[](void *memory) noexcept {
-    std::free(memory);
+    source_allocation_test::freeOrdinary(memory);
 }
 
 void operator delete(void *memory, std::size_t) noexcept {
-    std::free(memory);
+    source_allocation_test::freeOrdinary(memory);
 }
 
 void operator delete[](void *memory, std::size_t) noexcept {
-    std::free(memory);
+    source_allocation_test::freeOrdinary(memory);
 }
 
 void *operator new(std::size_t bytes, std::align_val_t alignment) {

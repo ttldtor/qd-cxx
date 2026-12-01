@@ -9,6 +9,9 @@ namespace org::ttldtor::qdcxx::client::detail {
 
 /** Build the network configuration from an existing immutable origin and prepaid SDK settings. */
 struct FundedEndpointOptions {
+    /** Exact allocate_shared request for endpoint state on a qualified standard library. */
+    [[nodiscard]] static std::optional<std::size_t> controlBytes() noexcept;
+
     /** The fixed INPUT floor includes its counter and immutable endpoint owners, excluding settingsBacking.
      * A zero floor counts the counter alone. Physical refusals alone write to pressure.
      */

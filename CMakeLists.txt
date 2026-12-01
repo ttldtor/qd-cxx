@@ -1703,7 +1703,7 @@ if(BUILD_TESTING)
         add_test(NAME transport_bootstrap_lease COMMAND qdcxx_bootstrap_lease_tests)
         set_tests_properties(transport_bootstrap_lease PROPERTIES TIMEOUT 90)
         add_executable(qdcxx_raw_byte_tests tests/conformance/transport/raw_byte_tests.cpp
-            tests/conformance/recovery_test_peer.cpp)
+            tests/conformance/recovery_test_peer.cpp tests/conformance/transport/tls_dns_peer.cpp)
         target_link_libraries(qdcxx_raw_byte_tests PRIVATE qdcxx_transport doctest::doctest c-ares::cares)
         target_include_directories(qdcxx_raw_byte_tests PRIVATE src/transport "${ORG_TTLDTOR_QDCXX_ASIO_INCLUDE}")
         target_compile_definitions(qdcxx_raw_byte_tests PRIVATE ASIO_STANDALONE ASIO_NO_DEPRECATED)

@@ -1964,9 +1964,29 @@ TEST_CASE("funded native TCP delivers one large fragmented Quote frame and drain
                                                {8192, 8201, 512, 1024, {8192, 1024}, 65536, 65536, 128}, writerWork,
                                                c::SubscriptionSelectorPolicy::EXACT_ONLY);
     };
-    auto writer = prepareWriter(*domains);
-    REQUIRE(writer);
-    p::detail::SourceSession funded{*domains, *writer, 128 * 1024 * 1024, 8192, fee};
+
+    struct EntryProbe {
+        std::size_t calls{};
+        bool allow = true;
+        const c::detail::SourceByteDomains *banks{};
+        std::size_t inputAtEntry{};
+        std::size_t outputAtEntry{};
+
+        td::SourceSdkEntry gate() noexcept {
+            return {this, [](void *context) noexcept {
+                        auto &probe = *static_cast<EntryProbe *>(context);
+                        ++probe.calls;
+
+                        if (probe.banks) {
+                            probe.inputAtEntry = probe.banks->input()->used.load();
+                            probe.outputAtEntry = probe.banks->output()->used.load();
+                        }
+
+                        return probe.allow;
+                    }};
+        }
+    };
+
     auto preparation = liveTurn();
     auto native = options(peer.port);
     native.limits.inputBytes = 4096;
@@ -1975,13 +1995,30 @@ TEST_CASE("funded native TCP delivers one large fragmented Quote frame and drain
     const auto inputBaseline = domains->input()->used.load();
     const auto outputBaseline = domains->output()->used.load();
     std::size_t creationOrdinals = 0;
+    std::size_t beforeEntry = 0;
+    std::size_t afterEntry = 0;
 
     for (; creationOrdinals < 512 && !core; ++creationOrdinals) {
         preparation = liveTurn();
+        EntryProbe probe;
+        auto pressure = Pressure::WRONG_CONTEXT;
         {
+            auto writer = prepareWriter(*domains);
+            REQUIRE(writer);
+            p::detail::SourceSession funded{*domains, *writer, 128 * 1024 * 1024, 8192, fee};
             source_allocation_test::Fault inject(creationOrdinals);
-            core = td::RuntimeCore::createForSource(witness->state(), funded, limits, native, preparation);
+            core = td::RuntimeCore::createForSource(witness->state(), funded, limits, native, preparation, &pressure,
+                                                    probe.gate());
         }
+        CHECK(pressure == Pressure::WRONG_CONTEXT);
+        REQUIRE(probe.calls <= 1);
+
+        if (core)
+            CHECK(probe.calls == 1);
+        else if (probe.calls)
+            ++afterEntry;
+        else
+            ++beforeEntry;
 
         if (!core) {
             CHECK(core.error().error == t::TcpError::ALLOCATION_FAILURE);
@@ -1991,9 +2028,12 @@ TEST_CASE("funded native TCP delivers one large fragmented Quote frame and drain
     }
 
     REQUIRE(core);
-    MESSAGE("native TCP preparation ordinary/aligned allocation ordinals=", creationOrdinals - 1);
+    REQUIRE(beforeEntry > 0);
+    REQUIRE(afterEntry > 0);
+    MESSAGE("native TCP allocation failures before SDK=", beforeEntry, " after SDK=", afterEntry);
     const auto inputPeak = domains->input()->peak.load();
     const auto outputPeak = domains->output()->peak.load();
+    MESSAGE("native source startup INPUT=", inputPeak, " OUTPUT=", outputPeak);
     auto boundary = [&](bool output, bool occupy, std::size_t missing) {
         auto banks = c::detail::SourceByteDomains::create(inputPeak - (output ? 0 : missing),
                                                           outputPeak - (output ? missing : 0));
@@ -2004,10 +2044,13 @@ TEST_CASE("funded native TCP delivers one large fragmented Quote frame and drain
         auto budget = liveTurn();
         Credit held(output ? banks->output() : banks->input(), occupy ? 1 : 0);
         auto pressure = Pressure::WRONG_CONTEXT;
-        auto result = td::RuntimeCore::createForSource(witness->state(), epoch, limits, native, budget, &pressure);
+        EntryProbe probe;
+        auto result =
+            td::RuntimeCore::createForSource(witness->state(), epoch, limits, native, budget, &pressure, probe.gate());
 
         if (occupy || missing) {
             REQUIRE_FALSE(result);
+            CHECK(probe.calls == 0);
             CHECK(result.error().error == t::TcpError::RESOURCE_LIMIT);
             CHECK(pressure == (occupy ? Pressure::WOULD_BLOCK : Pressure::CAPACITY_EXCEEDED));
 
@@ -2019,14 +2062,183 @@ TEST_CASE("funded native TCP delivers one large fragmented Quote frame and drain
             held = {};
             budget = liveTurn();
             pressure = Pressure::WRONG_CONTEXT;
-            result = td::RuntimeCore::createForSource(witness->state(), epoch, limits, native, budget, &pressure);
+            result = td::RuntimeCore::createForSource(witness->state(), epoch, limits, native, budget, &pressure,
+                                                      probe.gate());
         }
 
         if (!missing) {
             REQUIRE(result);
+            CHECK(probe.calls == 1);
             CHECK(pressure == Pressure::WRONG_CONTEXT);
         }
     };
+
+    for (const bool output : {false, true}) {
+        for (const std::size_t missing : {1U, 0U}) {
+            auto banks = c::detail::SourceByteDomains::create(inputPeak - (output ? 0 : missing),
+                                                              outputPeak - (output ? missing : 0));
+            REQUIRE(banks);
+            auto candidate = prepareWriter(*banks);
+            REQUIRE(candidate);
+            p::detail::SourceSession epoch{*banks, *candidate, 128 * 1024 * 1024, 8192, fee};
+            const auto opposite = output ? banks->input() : banks->output();
+            Credit foreign(opposite, opposite->capacity - opposite->used);
+            auto budget = liveTurn();
+            auto pressure = Pressure::WRONG_CONTEXT;
+            EntryProbe probe;
+            bool noAllocation = false;
+            auto denied = [&] {
+                source_allocation_test::Fault fault(0);
+                auto value = td::RuntimeCore::createForSource(witness->state(), epoch, limits, native, budget,
+                                                              &pressure, probe.gate());
+                noAllocation = source_allocation_test::remaining.has_value();
+
+                return value;
+            }();
+            REQUIRE_FALSE(denied);
+            CHECK(noAllocation);
+            CHECK(denied.error().error == t::TcpError::RESOURCE_LIMIT);
+            CHECK(pressure == (missing ? Pressure::CAPACITY_EXCEEDED : Pressure::WOULD_BLOCK));
+            CHECK(probe.calls == 0);
+
+            if (!missing) {
+                foreign = {};
+                pressure = Pressure::WRONG_CONTEXT;
+                budget = liveTurn();
+                auto retry = td::RuntimeCore::createForSource(witness->state(), epoch, limits, native, budget,
+                                                              &pressure, probe.gate());
+                REQUIRE(retry);
+                CHECK(pressure == Pressure::WRONG_CONTEXT);
+                CHECK(probe.calls == 1);
+            }
+        }
+    }
+
+    {
+        auto banks = c::detail::SourceByteDomains::create(inputPeak, outputPeak);
+        REQUIRE(banks);
+        auto candidate = prepareWriter(*banks);
+        REQUIRE(candidate);
+        p::detail::SourceSession epoch{*banks, *candidate, 128 * 1024 * 1024, 8192, fee};
+        auto budget = liveTurn();
+        auto pressure = Pressure::WRONG_CONTEXT;
+        EntryProbe probe{0, false, &*banks};
+        auto noWork = p::LiveWork{};
+        auto denied =
+            td::RuntimeCore::createForSource(witness->state(), epoch, limits, native, noWork, &pressure, probe.gate());
+        REQUIRE_FALSE(denied);
+        CHECK(probe.calls == 0);
+        CHECK(pressure == Pressure::WRONG_CONTEXT);
+        denied =
+            td::RuntimeCore::createForSource(witness->state(), epoch, limits, native, budget, &pressure, probe.gate());
+        REQUIRE_FALSE(denied);
+        CHECK(probe.calls == 1);
+        CHECK(denied.error().error == t::TcpError::WORK_LIMIT);
+        CHECK(denied.error().stage == "source-entry-deferred");
+        CHECK(probe.inputAtEntry >
+              fee + native.limits.inputBytes + native.limits.contextBytes + native.limits.handlerBytes);
+        CHECK(probe.outputAtEntry == outputPeak);
+        CHECK(pressure == Pressure::WRONG_CONTEXT);
+        CHECK(banks->input()->used == fee);
+        CHECK(banks->output()->used == fee);
+    }
+    {
+        auto banks = c::detail::SourceByteDomains::create(inputPeak, outputPeak);
+        REQUIRE(banks);
+        auto candidate = prepareWriter(*banks);
+        REQUIRE(candidate);
+        p::detail::SourceSession epoch{*banks, *candidate, 128 * 1024 * 1024, 8192, fee};
+        auto budget = liveTurn();
+        auto pressure = Pressure::WRONG_CONTEXT;
+        auto undersizedArena = native;
+        undersizedArena.limits.contextBytes = 1;
+        EntryProbe probe;
+        auto denied = td::RuntimeCore::createForSource(witness->state(), epoch, limits, undersizedArena, budget,
+                                                       &pressure, probe.gate());
+        REQUIRE_FALSE(denied);
+        CHECK(probe.calls == 1);
+        CHECK(denied.error().error == t::TcpError::ALLOCATION_FAILURE);
+        CHECK(pressure == Pressure::WRONG_CONTEXT);
+        CHECK(banks->input()->used == fee);
+        CHECK(banks->output()->used == fee);
+    }
+    {
+        const auto allowance = td::DnsResolver::ENVELOPE_BYTES;
+        auto banks = c::detail::SourceByteDomains::create(inputPeak + allowance, outputPeak);
+        REQUIRE(banks);
+        DnsPeer dns(DnsMode::ADDRESS);
+        auto named = native;
+        named.endpoint = "feed.invalid";
+        named.dnsServers = std::span(&dns.server, 1);
+        named.dnsPort = dns.port;
+        auto candidate = prepareWriter(*banks);
+        REQUIRE(candidate);
+        p::detail::SourceSession epoch{*banks, *candidate, 128 * 1024 * 1024, 8192, fee};
+        auto budget = liveTurn();
+        const auto dnsWork = t::TcpRuntime::dnsPreparationWorkRequirement(named.dnsServers.size());
+        REQUIRE(dnsWork);
+        budget.bytes += dnsWork->bytes;
+        budget.visits += dnsWork->visits;
+        const auto fullWork = budget;
+        auto pressure = Pressure::WRONG_CONTEXT;
+        EntryProbe probe{0, true, &*banks};
+        Credit foreign(banks->input(), 1);
+        auto first =
+            td::RuntimeCore::createForSource(witness->state(), epoch, limits, named, budget, &pressure, probe.gate());
+        REQUIRE_FALSE(first);
+        CHECK(pressure == Pressure::WOULD_BLOCK);
+        CHECK(probe.calls == 0);
+        foreign = {};
+        pressure = Pressure::WRONG_CONTEXT;
+        budget = fullWork;
+        auto retry =
+            td::RuntimeCore::createForSource(witness->state(), epoch, limits, named, budget, &pressure, probe.gate());
+        REQUIRE(retry);
+        CHECK(probe.calls == 1);
+        CHECK(probe.inputAtEntry >= allowance + fee);
+        CHECK(probe.outputAtEntry == outputPeak);
+        CHECK(pressure == Pressure::WRONG_CONTEXT);
+        CHECK((*retry)->resources().dnsEnvelopeBytes == allowance);
+        retry->reset();
+        CHECK(banks->input()->used == fee);
+        CHECK(banks->output()->used == fee);
+    }
+
+    for (const bool named : {false, true}) {
+        auto candidate = prepareWriter(*domains);
+        REQUIRE(candidate);
+        p::detail::SourceSession epoch{*domains, *candidate, 128 * 1024 * 1024, 8192, fee};
+        auto oversized = native;
+        oversized.limits.contextBytes = std::numeric_limits<std::size_t>::max();
+        const t::DnsServer server{{127, 0, 0, 1}};
+
+        if (named) {
+            oversized.endpoint = "feed.invalid";
+            oversized.dnsServers = std::span(&server, 1);
+            oversized.dnsPort = 53;
+            oversized.limits.contextBytes -=
+                sizeof(td::RuntimeCore) + native.limits.inputBytes + native.limits.handlerBytes;
+        }
+
+        auto budget = liveTurn();
+        auto pressure = Pressure::WRONG_CONTEXT;
+        EntryProbe probe;
+        bool noAllocation = false;
+        auto denied = [&] {
+            source_allocation_test::Fault fault(0);
+            auto result = td::RuntimeCore::createForSource(witness->state(), epoch, limits, oversized, budget,
+                                                           &pressure, probe.gate());
+            noAllocation = source_allocation_test::remaining.has_value();
+
+            return result;
+        }();
+        REQUIRE_FALSE(denied);
+        CHECK(denied.error().error == t::TcpError::RESOURCE_LIMIT);
+        CHECK(pressure == Pressure::CAPACITY_EXCEEDED);
+        CHECK(probe.calls == 0);
+        CHECK(noAllocation);
+    }
+
     boundary(false, false, 0);
 
     for (bool output : {false, true}) {

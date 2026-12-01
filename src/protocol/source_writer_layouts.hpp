@@ -150,6 +150,13 @@ struct SourceWriterLayouts {
         if (auto measured = walk(source, work, total, nullptr); !measured)
             return std::unexpected(measured.error());
 
+        return buildPriced(source, output, fixedBytes, work, total);
+    }
+
+    template <class Record>
+    static Result buildPriced(std::span<const Record> source,
+                              const std::shared_ptr<core::detail::RecordByteState> &output, std::size_t fixedBytes,
+                              SubscriptionWriterWork &work, std::size_t total) {
         if (fixedBytes > output->capacity || total > output->capacity - fixedBytes)
             return std::unexpected(SourceLayoutError::OVERSIZED);
 
@@ -170,6 +177,61 @@ struct SourceWriterLayouts {
     }
 
     public:
+    /** Pins the immutable declarations whose sizing walk established the allocation request. */
+    class SchemaPlan {
+        friend struct SourceWriterLayouts;
+        std::shared_ptr<const core::LocalSchema> schema_;
+        core::SchemaIdentity identity_;
+        std::size_t bytes_;
+
+        SchemaPlan(std::shared_ptr<const core::LocalSchema> schema, std::size_t bytes) noexcept
+            : schema_(std::move(schema)), identity_(schema_->identity()), bytes_(bytes) {
+        }
+
+        public:
+        [[nodiscard]] std::size_t bytes() const noexcept {
+            return bytes_;
+        }
+    };
+
+    /** Measure the actual layout allocations without entering either byte domain. */
+    [[nodiscard]] static std::expected<SchemaPlan, SourceLayoutError>
+    planFromSchema(std::shared_ptr<const core::LocalSchema> schema, SubscriptionWriterWork &work) {
+        if (PROFILE == qdcxx::detail::storage_geometry::Profile::UNKNOWN)
+            return std::unexpected(SourceLayoutError::UNSUPPORTED_PROFILE);
+
+        if (!schema || !schema->identity().valid())
+            return std::unexpected(SourceLayoutError::INVALID_LAYOUT);
+
+        if (!work.operations)
+            return std::unexpected(SourceLayoutError::WORK_LIMIT);
+
+        --work.operations;
+        std::size_t total = 0;
+
+        if (auto measured = walk(schema->records(), work, total, nullptr); !measured)
+            return std::unexpected(measured.error());
+
+        return SchemaPlan(std::move(schema), total);
+    }
+
+    /** Materialize a measured layout after combined endpoint admission, charging only the construction walk. */
+    static Result fromSchema(const SchemaPlan &plan, const std::shared_ptr<core::detail::RecordByteState> &output,
+                             std::size_t fixedBytes, SubscriptionWriterWork &work) {
+        if (!output || PROFILE == qdcxx::detail::storage_geometry::Profile::UNKNOWN)
+            return std::unexpected(SourceLayoutError::UNSUPPORTED_PROFILE);
+
+        if (!plan.schema_ || !plan.identity_.matches(plan.schema_->identity()))
+            return std::unexpected(SourceLayoutError::INVALID_LAYOUT);
+
+        if (!work.operations)
+            return std::unexpected(SourceLayoutError::WORK_LIMIT);
+
+        --work.operations;
+
+        return buildPriced(plan.schema_->records(), output, fixedBytes, work, plan.bytes_);
+    }
+
     /** Construct the persistent endpoint blueprint directly from validated declarations. */
     static Result fromSchema(const core::LocalSchema &schema,
                              const std::shared_ptr<core::detail::RecordByteState> &output, std::size_t fixedBytes,
