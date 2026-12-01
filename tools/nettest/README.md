@@ -168,5 +168,43 @@ link test, see the [Windows NetTest bundle](benchmark/windows/README.md).
 The [synthetic burst corpus](benchmark/burst/README.md) provides deterministic
 payloads and a precomputed release schedule for burst measurements.
 
+## Quote/STREAM publisher controls
+
+Build the `qdcxx_quote_stream_nettest` target with the Feed API enabled. The resulting
+`qdcxx-quote-stream-nettest` publishes synthetic IBM Quote records to QD consumers.
+The receiver must issue a STREAM subscription for the Quote record and IBM symbol.
+The publisher waits for that subscription, sends a sequence-zero probe and prints `READY`.
+Its controller confirms probe receipt at every receiver, then sends `GO` to the publisher's
+standard input. Standalone `--help` explains this control protocol without starting the
+runtime or opening a socket.
+
+Set `$quotePublisher` to the full path of the built executable. Set the byte
+budgets and TCP policy explicitly when comparing publishers:
+
+```powershell
+& $quotePublisher 7301 8000000 0 8 `
+  --stream-bytes 8000 65536 --delivery-bytes 1048576 --tcp-no-delay 1
+```
+
+This command starts the controlled publisher; it needs the receiver and controller
+described above. The final positional argument sets records per API call. Frames
+combine available records according to the byte limits.
+
+- `--stream-bytes TARGET HARD` sets the encoded payload threshold and complete-frame limit.
+- `--delivery-bytes N` sets the per-peer budget for records selected for delivery.
+  Its default is 262144 bytes and its maximum is 8388608 bytes.
+- `--pending-records N` sets the independent input record quota, from 1 to 1024;
+  the default is 1024. This generator uses an 8 MiB input byte budget.
+- `--tcp-no-delay 0|1` controls TCP_NODELAY on accepted sockets. The default is 0,
+  preserving the existing listener policy; 1 disables Nagle's algorithm.
+
+The delivery budget accounts for field representations and record ownership metadata
+before encoding. A full delivery window can therefore produce a frame below the payload
+threshold. A larger window can reduce short frames, while increasing retained memory
+and queueing delay under saturation. Compare throughput and tail latency at the intended
+offered rate when choosing this budget. Available data are sent without waiting to fill
+the window. The SDK exposes the same settings through
+`PublisherOptions::listener.noDelay` and `PublisherStreamByteLimits::deliveryWindowBytes`.
+
 For `qdcxx-nettest`, run `--help` or `--help-ru` for all limits, defaults and exit codes. Help does
 not read the schema bundle or start the runtime.
