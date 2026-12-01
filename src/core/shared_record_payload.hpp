@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <type_traits>
 
@@ -309,7 +310,7 @@ template <class Rows> void SharedRecordPayload::fillBatch(Batch &storage, const 
 
         for (std::size_t fieldIndex = 0; fieldIndex < input.fields.size(); ++fieldIndex) {
             const auto &source = input.fields[fieldIndex];
-            auto &target = *std::construct_at(fields + fieldIndex, FieldValueView{source.type, source.raw, {}, {}});
+            auto &target = *std::construct_at(fields + fieldIndex, source.type, source.raw, std::nullopt, std::nullopt);
 
             if (source.units) {
                 target.units = std::u16string_view(text, source.units->size());

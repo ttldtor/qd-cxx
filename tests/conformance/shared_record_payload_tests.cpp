@@ -166,7 +166,7 @@ TEST_CASE("bound block preserves every exact field identity and null empty conte
     CHECK_FALSE(catalog.identity().valid());
     std::u16string symbol{u'A', 0, static_cast<char16_t>(0xd800)};
     std::u16string text{0, static_cast<char16_t>(0xdc00), u'Z'};
-    const std::array opaque{std::byte{0}, std::byte{0xff}, std::byte{0x80}};
+    std::array opaque{std::byte{0}, std::byte{0xff}, std::byte{0x80}};
     std::array<std::array<c::FieldValueView, types.size()>, 3> fields{};
     std::array<d::RecordBlockInput, 3> rows{};
 
@@ -213,10 +213,17 @@ TEST_CASE("bound block preserves every exact field identity and null empty conte
 
     const auto savedSymbol = (*block)->rows[0].symbol();
     const auto savedText = *(*block)->rows[2].fields()[14].units;
+    const auto expectedBytes = opaque;
     symbol.assign(20, u'X');
     text.assign(20, u'Y');
+    opaque.fill(std::byte{0x55});
     CHECK(savedSymbol == std::u16string_view(u"A\0\xd800", 3));
     CHECK(savedText == std::u16string_view(u"\0\xdc00Z", 3));
+
+    for (const auto &field : (*block)->rows[2].fields()) {
+        if (field.bytes)
+            CHECK(std::ranges::equal(*field.bytes, expectedBytes));
+    }
 }
 
 TEST_CASE("copy accounting matches actual allocation requests and retention performs no allocation or payload copy") {
