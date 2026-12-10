@@ -7,7 +7,7 @@ endif()
 
 add_library(qdcxx_recovery src/transport/aggregation.cpp src/transport/recovery_state.cpp src/transport/recovery_copy_profile.cpp
     src/transport/recovery_configuration.cpp src/transport/recovery_core.cpp
-    src/transport/recovery_core_replay.cpp src/transport/tcp_recovery.cpp)
+    src/transport/source_replay.cpp src/transport/recovery_core_replay.cpp src/transport/tcp_recovery.cpp)
 target_link_libraries(qdcxx_recovery PUBLIC qdcxx_transport qdcxx_client qdcxx_mux_queue)
 target_include_directories(qdcxx_recovery PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/transport")
 set_target_properties(qdcxx_recovery PROPERTIES CXX_EXTENSIONS OFF)

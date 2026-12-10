@@ -435,9 +435,13 @@ Peer::Peer(const core::LocalSchema &schema, std::span<const Record> records, std
       afterFollowupAdd_(script.afterFollowupAdd && !script.afterFollowupAdd->empty()
                             ? data(*script.afterFollowupAdd, wireFamily(script.family), script.canonicalSymbols)
                             : std::vector<std::byte>{}),
+      stagedData_(script.stagedData ? data(*script.stagedData, wireFamily(script.family), script.canonicalSymbols)
+                                    : std::vector<std::byte>{}),
       expected_(expected.begin(), expected.end()), chunk_(chunk), mode_(mode), script_(std::move(script)),
       dataReleased_(!script_.waitForDataRelease) {
     require(chunk != 0);
+    require(script_.maximumClientMessageBytes != 0 &&
+            script_.maximumClientMessageBytes <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()));
     require(script_.subscriptionRecordIds.empty() || script_.subscriptionRecordIds.size() == expected_.size());
 
     for (const auto &record : records) {
@@ -485,6 +489,13 @@ Peer::Peer(const core::LocalSchema &schema, std::span<const Record> records, std
         }
     }
 
+    if (script_.stagedData) {
+        require(mode_ == PeerMode::HOLD && !script_.afterReconnect);
+
+        for (const auto &record : *script_.stagedData)
+            require(record.fieldTime.has_value() == script_.fieldMetadata);
+    }
+
     require((script_.family == core::SubscriptionFamily::HISTORY) == script_.historyBound.has_value());
     const auto listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     require(listener != NO_SOCKET);
@@ -529,14 +540,16 @@ void Peer::serve(std::stop_token stop) noexcept {
     Socket connection = NO_SOCKET;
 
     try {
-        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        const auto deadline = std::chrono::steady_clock::now() + script_.lifetime;
         std::vector<std::byte> output = initial_;
         std::size_t sent = 0;
         bool ending = false;
         bool initialQueued = false;
+        bool stagedQueued = false;
         bool addReceived = false;
         bool reconnected = false;
         std::size_t initialEnd = 0;
+        std::size_t stagedEnd = 0;
         std::size_t afterRemoveEnd = 0;
         std::size_t addTuples = 0;
         std::size_t followupTuples = 0;
@@ -546,7 +559,7 @@ void Peer::serve(std::stop_token stop) noexcept {
         std::vector<unsigned char> addMatches;
         std::vector<unsigned char> removeMatches;
         const auto family = wireFamily(script_.family);
-        p::FrameReader reader({8192, 8201});
+        p::FrameReader reader({script_.maximumClientMessageBytes, script_.maximumClientMessageBytes + 9});
 
         while (!stop.stop_requested() && std::chrono::steady_clock::now() < deadline) {
             if (connection == NO_SOCKET) {
@@ -572,6 +585,13 @@ void Peer::serve(std::stop_token stop) noexcept {
                     ending = mode_ == PeerMode::CLEAN_END || mode_ == PeerMode::PARTIAL_END;
                 }
 
+                if (!stagedQueued && script_.stagedData && initialQueued && sent >= initialEnd &&
+                    stagedDataReleased_.load(std::memory_order_acquire)) {
+                    output.insert(output.end(), stagedData_.begin(), stagedData_.end());
+                    stagedEnd = output.size();
+                    stagedQueued = true;
+                }
+
                 if (sent < output.size()) {
                     const auto count = (std::min)(chunk_, output.size() - sent);
 #ifdef _WIN32
@@ -586,6 +606,9 @@ void Peer::serve(std::stop_token stop) noexcept {
 
                         if (initialEnd != 0 && sent >= initialEnd)
                             initialDataSent_ = true;
+
+                        if (stagedEnd != 0 && sent >= stagedEnd)
+                            stagedDataSent_.store(true, std::memory_order_release);
 
                         if (afterRemoveEnd != 0 && sent >= afterRemoveEnd)
                             afterRemoveSent_ = true;
@@ -731,6 +754,14 @@ unsigned Peer::removes() const noexcept {
 
 void Peer::releaseData() noexcept {
     dataReleased_ = true;
+}
+
+void Peer::releaseStagedData() noexcept {
+    stagedDataReleased_.store(true, std::memory_order_release);
+}
+
+bool Peer::stagedDataSent() const noexcept {
+    return stagedDataSent_.load(std::memory_order_acquire);
 }
 
 bool Peer::initialDataSent() const noexcept {

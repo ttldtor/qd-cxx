@@ -4,6 +4,7 @@
 #include "order_fields.hpp"
 #include "order_record_source.hpp"
 #include "qd/events/event_flags.hpp"
+#include "receiver_projection_fields.hpp"
 #include <bit>
 #include <cmath>
 #include <limits>
@@ -178,14 +179,37 @@ std::expected<Order, MappingError> PreparedOrder::map(std::u16string_view symbol
                                               eventTime, eventFlags);
 }
 
+template <> struct detail::ProjectionFieldAccess::Mapper<PreparedOrder> {
+    /** @copydetails ProjectionFieldAccess::price(const PreparedOrder &, std::u16string_view, BorrowedRecordValueView,
+     * EventValueLimits, std::int64_t, std::int32_t)
+     * @tparam Price Select pricing or ordinary DTO construction.
+     * @return Owning DTO or exact field backing, preserving original mapper refusals.
+     */
+    template <bool Price>
+    static detail::ProjectionResult<Price, Order> projectView(const PreparedOrder &prepared, std::u16string_view symbol,
+                                                              BorrowedRecordValueView values, EventValueLimits limits,
+                                                              std::int64_t eventTime, std::int32_t eventFlags) {
+        if (const auto valid = prepared.mapping_.validateView(values); !valid) {
+            return std::unexpected(valid.error());
+        }
+
+        return detail::order_fields::projectOrder<Price>(symbol, values.values, prepared.mapping_.selections(),
+                                                         prepared.sourceId_, limits, eventTime, eventFlags);
+    }
+};
+
 std::expected<Order, MappingError> PreparedOrder::mapView(std::u16string_view symbol, BorrowedRecordValueView values,
                                                           EventValueLimits limits, std::int64_t eventTime,
                                                           std::int32_t eventFlags) const {
-    if (const auto valid = mapping_.validateView(values); !valid) {
-        return std::unexpected(valid.error());
-    }
+    return detail::ProjectionFieldAccess::Mapper<PreparedOrder>::projectView<false>(*this, symbol, std::move(values),
+                                                                                    limits, eventTime, eventFlags);
+}
 
-    return detail::order_fields::projectOrder(symbol, values.values, mapping_.selections(), sourceId_, limits,
-                                              eventTime, eventFlags);
+detail::ProjectionFieldPrice detail::ProjectionFieldAccess::price(const PreparedOrder &prepared,
+                                                                  std::u16string_view symbol,
+                                                                  BorrowedRecordValueView values,
+                                                                  EventValueLimits limits, std::int64_t eventTime,
+                                                                  std::int32_t eventFlags) {
+    return Mapper<PreparedOrder>::projectView<true>(prepared, symbol, std::move(values), limits, eventTime, eventFlags);
 }
 } // namespace org::ttldtor::qdcxx::events

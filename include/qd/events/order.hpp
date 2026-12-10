@@ -84,6 +84,8 @@ struct Order {
 
 /** Immutable complete-field Order mapper, independent of source schema and cursor lifetime. */
 class PreparedOrder {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
     std::int32_t sourceId_;
     /** @param mapping Independently owned complete shape and field selections.

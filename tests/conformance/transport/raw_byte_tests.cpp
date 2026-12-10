@@ -4,7 +4,9 @@
 #include <doctest/doctest.h>
 
 #include "../recovery_test_peer.hpp"
+#include "../source_allocation_fault.hpp"
 #include "raw_byte_owner.hpp"
+#include "tls_dns_peer.hpp"
 
 #include <array>
 #include <chrono>
@@ -560,3 +562,350 @@ TEST_CASE("raw fatal read prefix cuts new output admission before prefix deliver
     }
 }
 #endif
+
+namespace {
+namespace cb = org::ttldtor::qdcxx::core::detail;
+constexpr td::RawByteLimits SOURCE_WINDOWS{10240, 512};
+constexpr std::size_t PROFILE_INPUT = 37;
+constexpr std::size_t PROFILE_OUTPUT = 11;
+
+p::LiveWork creationWork(bool named) {
+    auto result = byteTurn();
+
+    if (named) {
+        const auto dns = td::RuntimeCore::dnsPreparationWorkRequirement(1);
+        REQUIRE(dns);
+        result.bytes += dns->bytes;
+        result.visits += dns->visits;
+    }
+
+    return result;
+}
+
+struct DeleteWitness {
+    const cb::RecordByteState *input;
+    const cb::RecordByteState *output;
+    std::uintptr_t core;
+    std::uintptr_t outer;
+    std::size_t atCore, atOuter, atOutput;
+    unsigned before{}, after{};
+    bool paid = true;
+};
+
+thread_local DeleteWitness *deleting{};
+
+void visitDelete(std::uintptr_t address, bool after) noexcept {
+    if (!deleting || (address != deleting->core && address != deleting->outer))
+        return;
+
+    const auto expected = address == deleting->core ? deleting->atCore : deleting->atOuter;
+    deleting->paid &= deleting->input->used.load() == expected && deleting->output->used.load() == deleting->atOutput;
+    ++(after ? deleting->after : deleting->before);
+}
+} // namespace
+
+TEST_CASE("funded raw source rejects unsupported roots before work and preserves the legacy factory") {
+    auto bootstrap = t::RuntimeBootstrap::create();
+    REQUIRE(bootstrap);
+    auto outer = td::BootstrapLease::acquire(*bootstrap);
+    REQUIRE(outer);
+    cb::RecordByteBudget input(1024 * 1024), output(1024 * 1024);
+    const auto root = cb::qualifiedRecordControlBytes<cb::RecordByteState>();
+    auto work = byteTurn();
+    const auto initial = work;
+    auto cause = cb::RecordBlockError::WRONG_CONTEXT;
+    // A duplicate supplied domain is invalid even on a qualified build.
+    td::SourceRawAdmission source{input, root ? input : output, root.value_or(0), root.value_or(0)};
+    auto refused = [&] {
+        source_allocation_test::Fault failFirst(0);
+
+        return td::RawByteOwner::createForSource(*outer, source, options(1), SOURCE_WINDOWS, work, &cause);
+    }();
+    REQUIRE_FALSE(refused);
+    CHECK(refused.error().error == t::TcpError::INVALID_CONFIGURATION);
+    CHECK(cause == cb::RecordBlockError::WRONG_CONTEXT);
+    CHECK(work.operations == initial.operations);
+    CHECK(work.bytes == initial.bytes);
+    REQUIRE(td::RawByteOwner::create(*bootstrap, options(1), SOURCE_WINDOWS, work));
+}
+
+TEST_CASE("funded raw native preparation prices both windows, every native owner and every allocation refusal") {
+    const auto root = cb::qualifiedRecordControlBytes<cb::RecordByteState>();
+
+    if (!root)
+        return;
+
+    auto bootstrap = t::RuntimeBootstrap::create();
+    REQUIRE(bootstrap);
+    auto lease = td::BootstrapLease::acquire(*bootstrap);
+    REQUIRE(lease);
+    const std::array<t::DnsServer, 1> servers{{{{127, 0, 0, 1}}}};
+
+    for (const bool named : {false, true}) {
+        auto config = options(1);
+        config.limits.residentBytes = 1;
+
+        if (named) {
+            config.endpoint = "source.route.invalid";
+            config.dnsServers = servers;
+        }
+
+        const auto owner = sizeof(td::RawByteOwner) + SOURCE_WINDOWS.inputBytes;
+        const auto native = sizeof(td::RuntimeCore) + config.limits.contextBytes + config.limits.handlerBytes +
+                            config.limits.inputBytes;
+        const auto resolver = named ? td::DnsResolver::ENVELOPE_BYTES : 0;
+        const auto inFloor = *root + PROFILE_INPUT, outFloor = *root + PROFILE_OUTPUT;
+        const auto exactIn = inFloor + owner + native + resolver, exactOut = outFloor + SOURCE_WINDOWS.outputBytes;
+
+        enum class Focus { EXACT, SHORT_INPUT, SHORT_OUTPUT, OCCUPIED_INPUT, OCCUPIED_OUTPUT };
+
+        for (auto focus :
+             {Focus::EXACT, Focus::SHORT_INPUT, Focus::SHORT_OUTPUT, Focus::OCCUPIED_INPUT, Focus::OCCUPIED_OUTPUT}) {
+            auto domains = cb::SourceByteDomains::create(exactIn - (focus == Focus::SHORT_INPUT),
+                                                         exactOut - (focus == Focus::SHORT_OUTPUT));
+            REQUIRE(domains);
+            cb::RecordByteReservation fixedIn(domains->input(), PROFILE_INPUT),
+                fixedOut(domains->output(), PROFILE_OUTPUT);
+            td::SourceRawAdmission source{domains->inputBudget(), domains->outputBudget(), inFloor, outFloor};
+            const bool clipped = focus == Focus::SHORT_INPUT || focus == Focus::SHORT_OUTPUT;
+            cb::RecordByteReservation heldIn(
+                domains->input(), clipped || focus == Focus::OCCUPIED_INPUT ? domains->input()->capacity - inFloor : 0);
+            cb::RecordByteReservation heldOut(domains->output(), clipped || focus == Focus::OCCUPIED_OUTPUT
+                                                                     ? domains->output()->capacity - outFloor
+                                                                     : 0);
+            auto cause = cb::RecordBlockError::WRONG_CONTEXT;
+            auto create = [&] {
+                auto work = creationWork(named);
+
+                return td::RawByteOwner::createForSource(*lease, source, config, SOURCE_WINDOWS, work, &cause);
+            };
+
+            if (focus != Focus::EXACT) {
+                auto refused = [&] {
+                    source_allocation_test::Fault failFirst(0);
+
+                    return create();
+                }();
+                REQUIRE_FALSE(refused);
+                CHECK(refused.error().error == t::TcpError::RESOURCE_LIMIT);
+                const bool shortCap = focus == Focus::SHORT_INPUT || focus == Focus::SHORT_OUTPUT;
+                CHECK(cause ==
+                      (shortCap ? cb::RecordBlockError::CAPACITY_EXCEEDED : cb::RecordBlockError::WOULD_BLOCK));
+                CHECK(domains->input()->used == inFloor + heldIn.size());
+                CHECK(domains->output()->used == outFloor + heldOut.size());
+                heldIn = {};
+                heldOut = {};
+                cause = cb::RecordBlockError::WRONG_CONTEXT;
+                auto retried = create();
+                CHECK(retried.has_value() == !shortCap);
+                CHECK(cause ==
+                      (shortCap ? cb::RecordBlockError::CAPACITY_EXCEEDED : cb::RecordBlockError::WRONG_CONTEXT));
+                continue;
+            }
+
+            auto work = p::LiveWork{};
+            REQUIRE_FALSE(td::RawByteOwner::createForSource(*lease, source, config, SOURCE_WINDOWS, work, &cause));
+            CHECK(cause == cb::RecordBlockError::WRONG_CONTEXT);
+            auto invalid = config;
+            invalid.port = 0;
+            work = creationWork(named);
+            auto rejected = td::RawByteOwner::createForSource(*lease, source, invalid, SOURCE_WINDOWS, work, &cause);
+            REQUIRE_FALSE(rejected);
+            CHECK(rejected.error().error == t::TcpError::INVALID_CONFIGURATION);
+            CHECK(cause == cb::RecordBlockError::WRONG_CONTEXT);
+
+            for (int oversized = 0; oversized < 3; ++oversized) {
+                auto extreme = config;
+                auto windows = SOURCE_WINDOWS;
+                const auto maximum = std::numeric_limits<std::size_t>::max();
+
+                if (oversized == 0)
+                    windows.inputBytes = maximum;
+                else if (oversized == 1)
+                    windows.outputBytes = maximum;
+                else
+                    extreme.limits.contextBytes = maximum;
+
+                work = creationWork(named);
+                auto failed = td::RawByteOwner::createForSource(*lease, source, extreme, windows, work, &cause);
+                REQUIRE_FALSE(failed);
+                CHECK(failed.error().stage == (oversized == 1 ? "raw-output" : "raw-input"));
+                CHECK(cause == cb::RecordBlockError::CAPACITY_EXCEEDED);
+                cause = cb::RecordBlockError::WRONG_CONTEXT;
+            }
+
+            for (std::size_t ordinal = 0;; ++ordinal) {
+                auto credits = creationWork(named);
+                auto attempt = [&] {
+                    source_allocation_test::Fault fail(ordinal);
+
+                    return td::RawByteOwner::createForSource(*lease, source, config, SOURCE_WINDOWS, credits, &cause);
+                }();
+                CHECK(cause == cb::RecordBlockError::WRONG_CONTEXT);
+
+                if (!attempt) {
+                    REQUIRE(attempt.error().error == t::TcpError::ALLOCATION_FAILURE);
+                    REQUIRE(domains->input()->used == inFloor);
+                    REQUIRE(domains->output()->used == outFloor);
+                    continue;
+                }
+
+                MESSAGE("raw ordinary/aligned new ordinals=" << ordinal << " named=" << named << " input=" << exactIn
+                                                             << " output=" << exactOut);
+                REQUIRE(ordinal >= 4);
+                auto &raw = **attempt;
+                CHECK(domains->input()->used == exactIn);
+                CHECK(domains->output()->used == exactOut);
+                CHECK(raw.core().resources().totalBytes == owner + native + resolver + SOURCE_WINDOWS.outputBytes);
+                CHECK(raw.core().resources().dnsEnvelopeBytes == resolver);
+                DeleteWitness witness{domains->input().get(),
+                                      domains->output().get(),
+                                      reinterpret_cast<std::uintptr_t>(&raw.core()),
+                                      reinterpret_cast<std::uintptr_t>(&raw),
+                                      inFloor + owner + native,
+                                      inFloor + owner,
+                                      exactOut};
+                deleting = &witness;
+                source_allocation_test::ordinaryDeleteObserver = visitDelete;
+                attempt->reset();
+                source_allocation_test::ordinaryDeleteObserver = nullptr;
+                deleting = nullptr;
+                CHECK(witness.paid);
+                CHECK(witness.before == 2);
+                CHECK(witness.after == 2);
+                CHECK(domains->input()->used == inFloor);
+                CHECK(domains->output()->used == outFloor);
+                break;
+            }
+        }
+    }
+}
+
+TEST_CASE("funded raw plain TCP and controlled named TCP deliver each byte and retire the resolver envelope") {
+    const auto root = cb::qualifiedRecordControlBytes<cb::RecordByteState>();
+
+    if (!root)
+        return;
+
+    auto bootstrap = t::RuntimeBootstrap::create();
+    REQUIRE(bootstrap);
+    auto lease = td::BootstrapLease::acquire(*bootstrap);
+    REQUIRE(lease);
+    const std::array<t::DnsServer, 1> servers{{{{127, 0, 0, 1}}}};
+
+    for (bool named : {false, true}) {
+        x::TcpPeerScript script;
+        script.expectedClientBytes = bytes("bounded raw request");
+        script.replyBytes = bytes("owned raw prefix and suffix");
+        x::OwnedTcpPeer peer({{script}});
+        REQUIRE(peer.port());
+        std::optional<x::TlsDnsPeer> dns;
+        auto config = options(peer.port());
+
+        if (named) {
+            dns.emplace();
+            config.endpoint = "raw.route.invalid";
+            config.dnsServers = servers;
+            config.dnsPort = dns->port();
+        }
+
+        const td::RawByteLimits windows{5, 64};
+        const auto resolver = named ? td::DnsResolver::ENVELOPE_BYTES : 0;
+        const auto baseline = *root + sizeof(td::RawByteOwner) + windows.inputBytes + sizeof(td::RuntimeCore) +
+                              config.limits.contextBytes + config.limits.handlerBytes + config.limits.inputBytes;
+        auto domains = cb::SourceByteDomains::create(baseline + resolver, *root + windows.outputBytes);
+        REQUIRE(domains);
+        td::SourceRawAdmission source{domains->inputBudget(), domains->outputBudget(), *root, *root};
+        auto work = creationWork(named);
+        auto result = td::RawByteOwner::createForSource(*lease, source, config, windows, work);
+        REQUIRE(result);
+        auto &raw = **result;
+        REQUIRE(raw.write(script.expectedClientBytes, work));
+        REQUIRE(raw.start());
+        std::vector<std::byte> received;
+        const auto deadline = td::Clock::now() + 5s;
+
+        while ((!raw.core().terminal() || !raw.input()->empty()) && td::Clock::now() < deadline) {
+            if (dns)
+                dns->step();
+
+            auto native = nativeTurn();
+
+            if (named) {
+                auto required = raw.core().dnsProgressWorkRequirement();
+                native.dnsCalls = required.dnsCalls;
+                native.dnsPackets = required.dnsPackets;
+                native.dnsBytes = required.dnsBytes;
+                native.dnsUnits = required.dnsUnits;
+            }
+
+            auto credits = byteTurn();
+            REQUIRE(raw.poll(native, credits));
+            auto held = raw.input();
+            REQUIRE(held);
+            const auto count = std::min<std::size_t>(held->size(), 2);
+            received.insert(received.end(), held->begin(), held->begin() + count);
+            REQUIRE(raw.consumeInput(count));
+            std::this_thread::sleep_for(1ms);
+        }
+
+        REQUIRE(raw.core().terminal());
+        CHECK(raw.core().terminal()->primary.error == t::TcpError::NONE);
+        CHECK(raw.core().terminal()->reportedWriteBytes == script.expectedClientBytes.size());
+        CHECK(received == script.replyBytes);
+
+        if (dns)
+            CHECK(dns->queries() != 0);
+
+        CHECK(raw.core().resources().dnsEnvelopeBytes == 0);
+        CHECK(domains->input()->used == baseline);
+        CHECK(domains->output()->used == *root + windows.outputBytes);
+        auto overlapWork = creationWork(named);
+        auto cause = cb::RecordBlockError::WRONG_CONTEXT;
+        auto overlap = td::RawByteOwner::createForSource(*lease, source, config, windows, overlapWork, &cause);
+        CHECK_FALSE(overlap);
+        CHECK(cause == cb::RecordBlockError::WOULD_BLOCK);
+        result->reset();
+        CHECK(domains->input()->used == *root);
+        CHECK(domains->output()->used == *root);
+        auto retryWork = creationWork(named);
+        REQUIRE(td::RawByteOwner::createForSource(*lease, source, config, windows, retryWork));
+        peer.stop();
+        CHECK(peer.snapshot().sessions.front().matched);
+    }
+}
+
+TEST_CASE("funded raw owner keeps only its prepaid byte states after the source domains disappear") {
+    using State = cb::RecordByteState;
+    const auto root = cb::qualifiedRecordControlBytes<State>();
+
+    if (!root)
+        return;
+
+    auto bootstrap = t::RuntimeBootstrap::create();
+    REQUIRE(bootstrap);
+    auto lease = td::BootstrapLease::acquire(*bootstrap);
+    REQUIRE(lease);
+    std::weak_ptr<State> input, output;
+    std::unique_ptr<td::RawByteOwner> retained;
+    {
+        auto domains = cb::SourceByteDomains::create(1024 * 1024, *root + SOURCE_WINDOWS.outputBytes);
+        REQUIRE(domains);
+        input = domains->input();
+        output = domains->output();
+        auto credits = byteTurn();
+        td::SourceRawAdmission source{domains->inputBudget(), domains->outputBudget(), *root, *root};
+        auto made = td::RawByteOwner::createForSource(*lease, source, options(1), SOURCE_WINDOWS, credits);
+        REQUIRE(made);
+        retained = std::move(*made);
+    }
+    REQUIRE_FALSE(input.expired());
+    REQUIRE_FALSE(output.expired());
+    CHECK(input.lock()->used > *root);
+    CHECK(output.lock()->used == *root + SOURCE_WINDOWS.outputBytes);
+    retained.reset();
+    CHECK(input.expired());
+    CHECK(output.expired());
+    input.reset();
+    output.reset();
+}

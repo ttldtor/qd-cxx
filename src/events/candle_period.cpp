@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/candle_period.hpp"
 #include "../detail/java_double.hpp"
+#include "candle_restore_plan.hpp"
 
 #include <array>
 #include <bit>
@@ -30,6 +31,10 @@ constexpr std::array<TypeInfo, 13> TYPES{{{u"TICK", u"t", 0},
                                           {u"PRICE", u"p", 0},
                                           {u"PRICE_MOMENTUM", u"pm", 0},
                                           {u"PRICE_RENKO", u"pr", 0}}};
+
+static_assert(std::ranges::all_of(TYPES, [](const TypeInfo &type) {
+    return type.shortName.size() <= qdcxx::detail::CandleNumberText::MAX_TYPE_SUFFIX;
+}));
 
 /** @param type Aggregation unit to validate.
  * @return Static metadata for a valid unit.
@@ -88,9 +93,9 @@ std::u16string_view candleTypeShortName(CandleType type) {
     return typeInfo(type).shortName;
 }
 
-CandleType parseCandleType(std::u16string_view text) {
+std::optional<CandleType> detail::tryCandleType(std::u16string_view text) noexcept {
     if (text.empty()) {
-        throw std::invalid_argument("Missing candle type");
+        return std::nullopt;
     }
 
     for (std::size_t i = 0; i < TYPES.size(); ++i) {
@@ -109,7 +114,14 @@ CandleType parseCandleType(std::u16string_view text) {
         }
     }
 
-    throw std::invalid_argument("Unknown candle type");
+    return std::nullopt;
+}
+
+CandleType parseCandleType(std::u16string_view text) {
+    if (auto type = detail::tryCandleType(text))
+        return *type;
+
+    throw std::invalid_argument(text.empty() ? "Missing candle type" : "Unknown candle type");
 }
 
 std::int64_t candleTypeIntervalMillis(CandleType type) {
@@ -129,7 +141,7 @@ CandleType CandlePeriod::getType() const noexcept {
 }
 
 std::int64_t CandlePeriod::getPeriodIntervalMillis() const noexcept {
-    return detail::javaLong(static_cast<double>(TYPES[static_cast<unsigned>(type_)].millis) * value_);
+    return qdcxx::detail::javaLong(static_cast<double>(TYPES[static_cast<unsigned>(type_)].millis) * value_);
 }
 
 std::u16string CandlePeriod::toString() const {
@@ -139,20 +151,25 @@ std::u16string CandlePeriod::toString() const {
         return std::u16string(type);
     }
 
-    auto value = detail::formatCandleDouble(value_);
+    auto value = qdcxx::detail::formatCandleDouble(value_);
     value += type;
 
     return value;
 }
 
-CandlePeriod CandlePeriod::parse(std::u16string_view text) {
+std::size_t detail::periodNumberUnits(std::u16string_view text) noexcept {
     auto numeric = text.find_first_not_of(u"0123456789.+-eE");
 
     if (numeric == std::u16string_view::npos) {
         numeric = text.size();
     }
 
-    auto value = numeric == 0 ? std::optional<double>{1} : detail::parseJavaDouble(text.substr(0, numeric));
+    return numeric;
+}
+
+CandlePeriod CandlePeriod::parse(std::u16string_view text) {
+    const auto numeric = detail::periodNumberUnits(text);
+    auto value = numeric == 0 ? std::optional<double>{1} : qdcxx::detail::parseJavaDouble(text.substr(0, numeric));
 
     if (!value) {
         throw std::invalid_argument("Invalid candle multiplier");

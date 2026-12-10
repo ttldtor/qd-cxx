@@ -239,6 +239,16 @@ RecoveryStep RecoveryState::observe(RecoveryClock::time_point now, const Recover
         return {RecoveryStepStatus::WAITING, {}, true, true};
     }
 
+    if (observation.completion == RecoveryCompletion::PREPARATION_REJECTED) {
+        if (action != RecoveryAction::PREPARE_ATTEMPT || factoryEntered_ || observation.cause == RecoveryCause::NONE)
+            return result(RecoveryStepStatus::INVALID_OBSERVATION);
+
+        pending_ = {};
+        fail(observation.cause, false);
+
+        return result(RecoveryStepStatus::IDLE, true);
+    }
+
     if (action == RecoveryAction::PREPARE_ATTEMPT && !factoryEntered_ &&
         observation.completion != RecoveryCompletion::DEFERRED) {
         return result(RecoveryStepStatus::INVALID_OBSERVATION);

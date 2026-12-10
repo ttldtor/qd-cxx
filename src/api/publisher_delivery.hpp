@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 #pragma once
 
+#include "../core/shared_record_block.hpp"
 #include "../mux/publisher_stream_batch.hpp"
 #include "qd/api/publisher.hpp"
 #include "qd/events/event_flags.hpp"
@@ -10,7 +11,14 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <bitset>
+#include <cstdint>
+#include <expected>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <vector>
 
 namespace org::ttldtor::qdcxx::api::detail {
 
@@ -27,8 +35,121 @@ inline constexpr std::array DATA_MESSAGES{protocol::LiveDataMessage::TICKER_DATA
                                           protocol::LiveDataMessage::STREAM_DATA,
                                           protocol::LiveDataMessage::HISTORY_DATA};
 
-/// One revocation bit per row in the retained delivery window.
-using DeliveryMask = std::bitset<MAX_STREAM_WINDOW_ROWS>;
+/** Revocations for the complete retained callback, independent of output frame sizing. */
+class DeliveryMask {
+    using Words = std::vector<std::uint64_t, core::detail::RecordBlockAllocator<std::uint64_t>>;
+    static constexpr std::size_t WORD_BITS = std::numeric_limits<std::uint64_t>::digits;
+    std::bitset<MAX_STREAM_WINDOW_ROWS> local_;
+    Words words_;
+    std::size_t rows_ = MAX_STREAM_WINDOW_ROWS;
+
+    public:
+    DeliveryMask() = default;
+
+    /** Allocate complete callback backing once, before the peer becomes observable.
+     * @param rows Maximum retained callback positions derived from the record byte domain.
+     * @param state Physical byte owner charged by each actual vector allocator request.
+     */
+    DeliveryMask(std::size_t rows, std::shared_ptr<core::detail::RecordByteState> state)
+        : words_(core::detail::RecordBlockAllocator<std::uint64_t>{std::move(state)}),
+          rows_(std::max(rows, MAX_STREAM_WINDOW_ROWS)) {
+        if (rows_ > MAX_STREAM_WINDOW_ROWS)
+            words_.resize(wordCount(rows_));
+    }
+
+    /** @param rows Complete callback capacity.
+     * @return Requested dynamic bytes for one mask; the legacy inline storage needs no allocation.
+     */
+    [[nodiscard]] static std::size_t backingBytes(std::size_t rows) {
+        if (rows <= MAX_STREAM_WINDOW_ROWS)
+            return 0;
+
+        // Probe the same empty-vector resize as construction, without allocating any storage.
+        // This accounts for the supported standard library's actual request rather than assumed growth.
+        try {
+            Words words(core::detail::RecordBlockAllocator<std::uint64_t>{{}, true});
+            words.resize(wordCount(rows));
+        } catch (const core::detail::RecordAllocationMeasurement &measurement) {
+            return measurement.bytes;
+        }
+
+        throw std::bad_alloc{};
+    }
+
+    /** @param index Absolute retained callback position, less than capacity().
+     * @return Whether that row has been revoked.
+     */
+    [[nodiscard]] bool operator[](std::size_t index) const noexcept {
+        return words_.empty() ? local_[index]
+                              : (words_[index / WORD_BITS] & (std::uint64_t{1} << (index % WORD_BITS))) != 0;
+    }
+
+    /** @param index Absolute retained callback position.
+     * @throws std::out_of_range if the caller exceeds the paid callback capacity.
+     */
+    void set(std::size_t index) {
+        if (index >= rows_)
+            throw std::out_of_range("publisher-delivery-mask");
+
+        if (words_.empty())
+            local_.set(index);
+        else
+            words_[index / WORD_BITS] |= std::uint64_t{1} << (index % WORD_BITS);
+    }
+
+    /** Clear revocations while preserving the paid backing through peer retirement. */
+    void reset() noexcept {
+        local_.reset();
+        std::ranges::fill(words_, 0);
+    }
+
+    /** @return Whether any retained callback position has been revoked. */
+    [[nodiscard]] bool any() const noexcept {
+        return words_.empty() ? local_.any() : std::ranges::any_of(words_, [](auto word) {
+            return word != 0;
+        });
+    }
+
+    /** @return Number of revoked retained positions. */
+    [[nodiscard]] std::size_t count() const noexcept {
+        if (words_.empty())
+            return local_.count();
+
+        std::size_t result = 0;
+
+        for (const auto word : words_)
+            result += static_cast<std::size_t>(std::popcount(word));
+
+        return result;
+    }
+
+    /** @return Complete paid callback capacity, in positions. */
+    [[nodiscard]] std::size_t capacity() const noexcept {
+        return rows_;
+    }
+
+    /** Commit candidate revocations without allocating; both masks have the same registration capacity.
+     * @param other Candidate prepared for this retained callback.
+     * @return This committed mask.
+     */
+    DeliveryMask &operator|=(const DeliveryMask &other) noexcept {
+        if (words_.empty())
+            local_ |= other.local_;
+        else
+            for (std::size_t i = 0; i < words_.size(); ++i)
+                words_[i] |= other.words_[i];
+
+        return *this;
+    }
+
+    private:
+    /** @param rows Nonzero callback positions.
+     * @return Word count rounded without overflowing row arithmetic.
+     */
+    static std::size_t wordCount(std::size_t rows) noexcept {
+        return rows / WORD_BITS + (rows % WORD_BITS != 0);
+    }
+};
 
 /** The worker retains one detached callback batch until every eligible row has completed writing. */
 struct Delivery final : mux::detail::PublisherStreamConsumer {
@@ -37,6 +158,46 @@ struct Delivery final : mux::detail::PublisherStreamConsumer {
     std::size_t rangeIndex = 0, rangeOffset = 0; ///< Position corresponding to cursor in a compact batch.
     std::size_t cursor = 0;                      ///< First row not fully written or suppressed.
     DeliveryMask suppressed;                     ///< Committed policy revocations within this batch.
+    DeliveryMask candidateRevocations;           ///< Preallocated atomic replacement workspace.
+
+    Delivery() = default;
+
+    /** @param rows Complete retained callback capacity derived from the peer record byte budget.
+     * @param state Physical allocation owner; registration failures release every completed allocation.
+     */
+    Delivery(std::size_t rows, std::shared_ptr<core::detail::RecordByteState> state)
+        : suppressed(rows, state), candidateRevocations(rows, std::move(state)) {
+    }
+
+    /** @param rows Complete callback capacity derived from the record byte domain.
+     * @return Exact shared object/control and both mask backing allocator requests.
+     */
+    [[nodiscard]] static std::size_t allocationBytes(std::size_t rows) {
+        const auto control =
+            core::detail::recordControlBytes<Delivery>(rows, std::shared_ptr<core::detail::RecordByteState>{});
+        const auto backing = DeliveryMask::backingBytes(rows);
+
+        return core::detail::recordByteSum(control, core::detail::recordByteSum(backing, backing));
+    }
+
+    /** Prepare a complete paid owner before registration; failure publishes nothing.
+     * @param rows Full compact callback capacity, independently derived from record bytes.
+     * @param state Endpoint physical budget, retained through the final allocation release.
+     * @return Complete owner, permanent oversize, temporary pressure, or allocation failure.
+     */
+    [[nodiscard]] static std::expected<std::shared_ptr<Delivery>, core::detail::RecordBlockError>
+    create(std::size_t rows, const std::shared_ptr<core::detail::RecordByteState> &state) {
+        try {
+            if (allocationBytes(rows) > state->capacity)
+                return std::unexpected(core::detail::RecordBlockError::CAPACITY_EXCEEDED);
+
+            return std::allocate_shared<Delivery>(core::detail::RecordBlockAllocator<Delivery>{state}, rows, state);
+        } catch (core::detail::RecordBlockError error) {
+            return std::unexpected(error);
+        } catch (const std::bad_alloc &) {
+            return std::unexpected(core::detail::RecordBlockError::ALLOCATION_FAILURE);
+        }
+    }
 
     /** Retain the callback batch and pause further delivery until the worker releases it.
      * @param view Borrowed callback rows, retained before return.
@@ -129,6 +290,7 @@ struct Delivery final : mux::detail::PublisherStreamConsumer {
         rangeOffset = 0;
         cursor = 0;
         suppressed.reset();
+        candidateRevocations.reset();
     }
 };
 
@@ -154,7 +316,7 @@ inline bool publisherRecordAllowed(const std::optional<FeedFilter> &policy, cons
  * @param delivery Retained batch with the current cursor and already suppressed row mask.
  * @param policy Proposed immutable replacement filter for this family.
  * @param schema Publisher schema whose provenance identifies the held contexts.
- * @param revoked Destination mask for additional revoked rows, including a staged policy candidate.
+ * @param revoked Accumulated revocations; committed masks are never cleared by a later broader policy.
  * @throws Error for the existing filter query failures, before queue or policy commit.
  */
 inline void collectDeliveryRevocations(const Delivery &delivery, const std::optional<FeedFilter> &policy,

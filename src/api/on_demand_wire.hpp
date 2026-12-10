@@ -4,8 +4,10 @@
 
 #include "qd/api/feed.hpp"
 
+#include <algorithm>
 #include <array>
 #include <span>
+#include <string_view>
 
 namespace org::ttldtor::qdcxx::api::detail {
 
@@ -17,10 +19,35 @@ inline constexpr std::size_t ON_DEMAND_MAXIMUM_EVENTS = 64;
 inline constexpr auto ON_DEMAND_NETWORK_DEADLINE = std::chrono::seconds{5};
 inline constexpr auto ON_DEMAND_MAXIMUM_WINDOW = std::chrono::milliseconds{60000};
 
-struct OnDemandRequest {
-    std::u16string symbol;
-    std::chrono::sys_time<std::chrono::milliseconds> from;
-    std::uint16_t port;
+/** One bounded owning request; copying it never allocates or borrows another request's symbol. */
+class OnDemandRequest {
+    std::array<char16_t, ON_DEMAND_MAXIMUM_SYMBOL> symbol_{};
+    std::size_t symbolUnits_ = 0;
+
+    public:
+    std::chrono::sys_time<std::chrono::milliseconds> from{}; ///< Inclusive requested replay start.
+    std::uint16_t port = 0;                                  ///< Explicit loopback endpoint; zero remains invalid.
+
+    OnDemandRequest() = default;
+
+    /** Own the existing wire profile's exact bounded symbol without heap backing.
+     * @param symbol Borrowed exact UTF-16 through this call; oversized input remains an invalid empty request.
+     * @param start Inclusive replay start, validated by validOnDemandRequest.
+     * @param loopbackPort Explicit loopback service port, validated before network entry.
+     */
+    OnDemandRequest(std::u16string_view symbol, std::chrono::sys_time<std::chrono::milliseconds> start,
+                    std::uint16_t loopbackPort) noexcept
+        : from(start), port(loopbackPort) {
+        if (symbol.size() <= symbol_.size()) {
+            std::copy(symbol.begin(), symbol.end(), symbol_.begin());
+            symbolUnits_ = symbol.size();
+        }
+    }
+
+    /** @return Exact owned symbol until this request is assigned or destroyed; empty is invalid. */
+    [[nodiscard]] std::u16string_view symbol() const noexcept {
+        return {symbol_.data(), symbolUnits_};
+    }
 };
 
 struct OnDemandWireRequest {

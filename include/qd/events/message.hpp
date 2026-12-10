@@ -31,6 +31,8 @@ struct Message {
 
 /** Immutable exact-schema Message projection; no source declaration or field storage is borrowed. */
 class PreparedMessage {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
     explicit PreparedMessage(EventMapping mapping);
 

@@ -6,7 +6,19 @@
 #include "../core/shared_record_payload.hpp"
 #include "qd/protocol/live_session.hpp"
 
+namespace org::ttldtor::qdcxx::core::detail {
+struct FundedSchemaOrigin;
+}
+
 namespace org::ttldtor::qdcxx::protocol::detail {
+/** One borrowed physical ownership edge. Keys remain usable while the caller pins the event or backing. */
+struct RetainedBacking {
+    enum class Kind { EVENT, BATCH, CATALOG, FIXED_SOURCE };
+    Kind kind;
+    const void *identity;
+    std::size_t bytes;
+};
+
 /** Serialized event rows; only the effective context, never an empty deferred slot, may escape. */
 struct EventRecordRows {
     std::span<const LiveRecordView> records; ///< Stable slots borrowed from the event for serialized access.
@@ -33,6 +45,23 @@ struct EventRecordRows {
 
 /** Retain only immutable local bytes; the event and its snapshot remain serialized. */
 struct SharedRecordAccess {
+    /** Visit individual owners synchronously without allocating or deduplicating repeated references. */
+    static void visitRetainedBacking(const LiveEvent &event, void *context,
+                                     void (*visit)(void *, const RetainedBacking &));
+
+    /** Visit only the serialized epoch ledger and pure counters pinned by this identity. */
+    static void visitRetainedBacking(const LiveIdentity &identity, void *context,
+                                     void (*visit)(void *, const RetainedBacking &));
+
+    /** Visit the prepaid registry, its independently retained identity and owning input counter. */
+    static void visitRetainedBacking(const core::detail::FundedSchemaOrigin &origin,
+                                     const core::detail::RecordByteState *input, void *context,
+                                     void (*visit)(void *, const RetainedBacking &));
+
+    /** Visit only backing actually held by this detached row, including its source catalog if present. */
+    static void visitRetainedBacking(const core::detail::SharedRecordPayload &row, void *context,
+                                     void (*visit)(void *, const RetainedBacking &));
+
     /** Inspect private rows and their effective provenance while the event stays alive.
      * @param event Serialized owner of the record slots and their payload views.
      * @return Borrowed rows and the schema used to resolve deferred contexts, if present.

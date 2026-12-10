@@ -146,13 +146,17 @@ void check(const std::map<std::string, f::Scenario> &corpus, const trade_fixture
     require(bool(registry), "Complete default finite Summary registry refused");
     q::api::RuntimeOptions runtimeOptions;
     runtimeOptions.maximumSubscriptionsPerEndpoint = 33;
-    runtimeOptions.maximumSymbolsPerSubscription = 2;
+    // Each live subscription reserves the default 4 MiB callback grant; leave one more grant for all controls.
+    constexpr std::size_t DEFAULT_CALLBACK_GRANT_BYTES = 4 * 1024 * 1024;
+    runtimeOptions.maximumCallbackBytes =
+        (runtimeOptions.maximumSubscriptionsPerEndpoint + 1) * DEFAULT_CALLBACK_GRANT_BYTES;
     runtimeOptions.dnsServers.push_back({{127, 0, 0, 1}});
     q::api::ApiRuntime runtime(runtimeOptions);
     q::api::EndpointOptions options;
     options.contract = ticker ? q::api::DeliveryContract::TICKER : q::api::DeliveryContract::STREAM;
     options.maximumAttempts = reconnect ? 2 : 1;
-    options.readTimeout = 5000ms;
+    // Budget transport inactivity across the two five-second causal delivery waits.
+    options.readTimeout = 10s;
     options.drainTimeout = 1000ms;
     options.eventRegistry = *registry;
     auto endpoint = runtime.createEndpoint(options);
@@ -403,10 +407,37 @@ void check(const std::map<std::string, f::Scenario> &corpus, const trade_fixture
                 return source.removes() >= 1 || source.failed();
             }),
             "Composite Summary REMOVE timed out");
-    require(eventually([&] {
-                return probes->count.load(std::memory_order_acquire) == 1 || source.failed();
-            }),
-            "Late withdrawn Summary frame did not reach the causal marker");
+    const auto markerReady = eventually([&] {
+        return probes->count.load(std::memory_order_acquire) == 1 || source.failed();
+    });
+
+    if (!markerReady) {
+        const auto endpointError = endpoint->getDiagnostic();
+        const auto typedError = typed->getDiagnostic();
+        std::cerr << "MARKER_DETAIL case=" << name << " ticker=" << ticker << " callbackClose=" << callbackClose
+                  << " peerMs="
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                           peerStarted)
+                         .count()
+                  << " adds=" << source.adds() << " removes=" << source.removes() << " peerFailure=" << source.failed()
+                  << " initialSent=" << source.initialDataSent() << " afterRemoveSent=" << source.afterRemoveSent()
+                  << " probes=" << probes->count.load(std::memory_order_acquire)
+                  << " endpointState=" << static_cast<int>(endpoint->getState())
+                  << " endpointError=" << static_cast<int>(endpointError.code) << ':' << endpointError.stage << ':'
+                  << endpointError.nativeCode << ':' << endpointError.detailCode
+                  << " typedState=" << static_cast<int>(typed->getState())
+                  << " typed=" << typedValues->count.load(std::memory_order_acquire)
+                  << " typedError=" << static_cast<int>(typedError.code) << ':' << typedError.stage << ':'
+                  << typedError.nativeCode << ':' << typedError.detailCode;
+
+        for (std::size_t index = 0; index < mixed.size(); ++index) {
+            std::cerr << " mask" << index + 1 << '=' << values[index]->count.load(std::memory_order_acquire);
+        }
+
+        std::cerr << '\n';
+    }
+
+    require(markerReady, "Late withdrawn Summary frame did not reach the causal marker");
 
     if (callbackClose) {
         require(eventually([&] {

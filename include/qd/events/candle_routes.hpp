@@ -14,6 +14,11 @@
 
 namespace org::ttldtor::qdcxx::events {
 
+namespace detail {
+struct CandleRouteStorage;
+struct ByteCandleCatalogBuilder;
+} // namespace detail
+
 /** Refusal while preparing a candidate catalog or resolving one Candle symbol. */
 enum class CandleRouteError {
     INVALID_INPUT,        ///< Invalid record identity, malformed record name or unsupported selector.
@@ -55,6 +60,10 @@ struct CandlePhysicalRoute {
  * Independent const calls may run concurrently. No schema declarations or caller strings are retained.
  */
 class PreparedCandleRoutes {
+    friend struct detail::CandleRouteStorage;
+    friend struct detail::CandleRestore;
+    friend struct detail::ByteCandleCatalogBuilder;
+
     struct Entry {
         std::int32_t recordId;
         core::RecordContext context;

@@ -331,7 +331,7 @@ DescriptionResult detail::parseSessionDescriptions(std::span<const std::byte> pa
 }
 
 detail::PmrDescriptionResult detail::parsePmrDescriptions(std::span<const std::byte> payload, DescriptionLimits limits,
-                                                          std::pmr::memory_resource &resource) {
-    return DescriptionReader<true>(payload, limits, nullptr, &resource).read();
+                                                          std::pmr::memory_resource &resource, SessionBudget *budget) {
+    return DescriptionReader<true>(payload, limits, budget, &resource).read();
 }
 } // namespace org::ttldtor::qdcxx::protocol

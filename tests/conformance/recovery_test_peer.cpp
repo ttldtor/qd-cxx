@@ -130,6 +130,9 @@ bool validConfig(const TcpPeerConfig &config) {
             return false;
         }
 
+        if (script.matchPayload && !script.readThroughMessage)
+            return false;
+
         if (script.readThroughMessage &&
             (*script.readThroughMessage < 0 || !script.expectedClientBytes.empty() || script.clientBytesToRead != 0)) {
             return false;
@@ -367,7 +370,19 @@ struct OwnedTcpPeer::Impl {
                         }
 
                         offset += framed.accepted;
-                        messageSeen = framed.frame && framed.frame->type == script.readThroughMessage;
+
+                        if (framed.frame && framed.frame->type == script.readThroughMessage) {
+                            const auto match = script.matchPayload ? script.matchPayload(framed.frame->payload)
+                                                                   : TcpPeerPayloadMatch::MATCH;
+
+                            if (match == TcpPeerPayloadMatch::INVALID) {
+                                fail(TcpPeerError::MISMATCH);
+
+                                return false;
+                            }
+
+                            messageSeen = match == TcpPeerPayloadMatch::MATCH;
+                        }
                     }
                 }
             } else if (result == 0) {

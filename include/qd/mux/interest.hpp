@@ -148,11 +148,19 @@ class MuxState {
                                                            std::span<const core::SubscriptionRequest> requests,
                                                            std::span<const core::SubscriptionKey> keys, MuxWork &work);
 
-    /** Prepare the inactive bank without publishing its membership or revision. */
+    /** Prepare the inactive bank without publishing its membership or revision.
+     * @param command Selected desired-state operation.
+     * @param client Exact local client token.
+     * @param requests Borrowed add/replace inputs, possibly referencing published text.
+     * @param keys Borrowed remove keys, otherwise unused.
+     * @param work Remaining explicit turn credits.
+     * @param intrinsicSiblingBytes Disjoint backing already retained on the same INDEX through this transaction.
+     * @return Candidate or rejection preserving published state. No sibling bytes are reserved a second time.
+     */
     [[nodiscard]] std::expected<PreparedChange, MuxError> prepare(Command command, const MuxClient &client,
                                                                   std::span<const core::SubscriptionRequest> requests,
                                                                   std::span<const core::SubscriptionKey> keys,
-                                                                  MuxWork &work);
+                                                                  MuxWork &work, std::size_t intrinsicSiblingBytes = 0);
 
     /** Publish the exact current candidate without allocation, or refuse a stale token. */
     [[nodiscard]] std::expected<MuxChange, MuxError> commit(const PreparedChange &candidate) noexcept;

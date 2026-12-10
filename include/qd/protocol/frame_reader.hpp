@@ -12,6 +12,11 @@
 
 namespace org::ttldtor::qdcxx::protocol {
 
+namespace detail {
+class SourceFrameStorage;
+struct SourceFrameResult;
+} // namespace detail
+
 /** Mandatory operational storage limits, independent of payload syntax. */
 struct FrameLimits {
     std::size_t maximumBodyBytes;    ///< Largest accepted type-plus-payload length; zero is allowed.
@@ -73,6 +78,12 @@ class FrameReader {
     std::uint64_t totalAccepted_{};
     FrameStatus status_{FrameStatus::NEED_INPUT};
     FrameError error_{FrameError::NONE};
+
+    friend class detail::SourceFrameStorage;
+    friend class TapeReader;
+    FrameReader(FrameLimits limits, detail::SourceFrameStorage *storage);
+    FeedResult feedImpl(std::span<const std::byte> input, detail::SourceFrameStorage *storage,
+                        detail::SourceFrameResult *funded);
 
     public:
     /** Validate budgets and allocate body+9 byte elements once.

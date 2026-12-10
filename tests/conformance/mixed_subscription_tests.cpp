@@ -270,7 +270,6 @@ TEST_CASE("one mixed logical subscription delivers owning custom Quote and Profi
         options.eventRegistry = registry(source);
         auto limits = runtimeOptions();
         limits.maximumSubscriptionsPerEndpoint = 1;
-        limits.maximumSymbolsPerSubscription = 1;
         api::ApiRuntime runtime(limits);
         auto endpoint = runtime.createEndpoint(options);
         auto mixed = endpoint->getFeed()->createSubscription(
@@ -348,7 +347,6 @@ TEST_CASE("closing mixed overlap withdraws only its exclusive route and preserve
     options.eventRegistry = registry(source);
     auto limits = runtimeOptions();
     limits.maximumSubscriptionsPerEndpoint = 2;
-    limits.maximumSymbolsPerSubscription = 1;
     api::ApiRuntime runtime(limits);
     auto endpoint = runtime.createEndpoint(options);
     auto mixed = endpoint->getFeed()->createSubscription({api::EventType::QUOTE, api::EventType::PROFILE});
@@ -406,7 +404,7 @@ TEST_CASE("mixed creation after connect isolates a throwing selected listener fr
     options.eventRegistry = registry(source);
     auto limits = runtimeOptions();
     limits.maximumSubscriptionsPerEndpoint = 2;
-    limits.maximumSymbolsPerSubscription = limits.maximumListenersPerSubscription = 1;
+    limits.maximumListenersPerSubscription = 1;
     api::ApiRuntime runtime(limits);
     auto endpoint = runtime.createEndpoint(options);
     auto concrete = endpoint->getFeed()->createSubscription<events::Quote>();
@@ -522,6 +520,7 @@ TEST_CASE("mixed complete plan prepays cross-kind duplicate checks at the sixtee
     auto runtime = runtimeOptions();
     runtime.maximumSubscriptionsPerEndpoint = runtime.maximumSymbolsPerSubscription = 1;
     api::EndpointOptions options;
+    options.receivingResourcePolicy = api::ReceivingLegacyCountPolicy{};
     options.eventRegistry = *configured;
     auto profile = api::detail::prepareReceivingProfile(runtime, options, "127.0.0.1", 12345);
     const auto &mixedPlan = api::detail::receivingEventPlan(profile, api::detail::EventSelection::BOTH);

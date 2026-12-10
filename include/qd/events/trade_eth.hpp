@@ -67,6 +67,8 @@ struct TradeETH {
 
 /** Immutable complete-shape TradeETH mapping, retaining no source values or transport. */
 class PreparedTradeETH {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
     char16_t recordExchange_;
 

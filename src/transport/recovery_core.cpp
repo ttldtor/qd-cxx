@@ -3,6 +3,8 @@
 #include "recovery_core.hpp"
 #include "../client/subscription_receiver_observation.hpp"
 #include "../mux/queue_replace.hpp"
+#include "deadline.hpp"
+#include "source_replay.hpp"
 
 #include "recovery_core_support.hpp"
 
@@ -245,10 +247,12 @@ RecoveryAttemptFailure recoveryTransportFailure(TcpDiagnostic diagnostic) noexce
     return {failure, cause, retryable};
 }
 
-std::expected<RecoveryWork, RecoveryDiagnostic>
-admitRecoveryOwner(const RecoveryConfiguration &configuration, std::size_t ownerBytes, RecoveryWork &work) noexcept {
+std::expected<RecoveryWork, RecoveryDiagnostic> admitRecoveryOwner(const RecoveryConfiguration &configuration,
+                                                                   std::size_t ownerBytes, RecoveryWork &work,
+                                                                   std::optional<std::size_t> heldEventBytes) noexcept {
     try {
-        const auto protocolBytes = configuration.endpoint.settings().budgets.session.residentBytes;
+        const auto protocolBytes =
+            heldEventBytes.value_or(configuration.endpoint.settings().budgets.session.residentBytes);
         const RecoveryWork retirement{1, 2, 0, recoverySum(ownerBytes, protocolBytes)};
         const auto totalBytes = recoverySum(ownerBytes, retirement.bytes);
         recoveryDebit(2, work.operations); // Actual construction and prepaid final retirement.
@@ -521,6 +525,10 @@ std::expected<void, RecoveryDiagnostic> RecoveryCore::requestDisconnect(bool cle
     const bool resetAccepted = state_.sourceResetPending() && std::ranges::any_of(resetRequested_, [](bool accepted) {
                                    return accepted;
                                });
+
+    if (configuration_.source)
+        configuration_.source->admissionDeadline.reset();
+
     state_.requestDisconnect(clear || resetAccepted);
     backend_.suspend();
     abortIssued_ = true;
@@ -646,7 +654,7 @@ RecoveryFacts RecoveryCore::facts() noexcept {
     result.transportEligible = actual.connected && !cutoff_ && !connectionFenced_;
     result.authenticationEligible = actual.authenticated && !cutoff_ && !connectionFenced_;
     result.terminal = actual.terminal;
-    result.negotiationPending = !descriptor_ || description_ < configuration_.blueprint.size();
+    result.negotiationPending = !descriptor_ || description_ < configuration_.descriptions().size();
 
     for (std::size_t family = 0; family != 3; ++family) {
         if (auto &queue = configuration_.queue(family)) {
@@ -654,7 +662,7 @@ RecoveryFacts RecoveryCore::facts() noexcept {
             changed = changed || revision != desiredRevisions_[family];
             desiredRevisions_[family] = revision;
 
-            if (revision != configuration_.replay[family].banks[0].revision)
+            if (revision != configuration_.capturedRevision(family))
                 converged_[family] = false;
 
             const bool demanded = !queue->aggregateEntries().empty();
@@ -795,6 +803,12 @@ RecoveryObservation RecoveryCore::reset(RecoveryTicket ticket, RecoveryTurnWork 
     }
 
     for (std::size_t family = 0; family != 3; ++family) {
+        if (configuration_.source) {
+            auto &replay = configuration_.source->replay[family];
+            recoveryDebit(recoverySum(replay.previous.size, replay.target.size), work.recovery.visits);
+            replay.reset();
+        }
+
         for (auto &bank : configuration_.replay[family].banks) {
             recoveryDebit(bank.size, work.recovery.visits);
 
@@ -847,8 +861,12 @@ RecoveryObservation RecoveryCore::execute(RecoveryTicket ticket, RecoveryTurnWor
 
     const auto failure = [&](RecoveryDiagnostic diagnostic, RecoveryCause cause, bool retryable = false) {
         record(diagnostic);
-        auto rejected = recoveryResult(ticket, retryable ? RecoveryCompletion::RETRYABLE_FAILURE
-                                                         : RecoveryCompletion::TERMINAL_FAILURE);
+        const bool preEntry = configuration_.source && ticket.action == RecoveryAction::PREPARE_ATTEMPT &&
+                              !state_.status().factoryEntered;
+        const auto completion = preEntry    ? RecoveryCompletion::PREPARATION_REJECTED
+                                : retryable ? RecoveryCompletion::RETRYABLE_FAILURE
+                                            : RecoveryCompletion::TERMINAL_FAILURE;
+        auto rejected = recoveryResult(ticket, completion);
         rejected.cause = cause;
 
         return rejected;
@@ -879,55 +897,105 @@ RecoveryObservation RecoveryCore::execute(RecoveryTicket ticket, RecoveryTurnWor
                                RecoveryCause::CONFIGURATION);
             }
 
-            if (!schemaWork(configuration_.capacity.schemaCopies, work.recovery)) {
-                return recoveryResult(ticket, RecoveryCompletion::DEFERRED);
-            }
+            if (auto *source = configuration_.source) {
+                const auto now = RecoveryClock::now();
 
-            auto entered = recoveryResult(ticket, RecoveryCompletion::FACTORY_ENTERED);
-
-            if (!step(state_, RecoveryClock::now(), entered, work.recovery).factoryEntryAccepted) {
-                return recoveryResult(ticket, RecoveryCompletion::DEFERRED);
-            }
-
-            wire_.reset();
-            std::optional<protocol::SubscriptionWriter> fresh;
-            auto *writer = configuration_.firstWriter ? &*configuration_.firstWriter : nullptr;
-
-            if (!writer) {
-                auto composed = protocol::SubscriptionWriter::create(
-                    configuration_.endpoint.schema(), configuration_.blueprint,
-                    configuration_.endpoint.settings().budgets.layout,
-                    configuration_.endpoint.settings().budgets.writer, work.writer, configuration_.options.selectors);
-
-                if (!composed) {
-                    auto diagnostic = RecoveryDiagnostic{
-                        composed.error() == protocol::SubscriptionWriterError::WORK_LIMIT ? RecoveryError::WORK_LIMIT
-                        : composed.error() == protocol::SubscriptionWriterError::ALLOCATION_FAILURE
-                            ? RecoveryError::ALLOCATION_FAILURE
-                            : RecoveryError::RESOURCE_LIMIT,
-                        "recovery-attempt-writer"};
-                    diagnostic.writer = composed.error();
-
-                    return failure(diagnostic, diagnostic.error == RecoveryError::WORK_LIMIT
-                                                   ? RecoveryCause::FACTORY_WORK_LIMIT
-                                                   : RecoveryCause::FACTORY_FAILURE);
-                }
-
-                if (composed->storageBytes() > configuration_.options.limits.writerConfigurationBytes) {
-                    return failure({RecoveryError::RESOURCE_LIMIT, "recovery-attempt-writer-adoption"},
+                if (source->admissionDeadline && now >= *source->admissionDeadline)
+                    return failure({RecoveryError::RESOURCE_LIMIT, "source-admission-timeout"},
                                    RecoveryCause::FACTORY_FAILURE);
+
+                struct Gate {
+                    RecoveryCore &core;
+                    RecoveryTicket ticket;
+                    RecoveryWork &work;
+                } gate{*this, ticket, work.recovery};
+
+                auto enter = [](void *context) noexcept {
+                    auto &g = *static_cast<Gate *>(context);
+                    const auto entered = recoveryResult(g.ticket, RecoveryCompletion::FACTORY_ENTERED);
+
+                    return step(g.core.state_, RecoveryClock::now(), entered, g.work).factoryEntryAccepted;
+                };
+                auto pressure = core::detail::RecordBlockError::INVALID_RANGE;
+                auto ready = backend_.prepareSource(configuration_, work, &gate, enter, pressure);
+
+                if (!ready) {
+                    if (!state_.status().factoryEntered) {
+                        if (pressure == core::detail::RecordBlockError::WOULD_BLOCK) {
+                            if (!source->admissionDeadline) {
+                                source->admissionDeadline =
+                                    deadlineAfter(now, configuration_.endpoint.settings().timeouts.connect);
+
+                                if (!source->admissionDeadline)
+                                    return failure({RecoveryError::INVALID_CONFIGURATION, "source-admission-deadline"},
+                                                   RecoveryCause::CONFIGURATION);
+                            }
+
+                            return recoveryResult(ticket, RecoveryCompletion::DEFERRED);
+                        }
+
+                        if (ready.error().error == RecoveryError::WORK_LIMIT)
+                            return recoveryResult(ticket, RecoveryCompletion::DEFERRED);
+                    }
+
+                    return failure(ready.error(), RecoveryCause::FACTORY_FAILURE);
                 }
 
-                fresh.emplace(std::move(*composed));
-                writer = &*fresh;
-            }
+                wire_.reset();
+                source->admissionDeadline.reset();
+            } else {
+                if (!schemaWork(configuration_.capacity.schemaCopies, work.recovery)) {
+                    return recoveryResult(ticket, RecoveryCompletion::DEFERRED);
+                }
 
-            const auto prepared = backend_.prepare(configuration_, std::move(*writer), work);
+                auto entered = recoveryResult(ticket, RecoveryCompletion::FACTORY_ENTERED);
 
-            if (!prepared) {
-                return failure(prepared.error(), prepared.error().error == RecoveryError::WORK_LIMIT
-                                                     ? RecoveryCause::FACTORY_WORK_LIMIT
-                                                     : RecoveryCause::FACTORY_FAILURE);
+                if (!step(state_, RecoveryClock::now(), entered, work.recovery).factoryEntryAccepted) {
+                    return recoveryResult(ticket, RecoveryCompletion::DEFERRED);
+                }
+
+                wire_.reset();
+                std::optional<protocol::SubscriptionWriter> fresh;
+                auto *writer = configuration_.firstWriter ? &*configuration_.firstWriter : nullptr;
+
+                if (!writer) {
+                    auto composed =
+                        protocol::SubscriptionWriter::create(configuration_.endpoint.schema(), configuration_.blueprint,
+                                                             configuration_.endpoint.settings().budgets.layout,
+                                                             configuration_.endpoint.settings().budgets.writer,
+                                                             work.writer, configuration_.options.selectors);
+
+                    if (!composed) {
+                        auto diagnostic = RecoveryDiagnostic{
+                            composed.error() == protocol::SubscriptionWriterError::WORK_LIMIT
+                                ? RecoveryError::WORK_LIMIT
+                            : composed.error() == protocol::SubscriptionWriterError::ALLOCATION_FAILURE
+                                ? RecoveryError::ALLOCATION_FAILURE
+                                : RecoveryError::RESOURCE_LIMIT,
+                            "recovery-attempt-writer"};
+                        diagnostic.writer = composed.error();
+
+                        return failure(diagnostic, diagnostic.error == RecoveryError::WORK_LIMIT
+                                                       ? RecoveryCause::FACTORY_WORK_LIMIT
+                                                       : RecoveryCause::FACTORY_FAILURE);
+                    }
+
+                    if (composed->storageBytes() > configuration_.options.limits.writerConfigurationBytes) {
+                        return failure({RecoveryError::RESOURCE_LIMIT, "recovery-attempt-writer-adoption"},
+                                       RecoveryCause::FACTORY_FAILURE);
+                    }
+
+                    fresh.emplace(std::move(*composed));
+                    writer = &*fresh;
+                }
+
+                const auto prepared = backend_.prepare(configuration_, std::move(*writer), work);
+
+                if (!prepared) {
+                    return failure(prepared.error(), prepared.error().error == RecoveryError::WORK_LIMIT
+                                                         ? RecoveryCause::FACTORY_WORK_LIMIT
+                                                         : RecoveryCause::FACTORY_FAILURE);
+                }
             }
 
             connectionFenced_ = false;
@@ -1114,7 +1182,7 @@ RecoveryObservation RecoveryCore::execute(RecoveryTicket ticket, RecoveryTurnWor
             auto polled = backend_.poll(work, !event_ && !cutoff_ && !connectionFenced_);
 
             if (!polled) {
-                if (polled.error().error == RecoveryError::WORK_LIMIT) {
+                if (polled.error().error == RecoveryError::WORK_LIMIT || recoveryOutputBlocked(polled.error())) {
                     return recoveryResult(ticket, RecoveryCompletion::DEFERRED);
                 }
 
@@ -1261,8 +1329,8 @@ RecoveryObservation RecoveryCore::execute(RecoveryTicket ticket, RecoveryTurnWor
                 }
 
                 return admitted;
-            } else if (description_ < configuration_.blueprint.size()) {
-                const auto id = configuration_.blueprint[description_].senderId;
+            } else if (description_ < configuration_.descriptions().size()) {
+                const auto id = configuration_.descriptions()[description_].senderId;
                 auto admitted = output(backend_.describe({&id, 1}, work.session));
 
                 if (admitted.outputAdmitted)
@@ -1480,8 +1548,7 @@ RecoveryStatus RecoveryCore::status() const noexcept {
             if (demanded)
                 result.demandedFamilies |= static_cast<std::uint8_t>(1U << family);
 
-            if (demanded && converged_[family] &&
-                queue->revision() == configuration_.replay[family].banks[0].revision) {
+            if (demanded && converged_[family] && queue->revision() == configuration_.capturedRevision(family)) {
                 result.convergedFamilies |= static_cast<std::uint8_t>(1U << family);
             }
         }
@@ -1494,11 +1561,35 @@ RecoveryCapacity RecoveryCore::capacity() const noexcept {
     return configuration_.capacity;
 }
 
+mux::MuxQueue *RecoveryCore::receiverQueue(core::SubscriptionFamily family) noexcept {
+    if (rejection() || !configuration_.adopted || cutoff_ || finalRetirement_ || terminal_ || state_.status().terminal)
+        return nullptr;
+
+    const auto slot = family == core::SubscriptionFamily::TICKER    ? 0
+                      : family == core::SubscriptionFamily::STREAM  ? 1
+                      : family == core::SubscriptionFamily::HISTORY ? 2
+                                                                    : 3;
+
+    if (slot == 3)
+        return nullptr;
+
+    auto &queue = configuration_.queue(slot);
+
+    return queue ? &*queue : nullptr;
+}
+
+std::size_t RecoveryCore::receivingFixedInputBytes() const noexcept {
+    if (!configuration_.source)
+        return 0;
+
+    return std::max(configuration_.source->profile.permanentInputBytes, backend_.sourceFixedInputBytes());
+}
+
 std::expected<mux::MuxHandle, RecoveryReceiverFailure> RecoveryCore::openSubscriptionReceiver(
     core::SubscriptionFamily family, std::span<const client::PreparedSubscriptionBinding> bindings,
     const std::shared_ptr<client::SubscriptionConsumer> &consumer, client::ReceiverLimits receiverLimits,
     mux::ClientLimits clientLimits, client::ReceiverWork &receiverWork, mux::QueueWork &queueWork,
-    const client::detail::ReceiverPlan **observationPlan) {
+    const client::detail::ReceiverPlan **observationPlan, client::detail::ReceiverGrantOpen *admission) {
     if (const auto error = rejection()) {
         return std::unexpected(RecoveryReceiverFailure{*error});
     }
@@ -1546,7 +1637,8 @@ std::expected<mux::MuxHandle, RecoveryReceiverFailure> RecoveryCore::openSubscri
 
     auto opened = client::detail::openObservedSubscriptionReceiver(
         *queue, configuration_.endpoint.schema(), family, configuration_.options.selectors, bindings, consumer,
-        receiverLimits, clientLimits, receiverWork, queueWork, observationPlan);
+        receiverLimits, clientLimits, receiverWork, queueWork, observationPlan,
+        admission ? admission->preparation : nullptr, admission);
 
     if (!opened) {
         return std::unexpected(RecoveryReceiverFailure{std::move(opened.error())});
@@ -1696,7 +1788,11 @@ std::optional<RecoveryClock::time_point> RecoveryCore::nextWake() const noexcept
                                  ? contractDeadline_
                                  : std::nullopt;
 
-    for (const auto hint : {scheduled, native, negotiation}) {
+    const auto admission = configuration_.source && state_.status().phase == RecoveryPhase::PREPARING && !cutoff_
+                               ? configuration_.source->admissionDeadline
+                               : std::nullopt;
+
+    for (const auto hint : {scheduled, native, negotiation, admission}) {
         if (hint && (!earliest || *hint < *earliest))
             earliest = hint;
     }

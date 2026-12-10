@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/analytic_order.hpp"
 #include "order_variant_mapping.hpp"
+#include "receiver_projection_fields.hpp"
 
 namespace org::ttldtor::qdcxx::events {
 double AnalyticOrder::getIcebergPeakSize() const noexcept {
@@ -92,14 +93,38 @@ std::expected<AnalyticOrder, MappingError> PreparedAnalyticOrder::map(std::u16st
                                                         eventTime, eventFlags);
 }
 
+template <> struct detail::ProjectionFieldAccess::Mapper<PreparedAnalyticOrder> {
+    /** @copydetails ProjectionFieldAccess::price(const PreparedAnalyticOrder &, std::u16string_view,
+     * BorrowedRecordValueView, EventValueLimits, std::int64_t, std::int32_t)
+     * @tparam Price Select pricing or ordinary DTO construction.
+     * @return Owning DTO or exact field backing, preserving original mapper refusals.
+     */
+    template <bool Price>
+    static detail::ProjectionResult<Price, AnalyticOrder>
+    projectView(const PreparedAnalyticOrder &prepared, std::u16string_view symbol, BorrowedRecordValueView values,
+                EventValueLimits limits, std::int64_t eventTime, std::int32_t eventFlags) {
+        if (const auto valid = prepared.mapping_.validateView(values); !valid) {
+            return std::unexpected(valid.error());
+        }
+
+        return detail::projectVariant<AnalyticOrder, false, Price>(
+            symbol, values.values, prepared.mapping_.selections(), prepared.sourceId_, limits, eventTime, eventFlags);
+    }
+};
+
 std::expected<AnalyticOrder, MappingError>
 PreparedAnalyticOrder::mapView(std::u16string_view symbol, BorrowedRecordValueView values, EventValueLimits limits,
                                std::int64_t eventTime, std::int32_t eventFlags) const {
-    if (const auto valid = mapping_.validateView(values); !valid) {
-        return std::unexpected(valid.error());
-    }
+    return detail::ProjectionFieldAccess::Mapper<PreparedAnalyticOrder>::projectView<false>(
+        *this, symbol, std::move(values), limits, eventTime, eventFlags);
+}
 
-    return detail::projectVariant<AnalyticOrder, false>(symbol, values.values, mapping_.selections(), sourceId_, limits,
-                                                        eventTime, eventFlags);
+detail::ProjectionFieldPrice detail::ProjectionFieldAccess::price(const PreparedAnalyticOrder &prepared,
+                                                                  std::u16string_view symbol,
+                                                                  BorrowedRecordValueView values,
+                                                                  EventValueLimits limits, std::int64_t eventTime,
+                                                                  std::int32_t eventFlags) {
+    return Mapper<PreparedAnalyticOrder>::projectView<true>(prepared, symbol, std::move(values), limits, eventTime,
+                                                            eventFlags);
 }
 } // namespace org::ttldtor::qdcxx::events

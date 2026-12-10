@@ -85,6 +85,8 @@ mapQuote(std::u16string_view symbol, std::span<const core::FieldValue> fields, s
 
 /** Immutable Quote field selections tied to one validated local record context. */
 class PreparedQuote {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
     char16_t recordExchange_; ///< Immutable syntactic record exchange; absent business exchange fields use this code.
 

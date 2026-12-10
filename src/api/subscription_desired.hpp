@@ -5,6 +5,10 @@
 #include "feed_internal.hpp"
 
 namespace org::ttldtor::qdcxx::api::detail {
+/** Transform borrowed inputs and publish the immutable candidate only after notification admission succeeds. */
+bool mutateSubscriptionDesiredLocked(SubscriptionPort &port, DesiredInputs inputs, SymbolMutation mutation,
+                                     std::optional<std::int64_t> fromTime);
+
 /** Commit one complete accepted desired cut after every fallible preparation succeeds.
  * Caller holds the change-domain admission and port mutex, and has validated lifecycle and capacity.
  * @param port Detached logical owner.

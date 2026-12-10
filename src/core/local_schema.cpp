@@ -3,6 +3,7 @@
 
 #include "qd/core/local_schema.hpp"
 
+#include "funded_schema_copy.hpp"
 #include "schema_validation.hpp"
 
 #include <limits>
@@ -180,12 +181,29 @@ bool SchemaIdentity::matches(const SchemaIdentity &other) const noexcept {
     return identity_ && identity_ == other.identity_;
 }
 
-LocalSchema::LocalSchema(std::span<const LocalRecord> records, LocalProfile profile)
+LocalSchema::LocalSchema(std::span<const LocalRecord> records, LocalProfile profile,
+                         detail::RecordByteReservation *prepaid)
     : records_(records.begin(), records.end()), profile_(profile) {
-    std::size_t bytes = 0;
-    auto identity = std::allocate_shared<RecordContext::Identity>(IdentityAllocator<RecordContext::Identity>{bytes});
-    identity->allocationBytes = bytes;
-    identity_ = std::move(identity);
+    using Identity = RecordContext::Identity;
+
+    if (prepaid) {
+        const auto fee = *detail::qualifiedRecordControlBytes<Identity>();
+        auto domain = prepaid->transferToAllocator(fee);
+
+        if (!domain)
+            throw domain.error();
+
+        auto identity =
+            std::allocate_shared<Identity>(detail::RecordBlockAllocator<Identity>{std::move(*domain), false, true});
+        identity->allocationBytes = fee;
+        identity_ = std::move(identity);
+    } else {
+        std::size_t bytes = 0;
+        auto identity = std::allocate_shared<Identity>(IdentityAllocator<Identity>{bytes});
+        identity->allocationBytes = bytes;
+        identity_ = std::move(identity);
+    }
+
     storageBytes_ = measureStorageBytes();
 }
 
@@ -276,12 +294,12 @@ std::optional<std::int32_t> LocalSchema::recordId(const RecordContext &context) 
     return context.localId_;
 }
 
-std::expected<LocalSchema, SchemaError> LocalSchema::boundedCopy(SchemaLimits limits) const {
-    if (records_.size() > limits.records) {
+std::expected<void, SchemaError> detail::validateSchemaCopy(const LocalSchema &source, SchemaLimits limits) noexcept {
+    if (source.records().size() > limits.records) {
         return std::unexpected(SchemaError::RESOURCE_LIMIT);
     }
 
-    for (const auto &record : records_) {
+    for (const auto &record : source.records()) {
         if (!detail::chargeBudget(record.fields.size(), limits.fields) ||
             !detail::chargeBudget(record.lookups.size(), limits.lookups) || record.name.size() > limits.nameUnits ||
             !detail::chargeBudget(record.name.size(), limits.totalNameUnits)) {
@@ -295,6 +313,13 @@ std::expected<LocalSchema, SchemaError> LocalSchema::boundedCopy(SchemaLimits li
             }
         }
     }
+
+    return {};
+}
+
+std::expected<LocalSchema, SchemaError> LocalSchema::boundedCopy(SchemaLimits limits) const {
+    if (auto valid = detail::validateSchemaCopy(*this, limits); !valid)
+        return std::unexpected(valid.error());
 
     try {
         return *this;
@@ -311,6 +336,15 @@ std::span<const LocalRecord> LocalSchema::records() const noexcept {
 
 std::expected<LocalSchema, SchemaError> LocalSchema::create(std::span<const LocalRecord> records, SchemaLimits limits,
                                                             LocalProfile profile) {
+    return detail::FundedSchemaFactory::create(records, limits, profile, nullptr);
+}
+
+std::expected<LocalSchema, SchemaError> detail::FundedSchemaFactory::create(std::span<const LocalRecord> records,
+                                                                            SchemaLimits limits, LocalProfile profile,
+                                                                            RecordByteReservation *prepaid) {
+    if (prepaid && FundedSchemaFactory::profile() == qdcxx::detail::storage_geometry::Profile::UNKNOWN)
+        return std::unexpected(SchemaError::UNSUPPORTED_PROFILE);
+
     if (profile != LocalProfile::COMPACT_INT_V1 && profile != LocalProfile::QUOTE_FIELDS_V1 &&
         profile != LocalProfile::EXTENDED_FIELDS_V1 && profile != LocalProfile::BINARY_FIELDS_V1) {
         return std::unexpected(SchemaError::UNSUPPORTED_PROFILE);
@@ -385,11 +419,107 @@ std::expected<LocalSchema, SchemaError> LocalSchema::create(std::span<const Loca
     }
 
     try {
-        return LocalSchema(records, profile);
+        return LocalSchema(records, profile, prepaid);
     } catch (const std::bad_alloc &) {
         return std::unexpected(SchemaError::ALLOCATION_FAILURE);
     } catch (const std::length_error &) {
         return std::unexpected(SchemaError::ALLOCATION_FAILURE);
+    }
+}
+
+qdcxx::detail::storage_geometry::Profile detail::FundedSchemaFactory::profile() noexcept {
+    return qdcxx::detail::storage_geometry::translationUnitProfile();
+}
+
+const void *detail::FundedSchemaFactory::identityKey(const RecordContext &source) noexcept {
+    return source.identity_.get();
+}
+
+std::size_t detail::FundedSchemaFactory::identityBytes(const RecordContext &source) noexcept {
+    return source.identity_ ? source.identity_->allocationBytes : 0;
+}
+
+const void *detail::FundedSchemaFactory::identityKey(const LocalSchema &source) noexcept {
+    return source.identity_.get();
+}
+
+std::size_t detail::FundedSchemaFactory::identityBytes(const LocalSchema &source) noexcept {
+    return source.identity_ ? source.identity_->allocationBytes : 0;
+}
+
+std::weak_ptr<const void> detail::FundedSchemaFactory::weakIdentity(const LocalSchema &source) noexcept {
+    return source.identity_;
+}
+
+std::expected<std::size_t, detail::SchemaCopyError> detail::schemaCopyBytes(const LocalSchema &source,
+                                                                            SchemaLimits limits) noexcept {
+    namespace geometry = qdcxx::detail::storage_geometry;
+    const auto profile = FundedSchemaFactory::profile();
+
+    if (profile == geometry::Profile::UNKNOWN)
+        return std::unexpected(SchemaCopyError::UNSUPPORTED_PROFILE);
+
+    if (!FundedSchemaFactory::identityBytes(source))
+        return std::unexpected(SchemaCopyError::INVALID_INPUT);
+
+    if (!validateSchemaCopy(source, limits))
+        return std::unexpected(SchemaCopyError::RESOURCE_LIMIT);
+
+    try {
+        // Copies of these contiguous arrays request their size. All source sizes already fit allocator max_size.
+        auto bytes = source.records().size() * sizeof(LocalRecord);
+        const auto string = [&](const std::u16string &text) {
+            const auto fee = geometry::textRequest(profile, text.size());
+
+            if (!fee)
+                throw RecordBlockError::SIZE_OVERFLOW;
+
+            bytes = recordByteSum(bytes, *fee);
+        };
+
+        for (const auto &record : source.records()) {
+            bytes = recordByteSum(bytes, record.fields.size() * sizeof(LocalField));
+            bytes = recordByteSum(bytes, record.lookups.size() * sizeof(FieldLookup));
+            string(record.name);
+
+            for (const auto &lookup : record.lookups)
+                string(lookup.name);
+        }
+
+        return bytes;
+    } catch (RecordBlockError) {
+        return std::unexpected(SchemaCopyError::OVERSIZED);
+    }
+}
+
+std::expected<detail::FundedSchemaCopy, detail::SchemaCopyError>
+detail::copyFundedSchema(std::shared_ptr<const LocalSchema> origin, SchemaLimits limits,
+                         const std::shared_ptr<RecordByteState> &input, std::size_t fixedBytes) {
+    if (!origin || !input)
+        return std::unexpected(SchemaCopyError::INVALID_INPUT);
+
+    const auto fee = schemaCopyBytes(*origin, limits);
+
+    if (!fee)
+        return std::unexpected(fee.error());
+
+    if (fixedBytes > input->capacity || *fee > input->capacity - fixedBytes)
+        return std::unexpected(SchemaCopyError::OVERSIZED);
+
+    if (auto admitted = input->tryReserve(*fee); !admitted)
+        return std::unexpected(SchemaCopyError::OCCUPIED);
+
+    auto credit = RecordByteReservation::adopt(input, *fee);
+    try {
+        // Validation and the complete allocator price precede the first copy. The existing constructor preserves
+        // origin.
+        LocalSchema copy(*origin);
+
+        return FundedSchemaCopy{std::move(credit), std::move(origin), std::move(copy)};
+    } catch (const std::bad_alloc &) {
+        return std::unexpected(SchemaCopyError::ALLOCATION_FAILURE);
+    } catch (const std::length_error &) {
+        return std::unexpected(SchemaCopyError::OVERSIZED);
     }
 }
 

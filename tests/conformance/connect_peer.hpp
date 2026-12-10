@@ -8,6 +8,7 @@
 #include "qd/protocol/stream_data.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -62,6 +63,9 @@ struct PeerScript {
     ///< Override only the last scripted REMOVE response; an empty vector sends no further DATA frame.
     std::optional<ExpectedSubscription> followupAdd; ///< At most one ordered exact additional ADD group per session.
     std::optional<std::vector<Record>> afterFollowupAdd; ///< Data queued only after the entire followup ADD matched.
+    std::chrono::seconds lifetime{10}; ///< Finite whole-peer allowance; the default preserves existing scripts.
+    std::size_t maximumClientMessageBytes = 8192;  ///< Incoming client frame body, including descriptions.
+    std::optional<std::vector<Record>> stagedData; ///< One second DATA frame released explicitly after initial DATA.
 };
 
 /** Encode the existing independent peer readiness/complete-description fixture without opening a socket.
@@ -97,6 +101,7 @@ class Peer {
     std::vector<std::byte> afterReconnect_;
     std::vector<std::byte> afterFinalRemove_;
     std::vector<std::byte> afterFollowupAdd_;
+    std::vector<std::byte> stagedData_;
     std::vector<std::u16string> expected_;
     std::size_t chunk_;
     PeerMode mode_;
@@ -108,6 +113,8 @@ class Peer {
     std::atomic<bool> dataReleased_{true};
     std::atomic<bool> initialDataSent_{false};
     std::atomic<bool> afterRemoveSent_{false};
+    std::atomic<bool> stagedDataReleased_{false};
+    std::atomic<bool> stagedDataSent_{false};
 
     /** Own the accepted socket and perform finite scripted I/O.
      * @param stop Cooperative test-owned retirement token.
@@ -143,6 +150,10 @@ class Peer {
      * The worker still waits for an actual complete valid ADD before sending DATA.
      */
     void releaseData() noexcept;
+    /** Release the optional second DATA frame after initial DATA; repeated calls never enqueue duplicates. */
+    void releaseStagedData() noexcept;
+    /** @return True only after the entire optional staged frame was accepted by owned native sends. */
+    bool stagedDataSent() const noexcept;
     /** Inspect complete native write of the initial whole DATA frame, without claiming peer receipt.
      * @return True only after all initial frame bytes were accepted by the owned socket send calls.
      */

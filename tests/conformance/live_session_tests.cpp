@@ -1,13 +1,19 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "../../src/core/source_byte_domains.hpp"
 #include "../../src/protocol/shared_record_access.hpp"
+#include "../../src/protocol/source_frame_storage.hpp"
+#include "../../src/protocol/source_session.hpp"
+#include "../../src/protocol/source_writer.hpp"
 #include "../../src/protocol/stripe_event_access.hpp"
+#include "../../src/protocol/tape_event_bridge.hpp"
 #include "qd/encoding/compact.hpp"
 #include "qd/encoding/utf_char.hpp"
 #include "qd/encoding/utf_string.hpp"
 #include "qd/events/quote.hpp"
 #include "qd/protocol/live_session.hpp"
+#include "source_provenance.hpp"
 
 #include <algorithm>
 #include <array>
@@ -32,6 +38,15 @@ namespace c = org::ttldtor::qdcxx::core;
 namespace e = org::ttldtor::qdcxx::encoding;
 namespace q = org::ttldtor::qdcxx::events;
 using Error = p::LiveError;
+
+struct DeleteObservation {
+    const void *owner = nullptr;
+    const c::detail::RecordByteState *domain = nullptr;
+    std::size_t bytes = 0;
+    std::size_t outstanding = 0;
+};
+
+DeleteObservation deleting;
 bool failAllocations = false;         ///< Narrow production-call allocation fault switch.
 std::size_t allocationsRemaining = 0; ///< Successful allocation requests before fault injection.
 bool trackAllocations = false;        ///< Track only explicit production calls, excluding test-framework storage.
@@ -75,6 +90,26 @@ struct AllocationTracking {
         trackAllocations = false;
     }
 };
+
+/** Check unsupported control geometry before source-domain tests dereference qualified sizes.
+ * @return True for the qualified positive path; otherwise verify refusal without allocating a counter.
+ */
+bool sourceDomainsQualified() {
+    if (c::detail::qualifiedRecordControlBytes<c::detail::RecordByteState>())
+        return true;
+
+    auto refused = [] {
+        AllocationTracking tracking;
+
+        return c::detail::SourceByteDomains::create(std::numeric_limits<std::size_t>::max(),
+                                                    std::numeric_limits<std::size_t>::max());
+    }();
+    REQUIRE_FALSE(refused);
+    CHECK(refused.error() == c::detail::RecordBlockError::WRONG_CONTEXT);
+    CHECK(trackedRequests == 0);
+
+    return false;
+}
 
 /** Supply finite independent caller-turn credits.
  * @return Explicit generous test credits, never production defaults.
@@ -304,7 +339,8 @@ void record(std::vector<std::byte> &payload, std::int32_t id, std::u16string_vie
 p::LiveEvent admit(p::LiveSession &session, std::span<const std::byte> bytes) {
     auto work = turn();
     auto result = session.feed(bytes, work);
-    INFO("error=", static_cast<int>(session.diagnostic().error), " stage=", session.diagnostic().stage);
+    INFO("error=", static_cast<int>(session.diagnostic().error), " stage=", session.diagnostic().stage,
+         " detail=", session.diagnostic().detail, " examined=", session.diagnostic().consumed);
     REQUIRE(result.status == p::LiveStatus::EVENT);
     REQUIRE(result.accepted == bytes.size());
     REQUIRE(result.event);
@@ -385,6 +421,12 @@ void operator delete(void *pointer) noexcept {
     }
 
     auto *header = static_cast<AllocationHeader *>(pointer) - 1;
+
+    if (deleting.owner == pointer) {
+        deleting.bytes = header->bytes;
+        deleting.outstanding = deleting.domain->used.load();
+        deleting.owner = nullptr;
+    }
 
     if (header->tracked) {
         trackedBytes -= header->bytes;
@@ -1355,12 +1397,17 @@ TEST_CASE("receive owner-slot refusal precedes candidate allocation faults and p
 TEST_CASE("receive wrapper work refusal precedes its remaining descriptor growth allocations") {
     auto bounds = limits();
     constexpr std::size_t CONTROL_BYTES = 8192;
-    constexpr std::size_t DATA_BYTES = 65536;
+    constexpr std::size_t DATA_BYTES = 256 * 1024;
     bounds.eventBytes = bounds.snapshotBytes = bounds.scratchBytes = CONTROL_BYTES;
     bounds.dataEventBytes = DATA_BYTES;
     const std::pair<std::u16string_view, std::int32_t> fields[]{{u"x", 8}};
-    // Inline and heap symbols reach different monotonic growth boundaries on the qualified profiles.
-    const std::pair<std::size_t, std::u16string_view> shapes[]{{28, u"A"}, {32, u"AAAAAAAAAAAAAAAA"}};
+    // Discover the STL arena boundary within this fixture's finite record envelope.
+    std::vector<std::pair<std::size_t, std::u16string_view>> shapes{{28, u"A"}, {32, u"AAAAAAAAAAAAAAAA"}};
+
+    for (const auto symbol : {u"A", u"AAAAAAAAAAAAAAAA"})
+        for (std::size_t count = 1; count <= bounds.data.emittedRecords; ++count)
+            shapes.emplace_back(count, symbol);
+
     bool avoidedGrowth = false;
 
     for (const auto &[recordCount, symbol] : shapes) {
@@ -1411,6 +1458,9 @@ TEST_CASE("receive wrapper work refusal precedes its remaining descriptor growth
         MESSAGE("receive descriptor boundary records=", recordCount, " symbolUnits=", symbol.size(),
                 " ordinary requests full=", fullRequests, " work-refused=", trackedRequests,
                 " physical peaks full=", fullPeak, " work-refused=", f.session.peakBytes());
+
+        if (avoidedGrowth)
+            break;
     }
 
     // Reusing an existing chunk is valid; at least one shape must witness avoided backing growth.
@@ -2291,4 +2341,984 @@ TEST_CASE("stripe network slices retain one pure receive backing and original ge
     });
     release.join();
     CHECK(physical->used.load() == c::detail::RecordByteBudget::metadataAllocationBytes());
+}
+
+TEST_CASE("source byte domains prepay both controls and share charges across tape epochs") {
+    if (!sourceDomainsQualified())
+        return;
+
+    using Domains = c::detail::SourceByteDomains;
+    using BlockError = c::detail::RecordBlockError;
+
+    const auto fee = c::detail::RecordByteBudget::metadataAllocationBytes();
+    REQUIRE(fee != 0);
+    {
+        AllocationTracking tracking;
+        auto invalid = Domains::create(fee, fee - 1);
+
+        CHECK_FALSE(invalid);
+        CHECK(invalid.error() == BlockError::CAPACITY_EXCEEDED);
+        CHECK(trackedRequests == 0);
+    }
+
+    auto domains = Domains::create(fee + 1000000, fee + 1);
+    REQUIRE(domains);
+    const auto &input = domains->input();
+    const auto &output = domains->output();
+    CHECK(input != output);
+    CHECK(input->used.load() == fee);
+    CHECK(output->used.load() == fee);
+    {
+        c::detail::RecordByteReservation one(output, 1);
+        CHECK_FALSE(output->tryReserve(1));
+        auto work = p::LiveWork{};
+        work.operations = work.bytes = 10000000;
+        p::LiveLimits limits{};
+        limits.owners = 2;
+        auto first = p::detail::TapeEventBridge::create(limits, work, domains->inputBudget());
+        REQUIRE(first);
+        const auto epochBytes = input->used.load() - fee;
+        REQUIRE(epochBytes > 0);
+        {
+            auto second = p::detail::TapeEventBridge::create(limits, work, domains->inputBudget());
+            REQUIRE(second);
+            CHECK(input->used.load() == fee + 2 * epochBytes);
+        }
+        CHECK(input->used.load() == fee + epochBytes);
+    }
+    CHECK(input->used.load() == fee);
+    CHECK(output->used.load() == fee);
+}
+
+TEST_CASE("elastic physical framing retries the precise suffix and diagnoses intrinsic overlap") {
+    if (!sourceDomainsQualified())
+        return;
+
+    using Domains = c::detail::SourceByteDomains;
+    using Fault = c::detail::RecordBlockError;
+    constexpr std::size_t BODY = 100;
+    constexpr std::size_t PREFIX = 2;
+    constexpr std::size_t PAYLOAD = BODY - 1;
+    const auto controls = c::detail::RecordByteBudget::metadataAllocationBytes();
+    const auto exact = controls + 9 + PREFIX + BODY + PAYLOAD;
+    std::array<std::byte, PREFIX + BODY> wire{};
+    wire[0] = std::byte{0x80};
+    wire[1] = std::byte{BODY};
+    wire[2] = std::byte{10};
+
+    for (const bool fits : {false, true}) {
+        auto domains = Domains::create(fits ? exact : exact - 1, controls);
+        REQUIRE(domains);
+        p::detail::SourceFrameStorage storage(domains->input(), controls);
+        auto reader = storage.reader({1000000, 1000009});
+        auto prefix = storage.read(reader, std::span(wire).first(1));
+        REQUIRE(prefix.feed.accepted == 1);
+        REQUIRE_FALSE(prefix.pressure);
+        REQUIRE(reader.storageBytes() == 9);
+
+        auto debt = c::detail::RecordByteReservation(domains->input(), PAYLOAD + 1);
+        auto busy = storage.read(reader, std::span(wire).subspan(1));
+        REQUIRE(busy.feed.accepted == 1);
+        REQUIRE(busy.pressure == Fault::WOULD_BLOCK);
+        CHECK(reader.totalAccepted() == PREFIX);
+        debt = {};
+
+        auto next = storage.read(reader, std::span(wire).subspan(PREFIX));
+        CHECK(next.feed.accepted == BODY);
+
+        if (fits) {
+            REQUIRE_FALSE(next.pressure);
+            REQUIRE(next.feed.frame);
+            CHECK(next.feed.frame->payload.size() == PAYLOAD);
+            CHECK(next.feed.frame->startOffset == 0);
+            CHECK(next.feed.frame->endOffset == wire.size());
+            CHECK(reader.storageBytes() == 9);
+            CHECK(domains->input()->used == controls + 9 + PAYLOAD);
+            CHECK(domains->input()->peak == exact);
+        } else {
+            CHECK(next.pressure == Fault::CAPACITY_EXCEEDED);
+            CHECK_FALSE(next.feed.frame);
+            CHECK(reader.totalAccepted() == wire.size());
+        }
+    }
+}
+
+TEST_CASE("funded composer reserves actual output until last retained envelope even with input full") {
+    if (!sourceDomainsQualified())
+        return;
+
+    using Credit = c::detail::RecordByteReservation;
+    const auto metadata = c::detail::RecordByteBudget::metadataAllocationBytes();
+    auto domains = c::detail::SourceByteDomains::create(metadata + 1, metadata + 10000);
+    REQUIRE(domains);
+    Credit fullInput(domains->input(), 1);
+    auto empty = c::LocalSchema::create({}, {}, c::LocalProfile::BINARY_FIELDS_V1);
+    REQUIRE(empty);
+    auto origin = std::make_shared<const c::LocalSchema>(std::move(*empty));
+    auto copy = origin->boundedCopy({});
+    REQUIRE(copy);
+    const auto &output = domains->output();
+    p::detail::SourceWriterInputs inputs{{origin}, Credit(output, 0), Credit(output, 0), std::move(*copy), {}, output};
+    p::SubscriptionWriterWork work{10000, 100000, 100000, 100000};
+    p::SubscriptionWriterLimits limits{8192, 8201, 512, 1024, {8192, 1024}, 65536, 65536, 128};
+    std::optional<p::PendingSubscriptionOutput> held;
+    auto created = p::detail::SourceWriter::create(inputs, {}, limits, work, c::SubscriptionSelectorPolicy::EXACT_ONLY);
+    REQUIRE(created);
+    const auto fixed = output->used.load();
+    REQUIRE(fixed > metadata);
+    auto written = created->composer.describe({}, work);
+    REQUIRE(written);
+    const auto bytes = written->bytes().size();
+    CHECK(bytes > 0);
+    CHECK(output->used == fixed + bytes);
+    CHECK(written->consume(bytes));
+    CHECK(output->used == fixed + bytes);
+    held.emplace(std::move(*written));
+    {
+        Credit rest(output, output->capacity - output->used);
+        auto busy = created->composer.describe({}, work);
+        REQUIRE_FALSE(busy);
+        CHECK(busy.error() == p::SubscriptionWriterError::RESOURCE_LIMIT);
+        CHECK(domains->input()->used == domains->input()->capacity);
+    }
+    created = std::unexpected(p::SubscriptionWriterError::RESOURCE_LIMIT);
+    CHECK(output->used == fixed + bytes);
+    held.reset();
+    CHECK(output->used == metadata);
+}
+
+TEST_CASE("input-only tape bridge checks the actual control profile before work or allocation") {
+    using Bridge = p::detail::TapeEventBridge;
+    using State = c::detail::RecordByteState;
+    const auto fee = c::detail::qualifiedRecordControlBytes<State>();
+    c::detail::RecordByteBudget input(2 * 1024 * 1024);
+    const auto bounds = limits();
+    p::LiveWork empty{};
+    auto emptyResult = Bridge::create(bounds, empty, input);
+    REQUIRE_FALSE(emptyResult);
+    CHECK(emptyResult.error() == (fee ? p::LiveError::WORK_LIMIT : p::LiveError::INVALID_CONFIGURATION));
+
+    auto work = turn();
+
+    if (fee) {
+        input.state()->reserve(*fee);
+        {
+            auto live = Bridge::create(bounds, work, input);
+            REQUIRE(live);
+            CHECK(input.usedBytes() == *fee + Bridge::sourceEpochBytes());
+        }
+        CHECK(input.usedBytes() == *fee);
+    } else {
+        const auto before = work;
+        auto actual = [&] {
+            AllocationFault failFirstRequest(0);
+
+            return Bridge::create(bounds, work, input);
+        }();
+        REQUIRE_FALSE(actual);
+        CHECK(actual.error() == p::LiveError::INVALID_CONFIGURATION);
+        CHECK(work.operations == before.operations);
+        CHECK(work.bytes == before.bytes);
+        CHECK(input.usedBytes() == 0);
+    }
+
+    auto legacyWork = turn();
+    REQUIRE(Bridge::create(bounds, legacyWork));
+}
+
+TEST_CASE("funded OUTPUT distinguishes intrinsic, foreign and logical refusal at writer and pending allocations") {
+    if (!sourceDomainsQualified())
+        return;
+
+    using Quota = p::detail::SourceWriter;
+    using Failure = c::detail::RecordBlockError;
+    using Credit = c::detail::RecordByteReservation;
+    enum class Stage { BUDGET, BARE_DESCRIPTION, CONTROL, SESSION_DESCRIPTION };
+    auto origin = std::make_shared<const c::LocalSchema>(schema());
+    auto bounds = limits();
+    const auto root = *c::detail::qualifiedRecordControlBytes<c::detail::RecordByteState>();
+    constexpr std::size_t maximum = 2 * 1024 * 1024;
+    std::size_t measuredPayload = 0;
+    auto check = [&](Stage stage, std::size_t cap, bool fits, bool foreign, bool denyWrapper) {
+        auto domains = c::detail::SourceByteDomains::create(maximum, cap);
+        REQUIRE(domains);
+        auto output = domains->output();
+        auto work = turn();
+        p::SubscriptionWriterWork composerWork{10000, 100000, 100000, 100000};
+        auto original = p::detail::SourceWriterLayouts::fromSchema(*origin, output, root, composerWork);
+        REQUIRE(original);
+        auto copy = c::detail::copyFundedSchema(origin, bounds.context.schema, output, root + original->backing.size());
+        REQUIRE(copy);
+        p::detail::SourceWriterInputs inputs{
+            {origin}, std::move(copy->backing), Credit(output, 0), std::move(copy->schema), {}, output};
+        const p::SubscriptionWriterLimits writerLimits{8192, 8201, 512, 1024, {8192, 1024}, 65536, 65536, 128};
+        const p::LayoutLimits layout{bounds.context.schema, 0, 0, 0, 0};
+        auto cause = Failure::WRONG_CONTEXT;
+        auto create = [&](const auto &layoutLimit) {
+            return Quota::create(inputs, layoutLimit, writerLimits, composerWork,
+                                 c::SubscriptionSelectorPolicy::EXACT_ONLY, original->backing.size(), &cause);
+        };
+        auto invalid = layout;
+        invalid.schema.records = 0;
+        REQUIRE_FALSE(create(invalid));
+        CHECK(cause == Failure::WRONG_CONTEXT);
+        Credit occupied(output, stage == Stage::BUDGET && foreign ? 1 : 0);
+        auto writer = create(layout);
+
+        if (stage == Stage::BUDGET && (!fits || foreign)) {
+            REQUIRE_FALSE(writer);
+            CHECK(cause == (foreign ? Failure::WOULD_BLOCK : Failure::CAPACITY_EXCEEDED));
+
+            if (!foreign)
+                return output->peak.load();
+
+            occupied = {};
+            cause = Failure::WRONG_CONTEXT;
+            auto retried = create(layout);
+            REQUIRE(retried);
+            CHECK(cause == Failure::WRONG_CONTEXT);
+
+            return output->peak.load();
+        }
+
+        REQUIRE(writer);
+
+        if (stage == Stage::BUDGET)
+            return output->peak.load();
+
+        auto exercise = [&](auto &quota, auto operation, auto invalidOperation) {
+            if (foreign) {
+                occupied = Credit(output, denyWrapper ? measuredPayload : 1);
+            }
+
+            const auto before = output->used.load();
+
+            cause = Failure::WRONG_CONTEXT;
+            auto logical = quota.observe(cause, invalidOperation);
+            REQUIRE_FALSE(logical);
+            CHECK(cause == Failure::WRONG_CONTEXT);
+            {
+                auto pending = [&] {
+                    if (fits && !foreign)
+                        return quota.observe(cause, operation);
+
+                    AllocationFault failFirstRequest(0);
+
+                    return quota.observe(cause, operation);
+                }();
+                REQUIRE(pending.has_value() == (fits && !foreign));
+
+                if (!pending)
+                    CHECK(cause == (fits ? Failure::WOULD_BLOCK : Failure::CAPACITY_EXCEEDED));
+                else {
+                    CHECK(cause == Failure::WRONG_CONTEXT);
+
+                    if (cap == maximum)
+                        measuredPayload = pending->bytes().size();
+                }
+            }
+
+            CHECK(output->used.load() == before);
+
+            if (foreign) {
+                occupied = {};
+                cause = Failure::WRONG_CONTEXT;
+                auto retried = quota.observe(cause, operation);
+                CHECK(retried.has_value() == fits);
+                CHECK(cause == (fits ? Failure::WRONG_CONTEXT : Failure::CAPACITY_EXCEEDED));
+            }
+        };
+
+        if (stage == Stage::BARE_DESCRIPTION) {
+            auto *quota = Quota::outputQuota(writer->composer);
+            REQUIRE(quota);
+            exercise(
+                *quota,
+                [&] {
+                    return writer->composer.describe({}, composerWork);
+                },
+                [&] {
+                    auto empty = p::SubscriptionWriterWork{};
+
+                    return writer->composer.describe({}, empty);
+                });
+        } else {
+            p::detail::SourceSession source{*domains, *writer, maximum, 8192, root, original->backing.size()};
+            auto live = source.create(bounds, work);
+            REQUIRE(live);
+            auto *quota = p::detail::SourceSession::outputQuota(*live);
+            REQUIRE(quota);
+            auto compose = [&](p::LiveWork &credits) {
+                return stage == Stage::CONTROL ? live->composeHeartbeat({.hasPayload = false}, credits)
+                                               : live->describe({}, credits);
+            };
+
+            if (cap == maximum) {
+                const auto baseline = output->used.load();
+
+                for (std::size_t ordinal : {0U, 1U}) {
+                    auto failed = [&] {
+                        AllocationFault fail(ordinal);
+
+                        return quota->observe(cause, [&] {
+                            return compose(work);
+                        });
+                    }();
+                    REQUIRE_FALSE(failed);
+                    CHECK(failed.error() == p::LiveError::ALLOCATION_FAILURE);
+                    CHECK(cause == Failure::WRONG_CONTEXT);
+                    CHECK(output->used.load() == baseline);
+                }
+
+                auto measured = turn();
+                const auto initialBytes = measured.bytes;
+                REQUIRE(compose(measured));
+                const auto consumed = initialBytes - measured.bytes;
+                REQUIRE(consumed > 0);
+                auto late = turn();
+                late.bytes = consumed - 1;
+                auto failed = quota->observe(cause, [&] {
+                    return compose(late);
+                });
+                REQUIRE_FALSE(failed);
+                CHECK(failed.error() == p::LiveError::WORK_LIMIT);
+                CHECK(cause == Failure::WRONG_CONTEXT);
+                CHECK(output->used.load() == baseline);
+            }
+
+            exercise(
+                *quota,
+                [&] {
+                    return compose(work);
+                },
+                [&] {
+                    auto empty = turn();
+                    empty.bytes = 0;
+
+                    return compose(empty);
+                });
+        }
+
+        return output->peak.load();
+    };
+
+    for (auto stage : {Stage::BUDGET, Stage::BARE_DESCRIPTION, Stage::CONTROL, Stage::SESSION_DESCRIPTION}) {
+        const auto exact = check(stage, maximum, true, false, false);
+        CHECK(check(stage, exact, true, false, false) == exact);
+        (void)check(stage, exact - 1, false, false, false);
+        (void)check(stage, exact, true, true, false);
+
+        if (stage == Stage::CONTROL || stage == Stage::SESSION_DESCRIPTION) {
+            REQUIRE(measuredPayload > 0);
+            (void)check(stage, exact, true, true, true);
+            (void)check(stage, exact - 1, false, true, true);
+        }
+    }
+}
+
+TEST_CASE("funded live INPUT shares a physical root while detached origin follows its native session") {
+    if (!sourceDomainsQualified())
+        return;
+
+    using Credit = c::detail::RecordByteReservation;
+    auto bounds = limits();
+    const auto control = c::detail::RecordByteBudget::metadataAllocationBytes();
+    auto domains = c::detail::SourceByteDomains::create(4 * 1024 * 1024, 2 * 1024 * 1024);
+    REQUIRE(domains);
+    auto origin = std::make_shared<const c::LocalSchema>(schema());
+
+    auto prepare = [&](std::size_t cap, std::optional<std::size_t> ordinal = {}, std::size_t outputBody = 8192) {
+        auto copy = c::detail::copyFundedSchema(origin, bounds.context.schema, domains->output(), control);
+        REQUIRE(copy);
+        p::detail::SourceWriterInputs inputs{
+            {origin}, std::move(copy->backing), Credit(domains->output(), 0), std::move(copy->schema),
+            {},       domains->output()};
+        p::SubscriptionWriterWork work{10000, 100000, 100000, 100000};
+        auto writer = p::detail::SourceWriter::create(inputs, {bounds.context.schema, 0, 0, 0, 0},
+                                                      {8192, 8201, 512, 1024, {8192, 1024}, 65536, 65536, 128}, work,
+                                                      c::SubscriptionSelectorPolicy::EXACT_ONLY);
+        REQUIRE(writer);
+        auto liveWork = turn();
+        p::detail::SourceSession funded{*domains, *writer, cap, outputBody, control};
+
+        if (ordinal) {
+            AllocationFault injection(*ordinal);
+
+            return funded.create(bounds, liveWork);
+        }
+
+        return funded.create(bounds, liveWork);
+    };
+    auto build = [&](std::size_t cap = 1048576) {
+        auto session = prepare(cap);
+        REQUIRE(session);
+
+        return std::move(*session);
+    };
+
+    const std::pair<std::u16string_view, std::int32_t> fields[]{{u"x", 8}};
+    const auto declare = description(90, u"Alpha", fields);
+    std::vector<std::byte> body;
+    const std::int64_t values[]{42};
+
+    for (int index = 0; index != 72; ++index)
+        record(body, 90, u"A", values);
+
+    const auto message = frame(15, body);
+    enum class Focus { CREATION, CAP, DECODE_FAULTS, IDENTITY, OUTPUT_BODY, CONTROL_PROVENANCE };
+    auto focus = Focus::IDENTITY;
+    SUBCASE("strict creation has no outstanding source debt after each failed allocation ordinal") {
+        focus = Focus::CREATION;
+    }
+    SUBCASE("exact marginal CONTROL and DATA budgets include all new owners") {
+        focus = Focus::CAP;
+    }
+    SUBCASE("failed control or DATA allocation publishes no partial frame or changed snapshot") {
+        focus = Focus::DECODE_FAULTS;
+    }
+    SUBCASE("a real detached batch keeps its native identity through replacement, restart, and final weak release") {
+    }
+
+    SUBCASE("output frameBytes counts message identity and payload, with the prefix paid separately") {
+        focus = Focus::OUTPUT_BODY;
+    }
+
+    SUBCASE("a DESCRIPTIONS event and a heartbeat retain native provenance after source close") {
+        focus = Focus::CONTROL_PROVENANCE;
+    }
+
+    if (focus == Focus::CONTROL_PROVENANCE) {
+        using Factory = c::detail::FundedSchemaFactory;
+        auto weak = Factory::weakIdentity(*origin);
+        const auto key = Factory::identityKey(*origin);
+        const auto bytes = Factory::identityBytes(*origin);
+        std::array<std::optional<p::LiveEvent>, 2> retained;
+        {
+            auto native = build();
+            (void)admit(native, ready());
+            retained[0].emplace(admit(native, declare));
+            retained[1].emplace(admit(native, frame(0, {})));
+        }
+        origin.reset();
+
+        for (auto &event : retained) {
+            REQUIRE_FALSE(weak.expired());
+            source_provenance_test::check(retained, key, bytes);
+            event.reset();
+        }
+
+        CHECK(weak.expired());
+
+        return;
+    }
+
+    if (focus == Focus::OUTPUT_BODY) {
+        auto source = prepare(1048576, {}, 1);
+        REQUIRE(source);
+        auto work = turn();
+        auto beat = source->composeHeartbeat({.hasPayload = false}, work);
+        REQUIRE(beat);
+        CHECK(beat->pendingBytes().size() == 2);
+        auto oversize = source->composeHeartbeat({}, work);
+        REQUIRE_FALSE(oversize);
+        CHECK(oversize.error() == Error::RESOURCE_LIMIT);
+        auto description = source->describe({}, work);
+        REQUIRE(description);
+        CHECK(description->pendingBytes().size() == 2);
+
+        return;
+    }
+
+    if (focus == Focus::CREATION) {
+        const auto fixedInput = domains->input()->used.load();
+        const auto fixedOutput = domains->output()->used.load();
+        bool done = false;
+
+        for (std::size_t ordinal = 0; ordinal < 128 && !done; ++ordinal) {
+            auto candidate = prepare(1048576, ordinal);
+            done = candidate.has_value();
+
+            if (!done) {
+                CHECK(candidate.error() == Error::ALLOCATION_FAILURE);
+                CHECK(domains->input()->used == fixedInput);
+                CHECK(domains->output()->used == fixedOutput);
+            }
+        }
+
+        REQUIRE(done);
+
+        return;
+    }
+
+    if (focus == Focus::CAP) {
+        std::size_t controlBytes = 0, dataBytes = 0;
+        {
+            auto measured = build();
+            auto old = measured.peer();
+            const auto initial = domains->input()->used.load();
+            {
+                auto event = admit(measured, ready());
+                controlBytes = domains->input()->used.load() - initial;
+            }
+            (void)admit(measured, declare);
+            const auto peer = domains->input()->used.load();
+            auto event = admit(measured, message);
+            dataBytes = domains->input()->used.load() - peer;
+        }
+        REQUIRE(dataBytes > controlBytes);
+
+        for (const bool data : {false, true}) {
+            for (std::size_t missing : {0U, 1U}) {
+                auto test = build((data ? dataBytes : controlBytes) - missing);
+
+                if (data) {
+                    (void)admit(test, ready());
+                    (void)admit(test, declare);
+                }
+
+                auto work = turn();
+                auto result = test.feed(data ? message : ready(), work);
+                INFO("data=", data, " controlBytes=", controlBytes, " dataBytes=", dataBytes, " missing=", missing);
+                CHECK(result.event.has_value() == (missing == 0));
+
+                if (missing) {
+                    CHECK(test.diagnostic().error == Error::RESOURCE_LIMIT);
+                    CHECK_FALSE(p::detail::SourceSession::retryInput(test));
+                }
+            }
+        }
+
+        return;
+    }
+
+    if (focus == Focus::DECODE_FAULTS) {
+        for (const bool data : {false, true}) {
+            const auto wire = data ? message : ready();
+            bool success = false;
+
+            for (std::size_t ordinal = 0; ordinal < 512 && !success; ++ordinal) {
+                auto test = build();
+
+                if (data) {
+                    (void)admit(test, ready());
+                    (void)admit(test, declare);
+                }
+
+                auto old = test.peer().identity();
+                auto work = turn();
+                auto result = [&] {
+                    AllocationFault injection(ordinal);
+
+                    return test.feed(wire, work);
+                }();
+                success = result.event.has_value();
+
+                if (!success) {
+                    CHECK(test.diagnostic().error == Error::ALLOCATION_FAILURE);
+                    CHECK(test.peer().identity().matches(old));
+                    CHECK(test.inputStatistics().dataRecords.value == 0);
+                }
+            }
+
+            REQUIRE(success);
+            CHECK(domains->input()->used == control);
+        }
+
+        return;
+    }
+
+    auto eventFrom = [&](p::LiveSession &session) {
+        auto event = admit(session, message);
+        REQUIRE(event.records().size() == 72);
+        CHECK(p::detail::SharedRecordAccess::physicalState(event) == domains->input());
+
+        return p::detail::SharedRecordAccess::retain(event, event.records().front());
+    };
+
+    auto session = build();
+    (void)admit(session, ready());
+    (void)admit(session, declare);
+    auto first = eventFrom(session);
+    const auto firstOrigin = first->sourceOrigin();
+    const auto firstGeneration = first->sourceGeneration();
+    (void)admit(session, declare);
+    auto refreshed = eventFrom(session);
+    CHECK(refreshed->sourceOrigin() == firstOrigin);
+    CHECK(refreshed->sourceGeneration() > firstGeneration);
+    CHECK(first->sourceGeneration() == firstGeneration);
+
+    auto another = build();
+    (void)admit(another, ready());
+    (void)admit(another, declare);
+    auto second = eventFrom(another);
+    CHECK(second->sourceOrigin() != firstOrigin);
+    CHECK(second->sourceGeneration() == firstGeneration);
+    CHECK(first->symbol() == u"A");
+    CHECK(first->schema() == second->schema());
+    {
+        auto &bank = *domains->input();
+        const auto baseline = bank.used.load();
+        bank.peak.store(baseline);
+        {
+            auto measured = admit(another, message);
+            REQUIRE(measured.records().size() == 72);
+        }
+        REQUIRE(bank.used.load() == baseline);
+        const auto need = bank.peak.load() - baseline;
+        std::size_t batchBytes = 0;
+        p::detail::SharedRecordAccess::visitRetainedBacking(*second, &batchBytes, [](void *target, const auto &edge) {
+            if (edge.kind == p::detail::RetainedBacking::Kind::BATCH)
+                *static_cast<std::size_t *>(target) = edge.bytes;
+        });
+        REQUIRE(need > batchBytes);
+        std::weak_ptr<const c::detail::SharedRecordPayload> weak(second);
+        Credit blocked(domains->input(), bank.capacity - baseline - (need - batchBytes));
+        const auto before = another.inputStatistics();
+        std::size_t consumed = 0;
+        auto attempt = [&] {
+            auto credits = turn();
+            auto result = another.feed(std::span(message).subspan(consumed), credits);
+            consumed += result.accepted;
+
+            return result;
+        };
+        REQUIRE_FALSE(attempt().event);
+        REQUIRE(p::detail::SourceSession::retryInput(another));
+        second.reset();
+        REQUIRE(weak.expired());
+        REQUIRE_FALSE(attempt().event);
+        REQUIRE(p::detail::SourceSession::retryInput(another));
+        weak.reset();
+        auto completed = attempt();
+        REQUIRE(completed.event);
+        CHECK(consumed == message.size());
+        CHECK(completed.event->records().size() == 72);
+        CHECK(another.inputStatistics().messages.value == before.messages.value + 1);
+        CHECK(another.inputStatistics().dataRecords.value == before.dataRecords.value + 72);
+    }
+    {
+        Credit occupy(domains->input(), domains->input()->capacity - domains->input()->used);
+        auto work = turn();
+        const auto start = domains->output()->used.load();
+        std::size_t exact = 0;
+        {
+            auto heartbeat = another.composeHeartbeat({false, {}, {}, {}, {}}, work);
+            REQUIRE(heartbeat);
+            CHECK(heartbeat->bytes().size() == 2);
+            exact = domains->output()->used.load() - start;
+            CHECK(exact < 8192);
+        }
+
+        for (std::size_t missing : {0U, 1U}) {
+            Credit otherOutput(domains->output(), domains->output()->capacity - start - exact + missing);
+            auto nextWork = turn();
+            auto candidate = another.composeHeartbeat({false, {}, {}, {}, {}}, nextWork);
+            CHECK(candidate.has_value() == (missing == 0));
+
+            if (!candidate)
+                CHECK(candidate.error() == Error::RESOURCE_LIMIT);
+        }
+    }
+}
+
+TEST_CASE("whole and detached retained backing graphs agree with physical live requests after source close") {
+    using Edge = p::detail::RetainedBacking;
+
+    struct Cut {
+        std::array<Edge, 32> edges{};
+        std::size_t count = 0;
+
+        static void append(void *context, const Edge &edge) {
+            auto &cut = *static_cast<Cut *>(context);
+
+            for (std::size_t i = 0; i != cut.count; ++i) {
+                if (cut.edges[i].kind == edge.kind && cut.edges[i].identity == edge.identity) {
+                    if (cut.edges[i].bytes != edge.bytes)
+                        throw std::logic_error("inconsistent ownership edge");
+
+                    return;
+                }
+            }
+
+            cut.edges.at(cut.count++) = edge;
+        }
+
+        std::size_t bytes() const {
+            std::size_t total = 0;
+
+            for (std::size_t i = 0; i != count; ++i)
+                total += edges[i].bytes;
+
+            return total;
+        }
+
+        bool has(Edge::Kind kind) const {
+            return std::any_of(edges.begin(), edges.begin() + static_cast<std::ptrdiff_t>(count),
+                               [kind](const Edge &edge) {
+                                   return edge.kind == kind;
+                               });
+        }
+    };
+
+    bool empty = false;
+    SUBCASE("nonempty receive also exposes the precise detached graph") {
+    }
+    SUBCASE("empty receive owns both a batch and a catalog without row aliases") {
+        empty = true;
+    }
+    std::optional<p::LiveEvent> held;
+    std::shared_ptr<const c::detail::SharedRecordPayload> alias;
+    std::shared_ptr<c::detail::RecordByteState> physical;
+    {
+        auto f = fixture();
+        (void)admit(f.session, ready());
+        const std::pair<std::u16string_view, std::int32_t> fields[]{{u"x", 8}};
+        (void)admit(f.session, description(90, u"Alpha", fields));
+        std::vector<std::byte> body;
+
+        if (!empty) {
+            const std::int64_t value[]{7};
+            record(body, 90, u"ABC", value);
+        }
+
+        auto event = admit(f.session, frame(15, body));
+        physical = p::detail::SharedRecordAccess::physicalState(event);
+
+        if (!empty)
+            alias = p::detail::SharedRecordAccess::retain(event, event.records().front());
+
+        held.emplace(std::move(event));
+        Cut moved;
+        p::detail::SharedRecordAccess::visitRetainedBacking(event, &moved, Cut::append);
+        CHECK(moved.count == 0);
+    }
+    Cut whole;
+    {
+        AllocationFault failAny(0);
+        p::detail::SharedRecordAccess::visitRetainedBacking(*held, &whole, Cut::append);
+    }
+    CHECK(whole.has(Edge::Kind::EVENT));
+    CHECK(whole.has(Edge::Kind::BATCH));
+    CHECK(whole.has(Edge::Kind::CATALOG));
+    CHECK(whole.bytes() == physical->used.load());
+    held.reset();
+
+    if (alias) {
+        Cut detached;
+        {
+            AllocationFault failAny(0);
+            p::detail::SharedRecordAccess::visitRetainedBacking(*alias, &detached, Cut::append);
+        }
+        CHECK_FALSE(detached.has(Edge::Kind::EVENT));
+        CHECK(detached.has(Edge::Kind::BATCH));
+        CHECK(detached.has(Edge::Kind::CATALOG));
+        CHECK(detached.bytes() == physical->used.load());
+    }
+}
+
+TEST_CASE("the source cannot reuse event object bytes while its deallocator still owns the allocation") {
+    auto f = fixture();
+    std::optional<p::LiveEvent> held(admit(f.session, ready()));
+    auto physical = p::detail::SharedRecordAccess::physicalState(*held);
+    REQUIRE(physical);
+    deleting = {};
+    deleting.domain = physical.get();
+    p::detail::SharedRecordAccess::visitRetainedBacking(*held, &deleting, [](void *ctx, const auto &part) {
+        if (part.kind == p::detail::RetainedBacking::Kind::EVENT)
+            static_cast<DeleteObservation *>(ctx)->owner = part.identity;
+    });
+    REQUIRE(deleting.owner != nullptr);
+    held.reset();
+    const auto observed = std::exchange(deleting, {});
+    REQUIRE(observed.owner == nullptr);
+    CHECK(observed.bytes > 0);
+    CHECK(observed.outstanding == physical->used.load() + observed.bytes);
+}
+
+TEST_CASE("two WHOLE_RETAINED bindings expose their independent catalogs and one shared schema identity") {
+    if (!sourceDomainsQualified())
+        return;
+
+    namespace d = c::detail;
+    using Edge = p::detail::RetainedBacking;
+    using Access = p::detail::SharedRecordAccess;
+    d::RecordByteBudget physical(1024 * 1024);
+    const auto domainBytes = *d::qualifiedRecordControlBytes<d::RecordByteState>();
+    std::array<std::shared_ptr<const d::SharedRecordPayload>, 2> owners;
+    std::weak_ptr<const void> identity;
+    std::size_t identityBytes = 0;
+    {
+        const c::LocalRecord declaration{0, u"Test", false, {{8}}, {{u"value", 0}}};
+        auto origin =
+            c::LocalSchema::create(std::span(&declaration, 1), {1, 1, 1, 16, 32}, c::LocalProfile::BINARY_FIELDS_V1);
+        REQUIRE(origin);
+        identity = d::FundedSchemaFactory::weakIdentity(*origin);
+        identityBytes = d::FundedSchemaFactory::identityBytes(*origin);
+        const std::array fields{c::FieldValueView{c::SerialFieldType::COMPACT_INT, 17, {}, {}}};
+        const std::array input{d::RecordBlockInput{origin->recordContext(0), u"ABC", fields, {}}};
+
+        for (auto &owner : owners) {
+            auto copy = *origin;
+            auto binding = d::RecordBlockBinding::create(std::move(copy), {}, physical);
+            REQUIRE(binding);
+            auto batch = d::SharedRecordBlock::copy(*binding, input, physical);
+            REQUIRE(batch);
+            owner =
+                d::SharedRecordPayload::row(std::static_pointer_cast<const d::SharedRecordPayload::Batch>(*batch), 0);
+        }
+    }
+    auto retained = [&] {
+        using Edges = std::array<Edge, 8>;
+        Edges shared{};
+        auto insert = [](void *ctx, const Edge &part) {
+            auto &edges = *static_cast<Edges *>(ctx);
+
+            for (auto &registered : edges) {
+                if (!registered.identity) {
+                    registered = part;
+
+                    return;
+                }
+
+                if (registered.identity == part.identity && registered.kind == part.kind) {
+                    if (registered.bytes != part.bytes)
+                        throw std::logic_error("inconsistent shared backing size");
+
+                    return;
+                }
+            }
+
+            throw std::logic_error("unexpected backing count");
+        };
+
+        for (const auto &owner : owners)
+            if (owner)
+                Access::visitRetainedBacking(*owner, &shared, insert);
+
+        std::size_t size = 0;
+
+        for (const auto &part : shared)
+            size += part.bytes;
+
+        return size;
+    };
+    CHECK_FALSE(identity.expired());
+    CHECK(retained() == domainBytes + physical.usedBytes() - identityBytes);
+    owners[0].reset();
+    CHECK_FALSE(identity.expired());
+    CHECK(retained() == domainBytes + physical.usedBytes());
+    owners[1].reset();
+    CHECK(identity.expired());
+    CHECK(retained() == 0);
+    CHECK(physical.usedBytes() == 0);
+}
+
+TEST_CASE("source OUTPUT keeps both SDK blueprint and epoch copy with exact separate declaration fees") {
+    if (!sourceDomainsQualified())
+        return;
+
+    using Layouts = p::detail::SourceWriterLayouts;
+    using Failure = p::detail::SourceLayoutError;
+    const c::LocalRecord row{0,
+                             u"Long.Record.Name",
+                             false,
+                             {{8}, {8}},
+                             {{u"Original.Field.Wire.Name", 0}, {u"Alias", 0}, {u"Second.Field.Wire.Name", 1}}};
+    auto local = c::LocalSchema::create(std::span(&row, 1), {1, 2, 3, 64, 256}, c::LocalProfile::BINARY_FIELDS_V1);
+    REQUIRE(local);
+    const auto fee = *c::detail::qualifiedRecordControlBytes<c::detail::RecordByteState>();
+    auto witness = c::detail::SourceByteDomains::create(fee, fee + 65536);
+    REQUIRE(witness);
+    auto credits = [] {
+        return p::SubscriptionWriterWork{1024, 10000, 10000, 10000};
+    };
+    auto w = credits();
+    auto first = [&] {
+        AllocationTracking tracking;
+
+        return Layouts::fromSchema(*local, witness->output(), fee, w);
+    }();
+    REQUIRE(first);
+    const auto size = first->backing.size();
+    REQUIRE(size > 0);
+    CHECK(trackedBytes == size);
+    auto pinned = std::make_shared<c::LocalSchema>(*local);
+    auto pricing = credits();
+    auto plan = [&] {
+        AllocationTracking tracking;
+
+        return Layouts::planFromSchema(pinned, pricing);
+    }();
+    REQUIRE(plan);
+    CHECK(trackedRequests == 0);
+    CHECK(plan->bytes() == size);
+    const auto quoted = pricing;
+
+    {
+        auto approved = [&] {
+            AllocationTracking tracking;
+
+            return Layouts::fromSchema(*plan, witness->output(), fee, pricing);
+        }();
+        REQUIRE(approved);
+        CHECK(approved->backing.size() == size);
+        CHECK(approved->records.front().fields.front().wireName == row.lookups.front().name);
+        CHECK(trackedBytes == 2 * size);
+        CHECK(pricing.operations + 1 == w.operations);
+        CHECK(pricing.visits == w.visits);
+        CHECK(pricing.textUnits == w.textUnits);
+        CHECK(quoted.visits > pricing.visits);
+    }
+
+    // A mutable alias replacing the object between quote and construction invalidates the plan.
+    auto replacement = c::LocalSchema::create({}, {1, 2, 3, 64, 256}, c::LocalProfile::BINARY_FIELDS_V1);
+    REQUIRE(replacement);
+    *pinned = std::move(*replacement);
+    const auto invalid = Layouts::fromSchema(*plan, witness->output(), fee, pricing);
+    REQUIRE_FALSE(invalid);
+    CHECK(invalid.error() == Failure::INVALID_LAYOUT);
+    REQUIRE(first->records[0].fields.size() == 2);
+    CHECK(first->records[0].fields[0].wireName == row.lookups[0].name);
+
+    for (std::size_t missing : {0U, 1U}) {
+        auto exact = c::detail::SourceByteDomains::create(fee, fee + 2 * size - missing);
+        REQUIRE(exact);
+        REQUIRE(exact->input()->used == exact->input()->capacity);
+        auto work = credits();
+        auto blueprint = Layouts::fromSchema(*local, exact->output(), fee, work);
+        REQUIRE(blueprint);
+        auto copied = Layouts::copy(blueprint->records, exact->output(), fee + size, work);
+        REQUIRE(copied.has_value() == (missing == 0));
+
+        if (copied) {
+            CHECK(copied->records[0].fields[0].wireName == row.lookups[0].name);
+            CHECK(exact->output()->used == exact->output()->capacity);
+        } else {
+            CHECK(copied.error() == Failure::OVERSIZED);
+            CHECK(exact->output()->used == fee + size);
+        }
+    }
+
+    for (const bool epoch : {false, true}) {
+        bool accepted = false;
+
+        for (std::size_t n = 0; n < 64 && !accepted; ++n) {
+            auto work = credits();
+            const auto retained = witness->output()->used.load();
+            auto attempt = [&] {
+                AllocationFault injected(n);
+
+                return epoch ? Layouts::copy(first->records, witness->output(), fee + size, work)
+                             : Layouts::fromSchema(*local, witness->output(), fee, work);
+            }();
+            accepted = attempt.has_value();
+
+            if (!accepted) {
+                CHECK(attempt.error() == Failure::ALLOCATION_FAILURE);
+                CHECK(witness->output()->used.load() == retained);
+            }
+        }
+
+        REQUIRE(accepted);
+    }
 }

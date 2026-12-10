@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: BSL-1.0
 #pragma once
 #include "decimal_projection.hpp"
-#include "qd/events/market_event_symbols.hpp"
+#include "market_event_symbols.hpp"
 #include "qd/events/trade.hpp"
+#include "receiver_projection_fields.hpp"
 #include <bit>
 #include <cmath>
 #include <limits>
@@ -106,71 +107,79 @@ inline bool tradeExtendedHours(std::int32_t flags) noexcept {
  * @param exchange Syntactic record exchange, zero for composite.
  * @param layout Actual generated field positions; absent Tick disables the regular-Trade fallback.
  * @return Independent complete event or resource/allocation refusal.
+ * @tparam Price Select field pricing or construction after the same validation.
  */
-template <class Event, class Field>
-std::expected<Event, MappingError> projectTradeLike(std::u16string_view symbol, std::span<const Field> fields,
-                                                    std::span<const std::optional<std::size_t>> selected,
-                                                    std::size_t symbolUnits, std::int64_t eventTime, char16_t exchange,
-                                                    const TradeProjectionLayout &layout) {
-    if (symbol.size() > symbolUnits ||
-        (exchange && !market_symbols::hasExchangeCode(symbol) && symbolUnits - symbol.size() < 2))
+template <class Event, bool Price = false, class Field>
+detail::ProjectionResult<Price, Event> projectTradeLike(std::u16string_view symbol, std::span<const Field> fields,
+                                                        std::span<const std::optional<std::size_t>> selected,
+                                                        std::size_t symbolUnits, std::int64_t eventTime,
+                                                        char16_t exchange, const TradeProjectionLayout &layout) {
+    const auto construction =
+        market_symbols::detail::BorrowedMarketSymbolConstruction::forProjection(symbol, exchange, symbolUnits);
+
+    if (!construction)
         return std::unexpected(MappingError::RESOURCE_LIMIT);
 
-    const auto raw = [&](std::size_t index) -> std::int32_t {
-        if (!selected[index])
-            return 0;
+    if constexpr (Price) {
+        return detail::priceFields(*construction);
+    } else {
+        const auto raw = [&](std::size_t index) -> std::int32_t {
+            if (!selected[index])
+                return 0;
 
-        const auto &field = fields[*selected[index]];
+            const auto &field = fields[*selected[index]];
 
-        return projectPhysicalInt(field.type, field.raw);
-    };
-    std::array<BusinessNumericSnapshot, 5> business{};
-    const auto numeric = [&](std::size_t index, std::size_t property) -> core::WideDecimal {
-        if (!selected[index])
-            return {0};
+            return projectPhysicalInt(field.type, field.raw);
+        };
+        std::array<BusinessNumericSnapshot, 5> business{};
+        const auto numeric = [&](std::size_t index, std::size_t property) -> core::WideDecimal {
+            if (!selected[index])
+                return {0};
 
-        const auto &field = fields[*selected[index]];
-        const auto wide = projectPresentDecimal(field.type, field.raw);
-        business[property] = {wide.raw, projectPresentBusinessDouble(field.type, field.raw)};
+            const auto &field = fields[*selected[index]];
+            const auto wide = projectPresentDecimal(field.type, field.raw);
+            business[property] = {wide.raw, projectPresentBusinessDouble(field.type, field.raw)};
 
-        return wide;
-    };
-    try {
-        Event result;
-        result.symbol = exchange ? *market_symbols::changeExchangeCode(symbol, exchange) : std::u16string(symbol);
-        result.eventTime = eventTime;
-        const auto packed =
-            (static_cast<std::uint64_t>(static_cast<std::uint32_t>(raw(0))) << 32) | static_cast<std::uint32_t>(raw(1));
-        result.timeSequence = std::bit_cast<std::int64_t>(packed);
-        result.timeNanoPart = raw(2);
-        result.exchangeCode =
-            selected[3] ? static_cast<char16_t>(static_cast<std::uint32_t>(raw(3)) & 0xffff) : exchange;
-        result.tradeId = selected[4] ? fields[*selected[4]].raw : 0;
-        result.price = numeric(5, 0);
-        result.size = numeric(6, 1);
-        result.change = numeric(layout.change, 2);
-        result.dayId = raw(layout.dayId);
-        result.dayVolume = numeric(layout.volume, 3);
-        result.dayTurnover = numeric(layout.turnover, 4);
-        result.flags = raw(layout.flags);
+            return wide;
+        };
 
-        if (layout.tick && result.getTickDirection() == Direction::UNDEFINED) {
-            const auto tick = raw(*layout.tick);
+        try {
+            Event result;
+            result.symbol = construction->materialize();
+            result.eventTime = eventTime;
+            const auto packed = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(raw(0))) << 32) |
+                                static_cast<std::uint32_t>(raw(1));
+            result.timeSequence = std::bit_cast<std::int64_t>(packed);
+            result.timeNanoPart = raw(2);
+            result.exchangeCode =
+                selected[3] ? static_cast<char16_t>(static_cast<std::uint32_t>(raw(3)) & 0xffff) : exchange;
+            result.tradeId = selected[4] ? fields[*selected[4]].raw : 0;
+            result.price = numeric(5, 0);
+            result.size = numeric(6, 1);
+            result.change = numeric(layout.change, 2);
+            result.dayId = raw(layout.dayId);
+            result.dayVolume = numeric(layout.volume, 3);
+            result.dayTurnover = numeric(layout.turnover, 4);
+            result.flags = raw(layout.flags);
 
-            if (tick == 1 || tick == 2) {
-                const auto direction = tick == 1 ? Direction::ZERO_UP : Direction::ZERO_DOWN;
-                result.flags = std::bit_cast<std::int32_t>((static_cast<std::uint32_t>(result.flags) & ~0xeU) |
-                                                           (static_cast<std::uint32_t>(direction) << 1));
+            if (layout.tick && result.getTickDirection() == Direction::UNDEFINED) {
+                const auto tick = raw(*layout.tick);
+
+                if (tick == 1 || tick == 2) {
+                    const auto direction = tick == 1 ? Direction::ZERO_UP : Direction::ZERO_DOWN;
+                    result.flags = std::bit_cast<std::int32_t>((static_cast<std::uint32_t>(result.flags) & ~0xeU) |
+                                                               (static_cast<std::uint32_t>(direction) << 1));
+                }
             }
+
+            result.businessNumericSnapshot = business;
+
+            return result;
+        } catch (const std::bad_alloc &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
+        } catch (const std::length_error &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
         }
-
-        result.businessNumericSnapshot = business;
-
-        return result;
-    } catch (const std::bad_alloc &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
-    } catch (const std::length_error &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
     }
 }
 } // namespace org::ttldtor::qdcxx::events::detail

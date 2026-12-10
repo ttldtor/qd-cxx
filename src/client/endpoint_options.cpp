@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/client/endpoint_options.hpp"
 #include "endpoint_host.hpp"
+#include "funded_endpoint_options.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -136,15 +137,15 @@ bool driverWorkSupported(const EndpointSettings &settings, std::size_t schemaRec
 
 /** Complete immutable configuration allocation; contains no native runtime or protocol lease. */
 struct EndpointOptions::State {
-    core::LocalSchema schema;  ///< Independently copied declarations with original provenance.
+    core::detail::RecordByteReservation settingsBacking;
+    std::variant<core::LocalSchema, std::shared_ptr<const core::LocalSchema>> schema;
     EndpointSettings settings; ///< Owned values and finite shared external provider handle.
 };
 
 EndpointOptions::EndpointOptions(std::shared_ptr<const State> state) noexcept : state_(std::move(state)) {
 }
 
-std::expected<EndpointOptions, EndpointDiagnostic> EndpointOptions::create(const core::LocalSchema &schema,
-                                                                           const EndpointSettings &settings) {
+static std::expected<void, EndpointDiagnostic> validateSettings(const EndpointSettings &settings) {
     const auto invalid = [](std::string_view stage) {
         return std::unexpected(EndpointDiagnostic{EndpointError::INVALID_CONFIGURATION, stage});
     };
@@ -175,6 +176,14 @@ std::expected<EndpointOptions, EndpointDiagnostic> EndpointOptions::create(const
         return std::unexpected(EndpointDiagnostic{EndpointError::RESOURCE_LIMIT, "endpoint-budgets"});
     }
 
+    return {};
+}
+
+std::expected<EndpointOptions, EndpointDiagnostic> EndpointOptions::create(const core::LocalSchema &schema,
+                                                                           const EndpointSettings &settings) {
+    if (auto valid = validateSettings(settings); !valid)
+        return std::unexpected(valid.error());
+
     try {
         auto copied = schema.boundedCopy(settings.budgets.schema);
 
@@ -185,11 +194,56 @@ std::expected<EndpointOptions, EndpointDiagnostic> EndpointOptions::create(const
                                                       "endpoint-schema"});
         }
 
-        return EndpointOptions(std::make_shared<const State>(State{std::move(*copied), settings}));
+        return EndpointOptions(std::make_shared<const State>(State{{}, std::move(*copied), settings}));
     } catch (const std::bad_alloc &) {
         return std::unexpected(EndpointDiagnostic{EndpointError::ALLOCATION_FAILURE, "endpoint-copy"});
     } catch (const std::length_error &) {
         return std::unexpected(EndpointDiagnostic{EndpointError::RESOURCE_LIMIT, "endpoint-copy"});
+    }
+}
+
+std::optional<std::size_t> detail::FundedEndpointOptions::controlBytes() noexcept {
+    return core::detail::qualifiedRecordControlBytes<EndpointOptions::State>();
+}
+
+std::expected<EndpointOptions, EndpointDiagnostic>
+detail::FundedEndpointOptions::create(std::shared_ptr<const core::LocalSchema> origin, EndpointSettings &&settings,
+                                      core::detail::RecordByteReservation &&settingsBacking,
+                                      const std::shared_ptr<core::detail::RecordByteState> &input,
+                                      core::detail::RecordBlockError *pressure, std::size_t permanentInputBytes) {
+    if (!origin || !settingsBacking.belongsTo(input))
+        return std::unexpected(EndpointDiagnostic{EndpointError::INVALID_CONFIGURATION, "endpoint-input-owner"});
+
+    if (auto valid = validateSettings(settings); !valid)
+        return std::unexpected(valid.error());
+
+    if (!core::detail::validateSchemaCopy(*origin, settings.budgets.schema))
+        return std::unexpected(EndpointDiagnostic{EndpointError::RESOURCE_LIMIT, "endpoint-schema"});
+
+    try {
+        using State = EndpointOptions::State;
+        const auto control = controlBytes();
+        const auto root = core::detail::qualifiedRecordControlBytes<core::detail::RecordByteState>();
+
+        if (!control || !root)
+            return std::unexpected(
+                EndpointDiagnostic{EndpointError::INVALID_CONFIGURATION, "endpoint-allocation-profile"});
+
+        const auto fixed = core::detail::recordByteSum(std::max(*root, permanentInputBytes), settingsBacking.size());
+
+        if (core::detail::recordByteSum(fixed, *control) > input->capacity)
+            throw core::detail::RecordBlockError::CAPACITY_EXCEEDED;
+
+        return EndpointOptions(std::allocate_shared<State>(core::detail::RecordBlockAllocator<State>{input},
+                                                           std::move(settingsBacking), std::move(origin),
+                                                           std::move(settings)));
+    } catch (core::detail::RecordBlockError failure) {
+        if (pressure)
+            *pressure = failure;
+
+        return std::unexpected(EndpointDiagnostic{EndpointError::RESOURCE_LIMIT, "endpoint-input-owner"});
+    } catch (const std::bad_alloc &) {
+        return std::unexpected(EndpointDiagnostic{EndpointError::ALLOCATION_FAILURE, "endpoint-copy"});
     }
 }
 
@@ -198,7 +252,10 @@ const EndpointSettings &EndpointOptions::settings() const noexcept {
 }
 
 const core::LocalSchema &EndpointOptions::schema() const noexcept {
-    return state_->schema;
+    if (const auto *owned = std::get_if<core::LocalSchema>(&state_->schema))
+        return *owned;
+
+    return *std::get<std::shared_ptr<const core::LocalSchema>>(state_->schema);
 }
 
 std::expected<void, EndpointDiagnostic> EndpointOptions::requirePlainStream() const noexcept {

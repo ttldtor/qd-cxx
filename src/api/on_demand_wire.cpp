@@ -11,6 +11,7 @@
 #include <charconv>
 #include <cstdio>
 #include <limits>
+#include <memory_resource>
 #include <utility>
 
 namespace org::ttldtor::qdcxx::api::detail {
@@ -76,6 +77,7 @@ class Writer {
 
 class Reader {
     std::span<const std::byte> remaining_;
+    std::array<char16_t, ON_DEMAND_MAXIMUM_SYMBOL> text_{};
 
     template <class Decode, class T> bool take(Decode decode, T &value) noexcept {
         const auto result = decode(remaining_);
@@ -111,13 +113,18 @@ class Reader {
         return true;
     }
 
-    bool text(std::u16string &value) {
-        auto result = encoding::readUtfString(remaining_, {64, ON_DEMAND_MAXIMUM_SYMBOL});
+    /** Borrow the last decoded text until this reader's next text call or destruction. */
+    bool text(std::u16string_view &value) {
+        // The qualified string growth fits inline; other standard libraries retain their allocator fallback.
+        std::array<char16_t, 2 * ON_DEMAND_MAXIMUM_SYMBOL + 1> backing;
+        std::pmr::monotonic_buffer_resource resource(backing.data(), sizeof(backing), std::pmr::new_delete_resource());
+        auto result = encoding::readUtfString(remaining_, {64, ON_DEMAND_MAXIMUM_SYMBOL}, resource);
 
         if (result.status != encoding::Status::OK || !result.value)
             return false;
 
-        value = std::move(*result.value);
+        std::ranges::copy(*result.value, text_.begin());
+        value = std::u16string_view(text_.data(), result.value->size());
         remaining_ = remaining_.subspan(result.consumed);
 
         return true;
@@ -186,8 +193,9 @@ bool validOnDemandRequest(const OnDemandRequest &request) noexcept {
     const auto time = request.from.time_since_epoch().count();
 
     return request.port != 0 && time >= MILLISECONDS_PER_SECOND && time / MILLISECONDS_PER_SECOND <= MAXIMUM_SECONDS &&
-           !request.symbol.empty() && request.symbol.size() <= ON_DEMAND_MAXIMUM_SYMBOL &&
-           std::ranges::any_of(request.symbol, asciiLetter) && std::ranges::all_of(request.symbol, [](char16_t value) {
+           !request.symbol().empty() && request.symbol().size() <= ON_DEMAND_MAXIMUM_SYMBOL &&
+           std::ranges::any_of(request.symbol(), asciiLetter) &&
+           std::ranges::all_of(request.symbol(), [](char16_t value) {
                return asciiLetter(value) || (value >= u'0' && value <= u'9') || value == u'.';
            });
 }
@@ -202,13 +210,22 @@ std::expected<OnDemandWireRequest, Diagnostic> encodeOnDemandRequest(const OnDem
     const auto day = floor<days>(request.from);
     const year_month_day date(day);
     const hh_mm_ss time(request.from - day);
-    const auto epoch = std::to_string(request.from.time_since_epoch().count());
-    const std::u16string epochText(epoch.begin(), epoch.end());
+    constexpr auto EPOCH_TEXT_UNITS = std::numeric_limits<std::int64_t>::digits10 + 2;
+    std::array<char, EPOCH_TEXT_UNITS> epoch;
+    const auto converted =
+        std::to_chars(epoch.data(), epoch.data() + epoch.size(), request.from.time_since_epoch().count());
+
+    if (converted.ec != std::errc{})
+        return std::unexpected(LIMIT);
+
+    const auto epochSize = static_cast<std::size_t>(converted.ptr - epoch.data());
+    std::array<char16_t, EPOCH_TEXT_UNITS> epochText;
+    std::ranges::copy(std::span(epoch).first(epochSize), epochText.begin());
 
     std::array<std::byte, ON_DEMAND_MAXIMUM_SYMBOL + 5> keyBytes{};
     Writer key(keyBytes);
 
-    if (!key.text(request.symbol) || !key.character(0) || !key.character('Q'))
+    if (!key.text(request.symbol()) || !key.character(0) || !key.character('Q'))
         return std::unexpected(LIMIT);
 
     std::array<std::byte, ON_DEMAND_MAXIMUM_REQUEST> bodyBytes{};
@@ -218,7 +235,7 @@ std::expected<OnDemandWireRequest, Diagnostic> encodeOnDemandRequest(const OnDem
     if (!body.number(2) || !body.number(7) || !body.text(u"contract") || !body.text(u"") || !body.text(u"user") ||
         !body.text(u"") || !body.text(u"expiration") || !body.text(u"9223372036854775807") || !body.text(u"digest") ||
         !body.blob(SYNTHETIC_DIGEST) || !body.text(u"delay") || !body.text(u"0") || !body.text(u"time") ||
-        !body.text(epochText) || !body.text(u"keys") ||
+        !body.text(std::u16string_view(epochText.data(), epochSize)) || !body.text(u"keys") ||
         !body.blob(std::span(keyBytes).first(keyBytes.size() - key.available())))
         return std::unexpected(LIMIT);
 
@@ -354,7 +371,7 @@ std::expected<OnDemandResponse, Diagnostic> decodeOnDemandResponse(std::span<con
     Reader message(payload);
     std::int64_t version = 0;
     std::int64_t entries = 0;
-    std::u16string element;
+    std::u16string_view element;
 
     if (!message.number(version) || version != 2 || !message.number(entries) || entries != 1 || !message.text(element))
         return std::unexpected(INVALID_RESPONSE);
@@ -371,7 +388,7 @@ std::expected<OnDemandResponse, Diagnostic> decodeOnDemandResponse(std::span<con
         return std::unexpected(INVALID_RESPONSE);
 
     Reader block(payload);
-    std::u16string symbol;
+    std::u16string_view symbol;
     std::int32_t exchange = 0;
     std::int32_t type = 0;
     std::int64_t start = 0;
@@ -383,7 +400,7 @@ std::expected<OnDemandResponse, Diagnostic> decodeOnDemandResponse(std::span<con
     if (version != 0)
         return std::unexpected(UNSUPPORTED_COMPRESSION);
 
-    if (!block.text(symbol) || symbol != request.symbol || !block.character(exchange) || exchange != 0 ||
+    if (!block.text(symbol) || symbol != request.symbol() || !block.character(exchange) || exchange != 0 ||
         !block.character(type) || type != 'Q' || !block.number(start) || start <= 0 || start > MAXIMUM_SECONDS ||
         !block.number(duration) || duration <= 0 || duration > MAXIMUM_SECONDS - start)
         return std::unexpected(INVALID_RESPONSE);

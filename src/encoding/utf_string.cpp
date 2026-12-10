@@ -5,6 +5,7 @@
 
 #include "compact_limits.hpp"
 #include "qd/encoding/utf_char.hpp"
+#include "utf_string_size.hpp"
 
 #include <algorithm>
 #include <array>
@@ -163,8 +164,7 @@ PmrUtfStringResult readUtfString(std::span<const std::byte> input, UtfStringLimi
     return readText<std::pmr::u16string, PmrUtfStringResult>(input, limits, std::pmr::u16string{&resource});
 }
 
-WriteResult writeUtfString(std::optional<std::u16string_view> value, std::span<std::byte> output,
-                           UtfStringLimits limits) noexcept {
+WriteResult detail::utfStringBodySize(std::optional<std::u16string_view> value, UtfStringLimits limits) noexcept {
     std::uint64_t bodySize = 0;
 
     if (value) {
@@ -191,6 +191,20 @@ WriteResult writeUtfString(std::optional<std::u16string_view> value, std::span<s
         }
     }
 
+    if (bodySize > std::numeric_limits<std::size_t>::max())
+        return {0, Status::INSUFFICIENT_OUTPUT};
+
+    return {static_cast<std::size_t>(bodySize), Status::OK};
+}
+
+WriteResult writeUtfString(std::optional<std::u16string_view> value, std::span<std::byte> output,
+                           UtfStringLimits limits) noexcept {
+    const auto measured = detail::utfStringBodySize(value, limits);
+
+    if (measured.status != Status::OK)
+        return measured;
+
+    const auto bodySize = measured.written;
     std::array<std::byte, detail::MAX_COMPACT_LONG_BYTES> prefix{};
     const auto encoded = writeCompactLong(value ? static_cast<std::int64_t>(bodySize) : NULL_LENGTH, prefix);
 

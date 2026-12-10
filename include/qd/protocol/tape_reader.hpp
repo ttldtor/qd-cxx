@@ -8,7 +8,8 @@
 namespace org::ttldtor::qdcxx::protocol {
 namespace detail {
 class TapeEventBridge;
-}
+class SourceTapeMetadata;
+} // namespace detail
 
 /** Explicit container policy, independent of the caller's local field profile. */
 enum class TapeMode {
@@ -129,7 +130,7 @@ struct TapeFeedResult {
 
 /** Bounded single-threaded reader; active replacement is explicit-mode only, with no reset or recovery API. */
 class TapeReader {
-    enum class SchemaProvenance { READER_GENERATION, CONFIGURED };
+    enum class SchemaProvenance { READER_GENERATION, CONFIGURED, FUNDED_CONFIGURED };
     friend class detail::TapeEventBridge;
 
     TapeLimits limits_;
@@ -173,8 +174,24 @@ class TapeReader {
     void fail(TapeError error, std::string_view stage, std::size_t detail = 0) noexcept;
     /** Dispatch one complete envelope.
      * @param result Owns the frame and receives completed data.
+     * @param metadata Optional prepaid binary-source metadata; null selects the reader's local metadata storage.
      */
-    void dispatch(TapeFeedResult &result);
+    void dispatch(TapeFeedResult &result, detail::SourceTapeMetadata *metadata);
+    /** Accept input once and transfer at most one complete envelope before any payload dispatch.
+     * The fixed-schema source holds this owning result when decode admission must wait.
+     */
+    [[nodiscard]] TapeFeedResult frame(std::span<const std::byte> input, detail::SourceFrameStorage *storage = nullptr,
+                                       detail::SourceFrameResult *funded = nullptr);
+    /** Dispatch an already framed envelope once, preserving the public feed diagnostic and prefix contract. */
+    void dispatchFramed(TapeFeedResult &result, detail::SourceTapeMetadata *metadata = nullptr);
+    TapeStatus finish(bool fundedMetadata) noexcept;
+    void replaceSourceDescriptions(std::span<const std::byte> payload, detail::SourceTapeMetadata &metadata);
+    /** Per-frame decode allowances remaining after all committed file totals. */
+    [[nodiscard]] StreamDataLimits dataBudget() const;
+    /** Commit one decode's complete inspection and emitted-storage totals. */
+    void commitData(const StreamDataResult &decoded, std::size_t emitted, std::size_t values, std::size_t symbols);
+    /** Map the ordinary decoder's exact diagnostic into the current tape frame. */
+    void dataStatus(const StreamDataResult &decoded);
     /** Prepare and publish one complete discovery batch; failure retains the old snapshot.
      * @param incoming Owned parsed batch, moved only after bounded admission.
      */
@@ -187,7 +204,8 @@ class TapeReader {
     /** Create a fixed-schema reader for the collector adapter, or preserve ordinary generation provenance. */
     TapeReader(const core::LocalSchema &schema, TapeLimits limits, TapeMode mode, FieldTimePolicy fieldTimePolicy,
                TapeExternalTimePolicy externalTimePolicy, SchemaProvenance schemaProvenance,
-               std::optional<StreamDataLimits> dataPerFrame);
+               std::optional<StreamDataLimits> dataPerFrame, detail::SourceFrameStorage *storage = nullptr,
+               core::LocalSchema *preparedSchema = nullptr, detail::SourceTapeMetadata *metadata = nullptr);
 
     public:
     /** Copy a validated local schema within bounds and allocate framing storage.

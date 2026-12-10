@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 
 #include "qd/protocol/frame_reader.hpp"
+#include "source_frame_storage.hpp"
 
 #include "../encoding/compact_limits.hpp"
 #include "qd/encoding/compact.hpp"
@@ -34,11 +35,30 @@ std::size_t checkedStorageBytes(FrameLimits limits) {
 }
 } // namespace
 
-FrameReader::FrameReader(FrameLimits limits)
-    : limits_(limits), storageBytes_(checkedStorageBytes(limits)), storage_(new std::byte[storageBytes_]) {
+FrameReader::FrameReader(FrameLimits limits) : FrameReader(limits, nullptr) {
+}
+
+FrameReader::FrameReader(FrameLimits limits, detail::SourceFrameStorage *storage)
+    : limits_(limits), storageBytes_(checkedStorageBytes(limits)) {
+    if (storage) {
+        if (!storage->physical_ || storage->reader_)
+            throw std::invalid_argument("Source framing storage already has a reader");
+
+        storageBytes_ = encoding::detail::MAX_COMPACT_LONG_BYTES;
+    }
+
+    storage_ = std::make_unique_for_overwrite<std::byte[]>(storageBytes_);
+
+    if (storage)
+        storage->reader_ = this;
 }
 
 FeedResult FrameReader::feed(std::span<const std::byte> input) {
+    return feedImpl(input, nullptr, nullptr);
+}
+
+FeedResult FrameReader::feedImpl(std::span<const std::byte> input, detail::SourceFrameStorage *storage,
+                                 detail::SourceFrameResult *funded) {
     if (status_ == FrameStatus::FAILED || status_ == FrameStatus::FINISHED) {
         return {0, status_, std::nullopt};
     }
@@ -65,6 +85,21 @@ FeedResult FrameReader::feed(std::span<const std::byte> input) {
             }
         }
 
+        if (storage && prefixBytes_ != 0) {
+            try {
+                if (!storage->grow(*this, prefixBytes_ + bodyBytes_, *funded))
+                    return {accepted, FrameStatus::NEED_INPUT, std::nullopt};
+            } catch (const std::bad_alloc &) {
+                error_ = FrameError::ALLOCATION_FAILURE;
+                break;
+            }
+        }
+
+        if (prefixBytes_ != 0 && prefixBytes_ + bodyBytes_ > storageBytes_) {
+            error_ = FrameError::BODY_LIMIT;
+            break;
+        }
+
         if (prefixBytes_ != 0 && pendingBytes_ == prefixBytes_ + bodyBytes_) {
             Frame frame{FrameKind::EMPTY_HEARTBEAT, std::nullopt, {}, totalAccepted_ - pendingBytes_, totalAccepted_};
 
@@ -85,16 +120,38 @@ FeedResult FrameReader::feed(std::span<const std::byte> input) {
                 frame.kind = FrameKind::MESSAGE;
                 frame.type = static_cast<std::int32_t>(type.value);
                 const auto payload = body.subspan(type.consumed);
+
+                if (storage) {
+                    const auto admitted = storage->admit(payload.size());
+
+                    if (!admitted) {
+                        funded->pressure = admitted.error();
+
+                        return {accepted, FrameStatus::NEED_INPUT, std::nullopt};
+                    }
+
+                    funded->payload = core::detail::RecordByteReservation::adopt(storage->physical_, payload.size());
+                }
+
                 try {
                     frame.payload.assign(payload.begin(), payload.end());
                 } catch (const std::bad_alloc &) {
+                    if (funded)
+                        funded->payload = {};
+
                     error_ = FrameError::ALLOCATION_FAILURE;
                     break;
                 } catch (const std::length_error &) {
+                    if (funded)
+                        funded->payload = {};
+
                     error_ = FrameError::ALLOCATION_FAILURE;
                     break;
                 }
             }
+
+            if (storage)
+                storage->releaseBody(*this);
 
             pendingBytes_ = 0;
             prefixBytes_ = 0;

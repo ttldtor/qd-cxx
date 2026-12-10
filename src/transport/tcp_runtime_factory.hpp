@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 #pragma once
 
+#include "../protocol/source_session.hpp"
 #include "bootstrap_lease.hpp"
 
 namespace org::ttldtor::qdcxx::transport::detail {
@@ -31,6 +32,29 @@ struct TcpRuntimeFactory {
      * @return Existing owner-thread/moved rejection or accepted native cutoff.
      */
     [[nodiscard]] static std::expected<void, TcpDiagnostic> requestPause(TcpRuntime &runtime) noexcept;
+
+    /** Prepare a physical source epoch; the synchronous gate alone records actual SDK entry.
+     * @param lease Counted process state retained through retirement.
+     * @param source Prepared domains and writer; no borrowed factory pointer survives creation.
+     * @param limits Finite session settings with credential-free plain policy.
+     * @param options Explicit endpoint and native limits.
+     * @param work Actual preparation credits, without refunds.
+     * @param pressure Optional synchronous physical refusal output.
+     * @param context Caller-owned gate state, borrowed only by this synchronous call.
+     * @param tryEnter Nonthrowing gate, invoked immediately before native initialization.
+     * @return Prepared native owner or refusal preserving pre-entry attempt accounting.
+     */
+    [[nodiscard]] static std::expected<TcpRuntime, TcpDiagnostic>
+    createForSource(const BootstrapLease &lease, protocol::detail::SourceSession &source, protocol::LiveLimits limits,
+                    TcpOptions options, protocol::LiveWork &work, core::detail::RecordBlockError *pressure,
+                    void *context, bool (*tryEnter)(void *) noexcept);
+    /** Borrow the epoch's physical output floor while its runtime remains alive.
+     * @param owner Existing serialized runtime, possibly empty after a move.
+     * @return Quota until runtime retirement, or null for an empty or legacy owner.
+     */
+    [[nodiscard]] static protocol::detail::SourceOutputQuota *sourceOutput(TcpRuntime &owner) noexcept;
+    /** @return Actual source epoch's absolute mandatory INPUT floor, or zero for a legacy or empty owner. */
+    [[nodiscard]] static std::size_t sourceFixedInputBytes(const TcpRuntime &owner) noexcept;
 
     private:
     friend class transport::TcpRuntime;

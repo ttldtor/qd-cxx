@@ -117,14 +117,15 @@ struct RecoveryFacts {
 
 /** One result observation for the outstanding action. */
 enum class RecoveryCompletion {
-    NONE,              ///< No action result in this call.
-    FACTORY_ENTERED,   ///< Permission request immediately before the actual inner factory call.
-    COMPLETED,         ///< Action completed at its documented real admission/disposal point.
-    DEFERRED,          ///< Bounded action did not finish; PREPARE specifically has not entered its factory.
-    RETRYABLE_FAILURE, ///< Fully created attempt suffered a finite-retry eligible failure.
-    TERMINAL_FAILURE,  ///< Action failed without automatic retry.
-    OUTPUT_BLOCKED,    ///< Exact sole-output-slot occupancy; rearm after a real poll.
-    READINESS_BLOCKED  ///< Exact pure NOT_READY/auth gate; rearm after readinessVersion changes.
+    NONE,                 ///< No action result in this call.
+    PREPARATION_REJECTED, ///< Terminal physical/configuration rejection before actual SDK entry.
+    FACTORY_ENTERED,      ///< Permission request immediately before the actual inner factory call.
+    COMPLETED,            ///< Action completed at its documented real admission/disposal point.
+    DEFERRED,             ///< Bounded action did not finish; PREPARE specifically has not entered its factory.
+    RETRYABLE_FAILURE,    ///< Fully created attempt suffered a finite-retry eligible failure.
+    TERMINAL_FAILURE,     ///< Action failed without automatic retry.
+    OUTPUT_BLOCKED,       ///< Exact sole-output-slot occupancy; rearm after a real poll.
+    READINESS_BLOCKED     ///< Exact pure NOT_READY/auth gate; rearm after readinessVersion changes.
 };
 
 /** Bounded facts, never borrowed buffers or callbacks; default construction proves no input or disposal. */

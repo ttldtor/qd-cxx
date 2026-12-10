@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/trade_eth.hpp"
 #include "qd/events/market_event_symbols.hpp"
+#include "receiver_projection_fields.hpp"
 #include "trade_projection.hpp"
 #include <new>
 #include <stdexcept>
@@ -159,15 +160,38 @@ std::expected<TradeETH, MappingError> PreparedTradeETH::map(std::u16string_view 
                                               recordExchange_, detail::TRADE_ETH_LAYOUT);
 }
 
+template <> struct detail::ProjectionFieldAccess::Mapper<PreparedTradeETH> {
+    /** @copydetails ProjectionFieldAccess::price(const PreparedTradeETH &, std::u16string_view,
+     * BorrowedRecordValueView, std::size_t, std::int64_t)
+     * @tparam Price Select pricing or ordinary DTO construction.
+     * @return Owning DTO or exact field backing, preserving original mapper refusals.
+     */
+    template <bool Price>
+    static detail::ProjectionResult<Price, TradeETH>
+    projectView(const PreparedTradeETH &prepared, std::u16string_view symbol, BorrowedRecordValueView values,
+                std::size_t symbolUnits, std::int64_t eventTime) {
+        const auto validation = prepared.mapping_.validateView(values);
+
+        if (!validation)
+            return std::unexpected(validation.error());
+
+        return detail::projectTradeLike<TradeETH, Price>(symbol, values.values, prepared.mapping_.selections(),
+                                                         symbolUnits, eventTime, prepared.recordExchange_,
+                                                         detail::TRADE_ETH_LAYOUT);
+    }
+};
+
 std::expected<TradeETH, MappingError> PreparedTradeETH::mapView(std::u16string_view symbol,
                                                                 BorrowedRecordValueView values, std::size_t symbolUnits,
                                                                 std::int64_t eventTime) const {
-    const auto validation = mapping_.validateView(values);
+    return detail::ProjectionFieldAccess::Mapper<PreparedTradeETH>::projectView<false>(*this, symbol, std::move(values),
+                                                                                       symbolUnits, eventTime);
+}
 
-    if (!validation)
-        return std::unexpected(validation.error());
-
-    return detail::projectTradeLike<TradeETH>(symbol, values.values, mapping_.selections(), symbolUnits, eventTime,
-                                              recordExchange_, detail::TRADE_ETH_LAYOUT);
+detail::ProjectionFieldPrice detail::ProjectionFieldAccess::price(const PreparedTradeETH &prepared,
+                                                                  std::u16string_view symbol,
+                                                                  BorrowedRecordValueView values,
+                                                                  std::size_t symbolUnits, std::int64_t eventTime) {
+    return Mapper<PreparedTradeETH>::projectView<true>(prepared, symbol, std::move(values), symbolUnits, eventTime);
 }
 } // namespace org::ttldtor::qdcxx::events

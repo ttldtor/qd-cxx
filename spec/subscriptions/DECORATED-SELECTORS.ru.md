@@ -56,7 +56,7 @@ subscription->setSelectors(selectors);
 `SubscriptionSelector::qdTime()` выполняет только value conversion: преобразует удерживаемый fromTime milliseconds в production generic QD time-sequence value, сохраняя `Long.MAX_VALUE`. Он не утверждает record или TimeSeriesEvent business eligibility и не создаёт request. Проверенный raw indexed-time layout сам по себе не доказывает такую business capability. Lower-level tests явно составляют прежний raw SubscriptionRequest, а существующий HISTORY owner проверяет context/layout; это raw protocol capability, а не typed time-series activation.
 
 Source adapter не выделяет память и не удерживает текст: owning selector должен жить до синхронного копирования возвращённого request в SubscriptionState/MuxQueue. Скопированный context сохраняет provenance после уничтожения схемы. Ни value conversion, ни raw request не реализуют и не разрешают будущий typed event family.
-## Конечное хранение, прогресс и lifecycle
+## Хранение, прогресс и lifecycle в режиме ограничения по количеству
 
 Количество symbols и units каждого symbol остаются конечными; defaults и caps16 записей/128 полей не изменены. Typed producer API проверяют не более `maximumSymbolsPerSubscription` аргументов, включая дубликаты. Удерживаемые logical identities учитываются отдельно, даже при общем физическом demand. Source ID, kind и time встроены; нет копирования имени источника или отдельной framework allocation для selector. Представимость четырёх банков проверяется до bootstrap. Они покрывают retained, parsed, candidate и conversion/retirement хранение; каждый банк запрашивает не более N wrappers и N*(U+1) UTF-16 units. Это логический requested backing, без implementation capacity, allocator overhead и process RSS.
 
@@ -64,6 +64,18 @@ Source adapter не выделяет память и не удерживает �
 Worker сохраняет ограниченный logical text и явный Exact/All tag. Региональный physical backing, borrowed requests и queue-owned copies имеют отдельные прежние лимиты. Routing byte/work reservations используют реальные размеры wrappers и оплачиваются до snapshot allocation/publication. Новый конечный turn обеспечивает прогресс; исчерпанный общий turn откладывает работу без refund. Exact/one-below prepay tests сохраняют все coordinates при отказе. Source preparation и explicit raw requests используют прежние независимо конечные owners.
 
 Прежние selected-callback lifetime, listener/capture retirement, cancellation, remove/re-add и новые reconnect epochs сохраняются. Тесты различают обычный строгий `DRAINED/noGap/noExpiry`, именованные callback THROW/CLOSE local ABORT с причинной доставкой другим живым подписчикам и gap явного reconnect. Финальная native read cancellation после собственного cutoff фиксируется отдельно от здоровой pre-cutoff границы. Ошибки lifecycle/transport не игнорируются ради зелёного selector теста.
+
+## Байтовый бюджет запрошенных подписок
+
+Нативный компонент использует один бюджет `desiredSubscriptionBytes` для всех подписок Endpoint. Каждое поколение хранит селекторы в порядке первого появления, их текст UTF-16 в общем неизменяемом банке, а позиции — в индексе по идентичности. Сортировка и сопоставление наборов требуют O(N log N) сравнений идентичности, где N — суммарное число входных и удерживаемых элементов. Дубликат сохраняет первую позицию и передаёт последние атрибуты. Для временных рядов `fromTime` исключён из идентичности. Замена на эквивалентный набор сохраняет порядок и ревизию. Наблюдатель получает сначала удаления в прежнем порядке, затем добавления в новом.
+
+Операция сначала резервирует память для сортировки. Когда известны уникальные ключи и изменения, она резервирует память кандидата и уведомления одним запросом. В этот момент принятый набор и последний снимок ещё живы. Учитываются запросы на дескрипторы, текст, позиции, массивы уведомления и управляющие блоки совместного владения. Внутренний срез текста удерживает весь банк. Слабая ссылка удерживает заряд управляющего блока до освобождения памяти. Публичная копия селектора владеет независимым текстом, перемещение сохраняет гарантию `noexcept`. Служебная память аллокатора и копии приложения находятся за границей бюджета.
+
+Если обязательный пик не помещается, операция возвращает `DESIRED_SUBSCRIPTION/OVERSIZED`. Если выделению мешает внешний владелец, операция возвращает `OCCUPIED`. Когда внешний владелец препятствует даже выделению памяти для сортировки, точный размер кандидата определяется при повторной попытке. Отказ сохраняет ревизию, символы и состояние наблюдателей.
+
+Проверка маршрута Candle может выделять память до транзакции желаемого набора при разборе канонического символа. Учёт этой подготовки ещё предстоит реализовать, включая проверку переданных приложением объектов Candle.
+
+У нативных каналов доставки отдельные бюджеты `subscriptionIndexBytes`. До интеграции допуска callback и подготовки данных рабочего потока публичное создание Endpoint в байтовом режиме возвращает `UNSUPPORTED_PROFILE` на этапе `receiving-byte-pre-offer`. Публичный Feed использует прежний режим ограничения по количеству.
 
 ## Production reference и граница проверки
 

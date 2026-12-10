@@ -91,6 +91,10 @@ struct EventRegistryFailure {
     std::optional<std::size_t> registrationIndex; ///< Failing input route; absent for schema/aggregate refusal.
 };
 
+namespace detail {
+struct ByteRegistryAccess;
+}
+
 /** Immutable owning schema and validated typed routes, with no transport, callback or process-global state.
  * Copies share immutable storage and exact schema identity without allocation. Independent create calls from
  * the same validated schema preserve that origin; independently recreated equal schemas remain distinct.
@@ -98,6 +102,7 @@ struct EventRegistryFailure {
  * assignment.
  */
 class EventRegistry final {
+    friend struct detail::ByteRegistryAccess;
     struct State;
     std::shared_ptr<const State> state_;
 

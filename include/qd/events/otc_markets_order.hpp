@@ -45,6 +45,8 @@ defaultOtcMarketsOrderSchema(core::SchemaLimits limits);
 
 /** Immutable complete-field mapper for the exact OTC order family. */
 class PreparedOtcMarketsOrder {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
     std::int32_t sourceId_;
     /** @param mapping Complete independently owned selection state.

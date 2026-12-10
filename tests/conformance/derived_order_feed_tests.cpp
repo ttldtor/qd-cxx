@@ -392,7 +392,6 @@ void regional(bool explicitUnitary, bool unitaryDefault) {
 /** One regional native delegate and its derived family use distinct physical coordinates for one selector. */
 void regionalCoordinates() {
     q::api::RuntimeOptions limits;
-    limits.maximumSymbolsPerSubscription = 1;
     limits.dnsServers.push_back({{127, 0, 0, 1}});
     q::api::ApiRuntime runtime(limits);
     auto original = q::events::defaultQuoteSchema(SCHEMA);

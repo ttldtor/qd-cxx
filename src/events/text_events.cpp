@@ -1,6 +1,9 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/text_events.hpp"
+#include "market_event_symbols.hpp"
+#include "owned_event_fields.hpp"
+#include "receiver_projection_fields.hpp"
 
 #include "decimal_projection.hpp"
 
@@ -52,9 +55,9 @@ std::expected<EventMapping, MappingError> prepareMapping(const core::LocalSchema
     return EventMapping::prepare(schema, localId, requests, limits);
 }
 
-template <typename Event, typename View>
-std::expected<Event, MappingError> project(const EventMapping &mapping, std::u16string_view symbol, View values,
-                                           EventValueLimits limits, std::int64_t eventTime) {
+template <typename Event, bool Price = false, typename View>
+detail::ProjectionResult<Price, Event> project(const EventMapping &mapping, std::u16string_view symbol, View values,
+                                               EventValueLimits limits, std::int64_t eventTime) {
     const auto valid = [&] {
         if constexpr (std::is_same_v<View, RecordValueView>)
             return mapping.validate(values);
@@ -75,36 +78,41 @@ std::expected<Event, MappingError> project(const EventMapping &mapping, std::u16
         return std::unexpected(MappingError::RESOURCE_LIMIT);
     }
 
-    const auto raw = [&](std::size_t index) -> std::int32_t {
-        if (!selections[index]) {
-            return 0;
+    const auto primary = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol);
+
+    if constexpr (Price) {
+        return detail::priceFields(primary, text);
+    } else {
+        const auto raw = [&](std::size_t index) -> std::int32_t {
+            if (!selections[index]) {
+                return 0;
+            }
+
+            const auto &field = values.values[*selections[index]];
+
+            return detail::projectPhysicalInt(field.type, field.raw);
+        };
+        const auto seconds = static_cast<std::uint32_t>(raw(0));
+        const auto sequence = static_cast<std::uint32_t>(raw(1));
+
+        try {
+            Event result;
+            result.symbol = primary.materialize();
+            result.eventTime = eventTime;
+            result.timeSequence = (static_cast<std::uint64_t>(seconds) << WORD_BITS) | sequence;
+
+            if constexpr (std::is_same_v<Event, TextConfiguration>) {
+                result.version = raw(2);
+            }
+
+            result.text = detail::owned_fields::ownNullableText(text);
+
+            return result;
+        } catch (const std::bad_alloc &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
+        } catch (const std::length_error &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
         }
-
-        const auto &field = values.values[*selections[index]];
-
-        return detail::projectPhysicalInt(field.type, field.raw);
-    };
-    const auto seconds = static_cast<std::uint32_t>(raw(0));
-    const auto sequence = static_cast<std::uint32_t>(raw(1));
-    try {
-        Event result;
-        result.symbol = std::u16string(symbol);
-        result.eventTime = eventTime;
-        result.timeSequence = (static_cast<std::uint64_t>(seconds) << WORD_BITS) | sequence;
-
-        if constexpr (std::is_same_v<Event, TextConfiguration>) {
-            result.version = raw(2);
-        }
-
-        if (text) {
-            result.text.emplace(*text);
-        }
-
-        return result;
-    } catch (const std::bad_alloc &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
-    } catch (const std::length_error &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
     }
 }
 } // namespace
@@ -185,11 +193,33 @@ std::expected<TextMessage, MappingError> PreparedTextMessage::map(std::u16string
     return project<TextMessage>(mapping_, symbol, values, limits, eventTime);
 }
 
+template <> struct detail::ProjectionFieldAccess::Mapper<PreparedTextMessage> {
+    /** @copydetails ProjectionFieldAccess::price(const PreparedTextMessage &, std::u16string_view,
+     * BorrowedRecordValueView, EventValueLimits, std::int64_t)
+     * @tparam Price Select pricing or ordinary DTO construction.
+     * @return Owning DTO or exact field backing, preserving original mapper refusals.
+     */
+    template <bool Price>
+    static detail::ProjectionResult<Price, TextMessage>
+    projectView(const PreparedTextMessage &prepared, std::u16string_view symbol, BorrowedRecordValueView values,
+                EventValueLimits limits, std::int64_t eventTime) {
+        return project<TextMessage, Price>(prepared.mapping_, symbol, values, limits, eventTime);
+    }
+};
+
 std::expected<TextMessage, MappingError> PreparedTextMessage::mapView(std::u16string_view symbol,
                                                                       BorrowedRecordValueView values,
                                                                       EventValueLimits limits,
                                                                       std::int64_t eventTime) const {
-    return project<TextMessage>(mapping_, symbol, values, limits, eventTime);
+    return detail::ProjectionFieldAccess::Mapper<PreparedTextMessage>::projectView<false>(
+        *this, symbol, std::move(values), limits, eventTime);
+}
+
+detail::ProjectionFieldPrice detail::ProjectionFieldAccess::price(const PreparedTextMessage &prepared,
+                                                                  std::u16string_view symbol,
+                                                                  BorrowedRecordValueView values,
+                                                                  EventValueLimits limits, std::int64_t eventTime) {
+    return Mapper<PreparedTextMessage>::projectView<true>(prepared, symbol, std::move(values), limits, eventTime);
 }
 
 PreparedTextConfiguration::PreparedTextConfiguration(EventMapping mapping) : mapping_(std::move(mapping)) {
@@ -221,10 +251,32 @@ std::expected<TextConfiguration, MappingError> PreparedTextConfiguration::map(st
     return project<TextConfiguration>(mapping_, symbol, values, limits, eventTime);
 }
 
+template <> struct detail::ProjectionFieldAccess::Mapper<PreparedTextConfiguration> {
+    /** @copydetails ProjectionFieldAccess::price(const PreparedTextConfiguration &, std::u16string_view,
+     * BorrowedRecordValueView, EventValueLimits, std::int64_t)
+     * @tparam Price Select pricing or ordinary DTO construction.
+     * @return Owning DTO or exact field backing, preserving original mapper refusals.
+     */
+    template <bool Price>
+    static detail::ProjectionResult<Price, TextConfiguration>
+    projectView(const PreparedTextConfiguration &prepared, std::u16string_view symbol, BorrowedRecordValueView values,
+                EventValueLimits limits, std::int64_t eventTime) {
+        return project<TextConfiguration, Price>(prepared.mapping_, symbol, values, limits, eventTime);
+    }
+};
+
 std::expected<TextConfiguration, MappingError> PreparedTextConfiguration::mapView(std::u16string_view symbol,
                                                                                   BorrowedRecordValueView values,
                                                                                   EventValueLimits limits,
                                                                                   std::int64_t eventTime) const {
-    return project<TextConfiguration>(mapping_, symbol, values, limits, eventTime);
+    return detail::ProjectionFieldAccess::Mapper<PreparedTextConfiguration>::projectView<false>(
+        *this, symbol, std::move(values), limits, eventTime);
+}
+
+detail::ProjectionFieldPrice detail::ProjectionFieldAccess::price(const PreparedTextConfiguration &prepared,
+                                                                  std::u16string_view symbol,
+                                                                  BorrowedRecordValueView values,
+                                                                  EventValueLimits limits, std::int64_t eventTime) {
+    return Mapper<PreparedTextConfiguration>::projectView<true>(prepared, symbol, std::move(values), limits, eventTime);
 }
 } // namespace org::ttldtor::qdcxx::events

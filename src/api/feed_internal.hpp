@@ -10,6 +10,7 @@
 #include "endpoint_configuration.hpp"
 #include "event_selection.hpp"
 #include "on_demand_wire.hpp"
+#include "selector_storage.hpp"
 #include "time_series_query_policy.hpp"
 
 #include <array>
@@ -20,8 +21,14 @@
 #include <utility>
 #include <variant>
 
+namespace org::ttldtor::qdcxx::client {
+class SubscriptionConsumer;
+struct ReceiverProjectionWork;
+} // namespace org::ttldtor::qdcxx::client
+
 namespace org::ttldtor::qdcxx::api::detail {
 struct RuntimeControl;
+struct EndpointReceivingBytes;
 
 /** Detached count of accepted and still selected callback boxes. */
 struct ListenerLedger {
@@ -108,6 +115,10 @@ struct SubscriptionCallbackBarrier {
 
 /** Complete immutable transition backing, charged by its pending/executing notification slots. */
 struct SubscriptionChangeFrame {
+    DesiredReservation backing; ///< Released after the last vector has deallocated its elements.
+    std::size_t ownBytes = 0;   ///< Control and vector allocations, excluding shared UTF-16 banks.
+    std::shared_ptr<const SelectorTextBank> currentText;
+    std::shared_ptr<const SelectorTextBank> removedText;
     SubscriptionSnapshot snapshot;       ///< Full accepted post-change revision, never a physical application receipt.
     SubscriptionCallbackBarrier barrier; ///< Source callback must return before this frame can be selected.
     std::vector<SubscriptionSelector> added;   ///< Exact newly demanded logical identities.
@@ -200,6 +211,7 @@ struct SubscriptionPort {
     std::shared_ptr<const ListenerSnapshot> listeners; ///< Complete accepted bounded selection.
     std::shared_ptr<CallbackExecutor> eventExecutor;   ///< Null inherits endpoint policy; released outside locks.
     std::shared_ptr<CallbackSlotPool> callbackPool;    ///< Pure stable fixed identities, never native state.
+    client::detail::ReceiverGrants receivingGrants;    ///< Released at registry retirement, independently of handles.
     std::size_t callbackSlot = CallbackSlotPool::NO_SLOT;
     std::optional<std::uint64_t> callbackHistoryRevision; ///< Last custom selection's actual applied mapping cut.
     Diagnostic callbackDispatchDiagnostic;
@@ -208,10 +220,11 @@ struct SubscriptionPort {
 
     StateListeners stateListeners; ///< Opt-in advisory lifecycle observations, retired after event captures.
     std::shared_ptr<SubscriptionChangeDomain>
-        changes;                               ///< Detached local observer dispatch, independent of network state.
-    SubscriptionObservers observers;           ///< Finite accepted-symbol notifications and capture reservations.
-    std::vector<SubscriptionSelector> symbols; ///< Complete accepted typed logical desired set.
-    std::optional<std::int64_t> fromTime;      ///< Present only in SDK-owned time-series mode, protected by mutex.
+        changes;                                    ///< Detached local observer dispatch, independent of network state.
+    SubscriptionObservers observers;                ///< Finite accepted-symbol notifications and capture reservations.
+    DesiredSelectors symbols;                       ///< Complete immutable accepted order and lookup index.
+    std::shared_ptr<DesiredByteState> desiredBytes; ///< Shared endpoint grant, absent in legacy count mode.
+    std::optional<std::int64_t> fromTime;           ///< Present only in SDK-owned time-series mode, protected by mutex.
     bool timeSeries = false;        ///< Immutable mode; never inferred from a caller descriptor or raw record layout.
     bool snapshotDemand = false;    ///< Immutable private request interest, excluded from if-subscribed reads.
     std::size_t maximumSymbols;     ///< Original per-registration selector count.
@@ -221,12 +234,22 @@ struct SubscriptionPort {
     std::vector<EventType> eventTypes; ///< Immutable normalized actual validated subscription arguments.
     EventSelection eventSelection;     ///< Immutable normalized set, independent of explicit local record routes.
     std::optional<events::PreparedCandleRoutes> candleRoutes; ///< Immutable producer-side Candle validation.
+    std::shared_ptr<const events::PreparedCandleRoutes> byteCandleRoutes; ///< Alias retaining the paid byte catalog.
+
     EventDelivery
         eventDelivery; ///< Exact listener value shape, assigned together with the selection before publication.
     std::atomic<bool> closeRequested{false}; ///< Reserved monotonic control, independent of ordinary capacity.
     std::atomic<bool> retired{false};        ///< True only after callback/capture/registration retirement.
     SubscriptionState state = SubscriptionState::CONFIGURED; ///< Detached worker observation.
     Diagnostic diagnostic;                                   ///< First retained asynchronous failure.
+
+    /** Borrow immutable routes while this producer port retains their actual catalog owner. */
+    [[nodiscard]] const events::PreparedCandleRoutes *candleRouteView() const noexcept {
+        if (byteCandleRoutes)
+            return byteCandleRoutes.get();
+
+        return candleRoutes ? &*candleRoutes : nullptr;
+    }
 };
 
 /** One complete selected endpoint observation; storage is preallocated, including an executing lease. */
@@ -341,11 +364,16 @@ struct EndpointPort {
     std::thread::id owner;   ///< Creator/main await affinity remains available after runtime destruction.
     RuntimeOptions limits;   ///< Finite immutable limits and resolved DNS snapshot.
     EndpointOptions options; ///< Finite immutable endpoint policy.
+    std::shared_ptr<DesiredByteState> desiredBytes; ///< One producer-side byte domain shared by all registrations.
+    std::shared_ptr<const EndpointReceivingBytes>
+        receivingBytes;                              ///< Source and lane domains retained across reconnects.
     std::shared_ptr<CallbackExecutor> eventExecutor; ///< Explicit event-only default; null is SDK worker.
     transport::detail::CallbackRetirementFence
         callbackFence; ///< Embedded; native owner borrows, registry pins through retirement.
 
     std::optional<EndpointConfiguration> configuration; ///< Immutable data-only policy retained after retirement.
+    bool receivingPolicyApplied = false; ///< The worker successfully activated the receiving component owners.
+    bool receivingPolicyDefault = false; ///< Omission selected bytes; its network OUTPUT is attached on first intent.
     std::optional<std::chrono::milliseconds> requestedAggregationPeriod; ///< Mutable coalesced local intent only.
     std::uint64_t requestedAggregationRevision = 0; ///< Checked local request commits, independent of reconnect.
     std::optional<transport::AggregationPeriodInfo> aggregationInfo; ///< Worker-published actual source report.
@@ -383,7 +411,8 @@ struct EndpointPort {
     std::uint16_t port = 0;                                    ///< Original nonzero route port.
     bool connectRequested = false;                             ///< Published once under the endpoint mutex.
     std::atomic<std::chrono::steady_clock::duration::rep> closeDeadline{0}; ///< First admitted absolute drain deadline.
-    std::mutex credentialCloseMutex;            ///< Orders TLS Basic output adoption with the monotonic close fence.
+    bool callbackAbortCutoff = false; ///< Protected by credentialCloseMutex, ordered with typed FIFO consumption.
+    std::mutex credentialCloseMutex;  ///< Orders TLS Basic output adoption with the monotonic close fence.
     std::atomic<bool> closeRequested{false};    ///< Reserved monotonic drain admission.
     std::atomic<bool> retired{false};           ///< Native owner and all captures have retired.
     std::atomic<bool> retirementClaimed{false}; ///< One execution domain exclusively owns capture retirement.
@@ -398,6 +427,8 @@ struct EndpointPort {
 /** Shared producer dispatch gate. It owns no bootstrap, native state or joinable thread. */
 struct RuntimeControl {
     std::shared_ptr<SubscriptionChangeDomain> changes; ///< Detached synchronous observer owner, with finite work.
+    std::shared_ptr<RuntimeCallbackBytes> callbackBytes;
+    std::shared_ptr<core::detail::RecordByteState> retainedBytes;
     std::mutex callbackPolicyMutex; ///< Serializes transactional endpoint/subscription policy reservations.
     std::shared_ptr<CallbackSlotPool> callbackPool; ///< Lazy fixed pool, one allocation per opted-in runtime.
 
@@ -409,6 +440,28 @@ struct RuntimeControl {
     bool stopping = false;                                ///< Admission fence, published before joining.
     std::uint64_t wakeSequence = 0; ///< Coalesced wake hint; wrapping does not create command identities.
 };
+
+/** Publish the first drain deadline or the monotonic abort under the same fence as typed FIFO consumption. */
+void publishEndpointCutoff(const std::shared_ptr<EndpointPort> &port, bool drain) noexcept;
+/** Order the producer's close request against a prospective typed delivery. */
+void publishSubscriptionCutoff(const std::shared_ptr<SubscriptionPort> &port) noexcept;
+
+/** Create the production receiver callable, charging its actual shared control for a byte generation. */
+[[nodiscard]] std::shared_ptr<client::SubscriptionConsumer>
+makeTypedRegistrationConsumer(const std::shared_ptr<SubscriptionPort> &port, client::ReceiverProjectionWork work,
+                              core::SubscriptionFamily family, client::detail::ReceiverFixedReservation *fixed,
+                              std::shared_ptr<client::detail::ReceiverPreOffer> &preparation, std::size_t fixedBytes,
+                              const mux::QueueWork &queueQuantum);
+
+/** Typed consumer and receiver-adapter controls, excluding worker registration holders. */
+[[nodiscard]] std::size_t typedReceiverBytes(EventSelection selection, bool mixed, bool timeSeries);
+/** Minimum mandatory typed-consumer, receiver and worker-holder controls for the complete logical registration. */
+[[nodiscard]] std::size_t typedRegistrationBytes(EventSelection selection, bool mixed, bool timeSeries);
+/** Prepare the one logical typed generation, regardless of default/custom execution or lane count. */
+[[nodiscard]] client::detail::ReceiverGrants grantTypedRegistration(const RuntimeControl &control,
+                                                                    const ReceivingConsumerBytes &limits,
+                                                                    EventSelection selection, bool mixed,
+                                                                    bool timeSeries);
 
 /** Main-thread lifetime owner. The worker never owns this facade or its joinable thread. */
 struct RuntimeImpl {

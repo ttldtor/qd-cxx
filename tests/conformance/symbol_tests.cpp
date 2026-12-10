@@ -5,9 +5,12 @@
 #include "qd/encoding/symbol_reader.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
+#include <cstddef>
 #include <fstream>
 #include <limits>
+#include <memory_resource>
 #include <set>
 #include <stdexcept>
 #include <vector>
@@ -548,6 +551,80 @@ TEST_CASE("Complete payload boundaries, budgets, profiles and independent owners
         CHECK(temporary.beginMessage(0) == SymbolStatus::OK);
     }
     CHECK(owned.value->units == u"A");
+}
+
+TEST_CASE("PMR symbols charge decoded text rather than the remaining message span") {
+    using org::ttldtor::qdcxx::encoding::PmrSymbolReader;
+    using org::ttldtor::qdcxx::encoding::PmrSymbolResult;
+    constexpr std::size_t PAYLOAD_BYTES = 64 * 1024;
+    constexpr std::size_t WORKING_BYTES = 4 * 1024;
+
+    struct SymbolCase {
+        const char *name;
+        std::vector<std::byte> wire;
+        std::u16string_view expected;
+        std::int32_t cipher;
+    };
+
+    // Both raw forms require actual storage for 24 units; the Penta case preserves the oracle's ABC cipher.
+    const std::array cases{SymbolCase{"UTF bytes", bytes("fc184142434445464748494a4b4c4d4e4f505152535455565758"),
+                                      u"ABCDEFGHIJKLMNOPQRSTUVWX", 0},
+                           SymbolCase{"CESU units", bytes("fd184142434445464748494a4b4c4d4e4f505152535455565758"),
+                                      u"ABCDEFGHIJKLMNOPQRSTUVWX", 0},
+                           SymbolCase{"Penta", bytes("0443"), u"ABC", 1073742915}};
+
+    for (const auto &scenario : cases) {
+        CAPTURE(scenario.name);
+        auto payload = bytes("f905");
+        payload.insert(payload.end(), scenario.wire.begin(), scenario.wire.end());
+
+        const auto firstBytes = payload.size();
+        const auto repeats = bytes("f8ffff");
+        payload.insert(payload.end(), repeats.begin(), repeats.end());
+        // Every trailing FE is another legal empty symbol, outside the three requested reads.
+        payload.resize(PAYLOAD_BYTES, std::byte{0xfe});
+
+        alignas(std::max_align_t) std::array<std::byte, WORKING_BYTES> storage{};
+        std::pmr::monotonic_buffer_resource resource(storage.data(), storage.size(), std::pmr::null_memory_resource());
+        PmrSymbolReader reader({PAYLOAD_BYTES, PAYLOAD_BYTES, PAYLOAD_BYTES}, 0, resource);
+
+        /** Check exact decoding independently of allocator-specific string capacity.
+         * @param result Owning decoded result, retaining this bounded resource.
+         * @param consumed Exact size of this symbol and its optional flags prefix.
+         * @param flags Expected raw flags for this read.
+         * @param flagBytes Expected flags primitive byte count.
+         */
+        const auto check = [&](const PmrSymbolResult &result, std::size_t consumed, std::int32_t flags,
+                               std::size_t flagBytes) {
+            REQUIRE(result.status == SymbolStatus::OK);
+            REQUIRE(result.value);
+            CHECK(result.consumed == consumed);
+            CHECK(std::u16string_view(result.value->units) == scenario.expected);
+            CHECK(result.value->cipher == scenario.cipher);
+            CHECK(result.value->eventFlags == flags);
+            CHECK(result.value->eventFlagsBytes == flagBytes);
+            CHECK(result.value->units.get_allocator().resource() == &resource);
+        };
+
+        const auto first = reader.read(payload);
+        check(first, firstBytes, 5, 1);
+
+        const auto repeated = reader.read(std::span(payload).subspan(first.consumed));
+        check(repeated, 2, 5, 1);
+
+        const auto plain = reader.read(std::span(payload).subspan(first.consumed + repeated.consumed));
+        check(plain, 1, 0, 0);
+
+        const auto tail = reader.read(std::span(payload).subspan(first.consumed + repeated.consumed + plain.consumed));
+        REQUIRE(tail.status == SymbolStatus::OK);
+        REQUIRE(tail.value);
+        CHECK(tail.consumed == 1);
+        CHECK(tail.value->units.empty());
+        CHECK(tail.value->eventFlags == 0);
+        CHECK(tail.value->eventFlagsBytes == 0);
+        check(first, firstBytes, 5, 1);
+        check(repeated, 2, 5, 1);
+    }
 }
 
 /** Run doctest with an explicit immutable Java fixture path.

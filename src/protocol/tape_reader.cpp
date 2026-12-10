@@ -4,6 +4,7 @@
 #include "../core/schema_validation.hpp"
 #include "field_time_binding.hpp"
 #include "session_budget.hpp"
+#include "source_tape_metadata.hpp"
 #include "tape_data_limits.hpp"
 
 #include <algorithm>
@@ -41,7 +42,7 @@ struct DescriptorFailure {
  * @param value Published or candidate descriptor.
  * @return Exact logical header/text units; descriptor bounds guarantee representability.
  */
-std::size_t descriptorUnits(const TapeDescriptor &value) noexcept {
+std::size_t descriptorUnits(const auto &value) noexcept {
     std::size_t units = 1;
 
     for (const auto *text : {&value.version, &value.options, &value.time}) {
@@ -95,12 +96,12 @@ class DescriptorParser {
     }
 
     /** Scoped text ownership within the descriptor's shared metadata ledger. */
-    struct CatalogText {
-        std::optional<std::u16string> value;
+    template <class String> struct CatalogText {
+        std::optional<String> value;
         detail::SessionBudget &budget;
         std::size_t units;
 
-        CatalogText(std::optional<std::u16string> text, detail::SessionBudget &owner, std::size_t cost)
+        CatalogText(std::optional<String> text, detail::SessionBudget &owner, std::size_t cost)
             : value(std::move(text)), budget(owner), units(cost) {
         }
 
@@ -115,7 +116,7 @@ class DescriptorParser {
         }
 
         /** Transfer storage and its already admitted ownership to a candidate field. */
-        std::optional<std::u16string> take() noexcept {
+        std::optional<String> take() noexcept {
             units = 0;
 
             return std::move(value);
@@ -123,7 +124,8 @@ class DescriptorParser {
     };
 
     /** Decode with a finite preallocation reservation; no admitted work is refunded. */
-    CatalogText catalogText(detail::SessionBudget &budget) {
+    template <class String>
+    CatalogText<String> catalogText(detail::SessionBudget &budget, std::pmr::memory_resource *resource) {
         const auto prefix = encoding::readCompactLong(payload_.subspan(cursor_));
         std::size_t reservation = 0;
 
@@ -138,10 +140,10 @@ class DescriptorParser {
             reject(TapeError::RESOURCE_LIMIT);
         }
 
-        CatalogText result{std::nullopt, budget, 1 + reservation};
+        CatalogText<String> result{std::nullopt, budget, 1 + reservation};
         const auto saved = limits_.text.codeUnits;
         limits_.text.codeUnits = reservation;
-        result.value = text();
+        result.value = text<String>(resource);
         limits_.text.codeUnits = saved;
         const auto actual = result.value ? result.value->size() : 0;
         budget.release(reservation - actual);
@@ -191,12 +193,17 @@ class DescriptorParser {
     /** Read exact text while charging aggregate units.
      * @return Owned optional UTF-16; null remains distinguishable for pair validation.
      */
-    std::optional<std::u16string> text() {
+    template <class String = std::u16string> std::optional<String> text(std::pmr::memory_resource *resource = nullptr) {
         position_.consumed = cursor_;
         position_.errorOffset = cursor_;
-        auto result = encoding::readUtfString(
-            payload_.subspan(cursor_),
-            {limits_.text.bodyBytes, std::min(limits_.text.codeUnits, limits_.textUnits - units_)});
+        const encoding::UtfStringLimits limits{limits_.text.bodyBytes,
+                                               std::min(limits_.text.codeUnits, limits_.textUnits - units_)};
+        auto result = [&] {
+            if constexpr (std::is_same_v<String, std::pmr::u16string>)
+                return encoding::readUtfString(payload_.subspan(cursor_), limits, *resource);
+            else
+                return encoding::readUtfString(payload_.subspan(cursor_), limits);
+        }();
         cursor_ += result.consumed;
         position_.consumed = cursor_;
 
@@ -256,7 +263,10 @@ class DescriptorParser {
      * @param budget Shared metadata ledger, already charged for complete payload parse work.
      * @return Owned validated candidate; publication belongs to the reader.
      */
-    TapeDescriptor parseCatalog(const std::optional<TapeDescriptor> &previous, detail::SessionBudget &budget) {
+    template <class Descriptor>
+    Descriptor parseCatalog(const std::optional<Descriptor> &previous, detail::SessionBudget &budget,
+                            detail::SourceTapeMetadata *resource = nullptr) {
+        using String = typename decltype(Descriptor::version)::value_type;
         position_.stage = "descriptor";
 
         for (auto byte : MAGIC) {
@@ -271,13 +281,31 @@ class DescriptorParser {
             reject(TapeError::RESOURCE_LIMIT);
         }
 
-        TapeDescriptor candidate = previous ? *previous : TapeDescriptor{};
+        Descriptor candidate;
+
+        if (previous) {
+            if constexpr (std::is_same_v<Descriptor, TapeDescriptor>) {
+                candidate = *previous;
+            } else {
+                candidate.explicitTimeNone = previous->explicitTimeNone;
+                candidate.explicitStreamSend = previous->explicitStreamSend;
+                candidate.explicitRawSend = previous->explicitRawSend;
+                candidate.explicitTickerSend = previous->explicitTickerSend;
+                candidate.explicitHistorySend = previous->explicitHistorySend;
+
+                for (const auto field : {&Descriptor::version, &Descriptor::time, &Descriptor::options}) {
+                    if ((*previous).*field)
+                        (candidate.*field).emplace(*((*previous).*field), &resource->retained());
+                }
+            }
+        }
+
         unsigned seen = 0;
         const auto pairs = count(NumberWidth::COMPACT_LONG, properties_, limits_.properties);
 
         for (std::size_t index = 0; index < pairs; ++index) {
-            auto key = catalogText(budget);
-            auto value = catalogText(budget);
+            auto key = catalogText<String>(budget, resource);
+            auto value = catalogText<String>(budget, resource);
 
             if (!key.value || key.value->empty() || !value.value) {
                 reject(TapeError::MALFORMED);
@@ -294,7 +322,7 @@ class DescriptorParser {
             }
 
             seen |= bit;
-            std::optional<std::u16string> *target = nullptr;
+            std::optional<String> *target = nullptr;
 
             if (bit == 1U) {
                 if (*value.value != u"tape") {
@@ -322,7 +350,13 @@ class DescriptorParser {
                     budget.release(1 + (*target)->size());
                 }
 
-                *target = value.take();
+                if constexpr (std::is_same_v<Descriptor, TapeDescriptor>) {
+                    *target = value.take();
+                } else {
+                    auto text = value.take();
+                    target->reset();
+                    target->emplace(*text, &resource->retained());
+                }
             }
         }
 
@@ -335,7 +369,7 @@ class DescriptorParser {
 
         for (std::size_t index = 0; index < sends; ++index) {
             const auto id = number(NumberWidth::COMPACT_INT);
-            auto name = catalogText(budget);
+            auto name = catalogText<String>(budget, resource);
             const auto props = count(NumberWidth::COMPACT_LONG, properties_, limits_.properties);
             unsigned bit = 0;
             bool *declared = nullptr;
@@ -389,7 +423,7 @@ class DescriptorParser {
                 }
 
                 cursor_ += static_cast<std::size_t>(length);
-                auto endpointName = catalogText(budget);
+                auto endpointName = catalogText<String>(budget, resource);
                 static_cast<void>(number(NumberWidth::COMPACT_LONG));
             }
 
@@ -596,7 +630,7 @@ std::optional<std::size_t> schemaUnits(const core::LocalSchema &schema, std::siz
  * @param record Borrowed complete description.
  * @param count Overflow-safe aggregate counter.
  */
-void descriptionUnits(const WireRecordDescription &record, UnitCount &count) noexcept {
+void descriptionUnits(const auto &record, UnitCount &count) noexcept {
     count.add(1);
     count.add(record.name.size());
     count.add(record.fields.size());
@@ -611,8 +645,7 @@ void descriptionUnits(const WireRecordDescription &record, UnitCount &count) noe
  * @param maximum Finite count ceiling.
  * @return D, or no value on overflow/excess.
  */
-std::optional<std::size_t> descriptionUnits(std::span<const WireRecordDescription> descriptions,
-                                            std::size_t maximum) noexcept {
+std::optional<std::size_t> descriptionUnits(const auto &descriptions, std::size_t maximum) noexcept {
     UnitCount count(maximum);
 
     for (const auto &record : descriptions) {
@@ -628,8 +661,8 @@ std::optional<std::size_t> descriptionUnits(std::span<const WireRecordDescriptio
  * @param maximum Finite count ceiling.
  * @return C, or no value on overflow/excess.
  */
-std::optional<std::size_t> contextUnits(const core::LocalSchema &schema,
-                                        std::span<const WireRecordDescription> descriptions, std::size_t maximum,
+template <class Range = std::span<const WireRecordDescription>>
+std::optional<std::size_t> contextUnits(const core::LocalSchema &schema, const Range &descriptions, std::size_t maximum,
                                         FieldTimePolicy fieldTimePolicy = FieldTimePolicy::DISABLED) noexcept {
     UnitCount count(maximum);
 
@@ -644,7 +677,7 @@ std::optional<std::size_t> contextUnits(const core::LocalSchema &schema,
         count.add(fieldTimePolicy == FieldTimePolicy::READ ? 2 : 0);
 
         for (const auto &local : schema.records()) {
-            if (local.name == description.name) {
+            if (std::u16string_view(local.name) == std::u16string_view(description.name)) {
                 count.add(local.indexedTimeLayout ? 1 : 0);
                 break;
             }
@@ -916,17 +949,31 @@ TapeReader::TapeReader(const core::LocalSchema &schema, TapeLimits limits, TapeM
 
 TapeReader::TapeReader(const core::LocalSchema &schema, TapeLimits limits, TapeMode mode,
                        FieldTimePolicy fieldTimePolicy, TapeExternalTimePolicy externalTimePolicy,
-                       SchemaProvenance schemaProvenance, std::optional<StreamDataLimits> dataPerFrame)
+                       SchemaProvenance schemaProvenance, std::optional<StreamDataLimits> dataPerFrame,
+                       detail::SourceFrameStorage *storage, core::LocalSchema *preparedSchema,
+                       detail::SourceTapeMetadata *metadata)
     : limits_(limits), dataPerFrame_(std::move(dataPerFrame)), mode_(mode),
-      schema_(initializeSchema(schema, limits, mode, fieldTimePolicy, externalTimePolicy,
-                               schemaProvenance == SchemaProvenance::CONFIGURED)),
-      schemaProvenance_(schemaProvenance), framer_(limits.frame) {
+      schema_(preparedSchema ? std::move(*preparedSchema)
+                             : initializeSchema(schema, limits, mode, fieldTimePolicy, externalTimePolicy,
+                                                schemaProvenance == SchemaProvenance::CONFIGURED)),
+      schemaProvenance_(schemaProvenance), framer_(limits.frame, storage) {
     fieldTimePolicy_ = fieldTimePolicy;
     externalTimePolicy_ = externalTimePolicy;
 
     if (mode_ == TapeMode::BINARY_CATALOG_V1) {
         construction_ = initialSessionUnits(schema_, limits_);
         snapshotUnits_ = construction_;
+    }
+
+    if (metadata) {
+        validateTimePolicies(mode_, fieldTimePolicy_, externalTimePolicy_);
+
+        if (schema_.profile() != core::LocalProfile::BINARY_FIELDS_V1)
+            throw std::invalid_argument("catalog tape mode requires the binary field profile");
+
+        metadata->initialize(schema_);
+
+        return;
     }
 
     auto empty = StreamDataContext::createWithFieldTimePolicy(schema_, {}, limits_.context, fieldTimePolicy_);
@@ -1383,14 +1430,16 @@ void TapeReader::replaceDescriptions(std::span<const std::byte> payload) {
     budget.release(*rawUnits);
     const auto localUnits = schemaUnits(nextSchema ? *nextSchema : schema_, ceiling);
 
-    if (!localUnits || (!nextSchema && !budget.admit(*localUnits))) {
+    const bool retainedSchema = schemaProvenance_ == SchemaProvenance::FUNDED_CONFIGURED;
+
+    if (!localUnits || (!nextSchema && !retainedSchema && !budget.admit(*localUnits))) {
         fail(TapeError::RESOURCE_LIMIT, "construction");
 
         return;
     }
 
     // Collector bindings share an immutable local schema even as wire descriptions change.
-    if (!nextSchema) {
+    if (!nextSchema && !retainedSchema) {
         auto copied = schemaProvenance_ == SchemaProvenance::CONFIGURED
                           ? schema_.boundedCopy(limits_.context.schema)
                           : core::LocalSchema::create(schema_.records(), limits_.context.schema, schema_.profile());
@@ -1406,7 +1455,8 @@ void TapeReader::replaceDescriptions(std::span<const std::byte> payload) {
         nextSchema.emplace(std::move(*copied));
     }
 
-    const auto nextContextUnits = contextUnits(*nextSchema, candidate, ceiling, fieldTimePolicy_);
+    const auto &selectedSchema = nextSchema ? *nextSchema : schema_;
+    const auto nextContextUnits = contextUnits(selectedSchema, candidate, ceiling, fieldTimePolicy_);
 
     if (!nextContextUnits || !budget.admit(*nextContextUnits)) {
         fail(TapeError::RESOURCE_LIMIT, "construction");
@@ -1415,7 +1465,7 @@ void TapeReader::replaceDescriptions(std::span<const std::byte> payload) {
     }
 
     auto nextContext =
-        StreamDataContext::createWithFieldTimePolicy(*nextSchema, candidate, limits_.context, fieldTimePolicy_);
+        StreamDataContext::createWithFieldTimePolicy(selectedSchema, candidate, limits_.context, fieldTimePolicy_);
 
     if (!nextContext) {
         if (nextContext.error() == BindingError::UNSUPPORTED_PROFILE) {
@@ -1430,11 +1480,166 @@ void TapeReader::replaceDescriptions(std::span<const std::byte> payload) {
     static_assert(noexcept(schema_ = std::move(*nextSchema)));
     static_assert(noexcept(context_ = std::move(*nextContext)));
     static_assert(noexcept(descriptions_.swap(candidate)));
-    schema_ = std::move(*nextSchema);
+
+    if (nextSchema)
+        schema_ = std::move(*nextSchema);
+
     context_ = std::move(*nextContext);
     descriptions_.swap(candidate);
     snapshotUnits_ =
         *localUnits + candidateUnits + *nextContextUnits + (descriptor_ ? descriptorUnits(*descriptor_) : 0);
+}
+
+void TapeReader::replaceSourceDescriptions(std::span<const std::byte> payload, detail::SourceTapeMetadata &metadata) {
+    const auto ceiling = limits_.snapshotUnits;
+    detail::SessionBudget budget(snapshotUnits_, ceiling, construction_, limits_.constructionUnits);
+
+    if (!budget.work(payload.size())) {
+        fail(TapeError::RESOURCE_LIMIT, "construction");
+
+        return;
+    }
+
+    diagnostic_.stage = "description";
+    auto parsed = detail::parsePmrDescriptions(payload,
+                                               {limits_.frame.maximumBodyBytes,
+                                                limits_.context.descriptions,
+                                                limits_.context.bindings.fields,
+                                                limits_.context.bindings.fields,
+                                                {limits_.frame.maximumBodyBytes, limits_.context.bindings.nameUnits},
+                                                limits_.context.bindings.totalNameUnits},
+                                               metadata, &budget);
+    diagnostic_.consumed = parsed.consumed;
+    diagnostic_.errorOffset = parsed.errorOffset;
+
+    if (parsed.status != DescriptionStatus::OK) {
+        const auto error = parsed.status == DescriptionStatus::RESOURCE_LIMIT       ? TapeError::RESOURCE_LIMIT
+                           : parsed.status == DescriptionStatus::ALLOCATION_FAILURE ? TapeError::ALLOCATION_FAILURE
+                                                                                    : TapeError::MALFORMED;
+        fail(error, "description", static_cast<std::size_t>(parsed.stage));
+
+        return;
+    }
+
+    if (parsed.descriptions.empty())
+        return;
+
+    diagnostic_.stage = "construction";
+    auto rejectBinding = [&](BindingError error) {
+        if (error == BindingError::UNSUPPORTED_PROFILE)
+            diagnostic_.rejection = TapeRejection::TYPE;
+
+        fail(bindingError(error), "binding", static_cast<std::size_t>(error));
+    };
+
+    // Validate each occurrence, even if a later declaration replaces it in this same envelope.
+    for (const auto &row : parsed.descriptions) {
+        const auto count = row.fields.size() + 1 + (fieldTimePolicy_ == FieldTimePolicy::READ ? 2 : 0);
+
+        if (!budget.admit(count)) {
+            fail(TapeError::RESOURCE_LIMIT, "construction");
+
+            return;
+        }
+
+        {
+            const auto prefix = fieldTimePolicy_ == FieldTimePolicy::READ ? detail::eventTimeFieldCount(row) : 0;
+            const auto binding = detail::bindPmrRecord(row, schema_, limits_.context.bindings, prefix, metadata);
+
+            if (!binding) {
+                rejectBinding(binding.error());
+
+                return;
+            }
+        }
+        budget.release(count);
+    }
+
+    // Select only the last declaration of each ID. Preserve prior table order and append new IDs by first appearance.
+    std::pmr::vector<const detail::PmrWireRecordDescription *> selected(&metadata);
+    selected.reserve(metadata.descriptions.size());
+
+    for (const auto &row : metadata.descriptions)
+        selected.push_back(&row);
+
+    for (const auto &row : parsed.descriptions) {
+        const auto entry = std::ranges::find_if(selected, [&](const auto *old) {
+            return old->senderId == row.senderId;
+        });
+
+        if (entry != selected.end()) {
+            *entry = &row;
+        } else {
+            if (selected.size() == limits_.context.descriptions) {
+                fail(TapeError::RESOURCE_LIMIT, "construction");
+
+                return;
+            }
+
+            selected.push_back(&row);
+        }
+    }
+
+    auto &retained = metadata.retained();
+    std::pmr::vector<detail::PmrWireRecordDescription> candidate(&retained);
+    candidate.reserve(selected.size());
+
+    for (const auto *row : selected) {
+        const auto units = descriptionUnits(std::span{row, 1}, ceiling);
+
+        if (!units || !budget.admit(*units)) {
+            fail(TapeError::RESOURCE_LIMIT, "construction");
+
+            return;
+        }
+
+        auto &copy = candidate.emplace_back(row->senderId, std::pmr::u16string(row->name, &retained), retained);
+        copy.fields.reserve(row->fields.size());
+
+        for (const auto &field : row->fields)
+            copy.fields.push_back({std::pmr::u16string(field.name, &retained), field.serialTypeId});
+    }
+
+    const auto rawUnits = *descriptionUnits(parsed.descriptions, ceiling);
+    parsed.descriptions.clear();
+    budget.release(rawUnits);
+    const auto local = *schemaUnits(schema_, ceiling);
+    const auto rows = *descriptionUnits(candidate, ceiling);
+    const auto context = contextUnits(schema_, candidate, ceiling, fieldTimePolicy_);
+    const auto defaults = *contextUnits(schema_, {}, ceiling);
+
+    if (!context || !budget.admit(*context - defaults)) {
+        fail(TapeError::RESOURCE_LIMIT, "construction");
+
+        return;
+    }
+
+    std::pmr::vector<detail::PmrStreamRecordPlan> plans(&retained);
+    plans.reserve(candidate.size());
+    auto bounds = limits_.context.bindings;
+
+    for (const auto &row : candidate) {
+        auto plan = detail::preparePmrPlan(row, schema_, bounds, fieldTimePolicy_, retained);
+
+        if (!plan) {
+            rejectBinding(plan.error());
+
+            return;
+        }
+
+        bounds.fields -= row.fields.size();
+        bounds.totalNameUnits -= row.name.size();
+
+        for (const auto &field : row.fields)
+            bounds.totalNameUnits -= field.name.size();
+
+        plans.push_back(std::move(*plan));
+    }
+
+    metadata.endCandidate();
+    metadata.descriptions.swap(candidate);
+    metadata.context.plans.swap(plans);
+    snapshotUnits_ = local + rows + *context + (metadata.descriptor ? descriptorUnits(*metadata.descriptor) : 0);
 }
 
 void TapeReader::fail(TapeError error, std::string_view stage, std::size_t detail) noexcept {
@@ -1449,7 +1654,7 @@ void TapeReader::fail(TapeError error, std::string_view stage, std::size_t detai
     status_ = TapeStatus::FAILED;
 }
 
-void TapeReader::dispatch(TapeFeedResult &result) {
+void TapeReader::dispatch(TapeFeedResult &result, detail::SourceTapeMetadata *metadata) {
     const auto &frame = *result.frame;
     diagnostic_ = {};
     diagnostic_.frameStart = frame.startOffset;
@@ -1472,12 +1677,23 @@ void TapeReader::dispatch(TapeFeedResult &result) {
         DescriptorParser parser(frame.payload, limits_.descriptor, diagnostic_, mode_, fieldTimePolicy_,
                                 externalTimePolicy_);
         try {
-            auto candidate = parser.parseCatalog(descriptor_, budget);
-            const auto old = descriptor_ ? descriptorUnits(*descriptor_) : 0;
-            const auto next = descriptorUnits(candidate);
-            static_assert(std::is_nothrow_move_assignable_v<TapeDescriptor>);
-            descriptor_ = std::move(candidate);
-            snapshotUnits_ = snapshotUnits_ - old + next;
+            auto publish = [&](auto &descriptor) {
+                auto candidate = parser.parseCatalog(descriptor, budget, metadata);
+                const auto old = descriptor ? descriptorUnits(*descriptor) : 0;
+                const auto next = descriptorUnits(candidate);
+
+                if (metadata)
+                    metadata->endCandidate();
+
+                descriptor.reset();
+                descriptor.emplace(std::move(candidate));
+                snapshotUnits_ = snapshotUnits_ - old + next;
+            };
+
+            if (metadata)
+                publish(metadata->descriptor);
+            else
+                publish(descriptor_);
         } catch (const DescriptorFailure &failure) {
             fail(failure.error, "descriptor");
         }
@@ -1585,7 +1801,10 @@ void TapeReader::dispatch(TapeFeedResult &result) {
 
     if (frame.type == DESCRIBE_RECORDS) {
         if (mode_ == TapeMode::BINARY_CATALOG_V1) {
-            replaceDescriptions(frame.payload);
+            if (metadata)
+                replaceSourceDescriptions(frame.payload, *metadata);
+            else
+                replaceDescriptions(frame.payload);
 
             return;
         }
@@ -1709,6 +1928,29 @@ void TapeReader::dispatch(TapeFeedResult &result) {
         result.timing = timing_;
     }
 
+    const auto budget = dataBudget();
+    auto decoded = mode_ == TapeMode::RAW_MESSAGE_V1 ? decodeRawData(frame.payload, *context_, budget)
+                   : catalog                         ? decodeStreamDataWithEventPolicy(frame.payload, *context_, budget,
+                                                                                       DataEventPolicy::BINARY_CATALOG_V1)
+                                                     : decodeStreamData(frame.payload, *context_, budget);
+
+    std::size_t values = 0;
+    std::size_t symbolUnits = 0;
+
+    for (auto &record : decoded.records) {
+        if (record.fieldTime)
+            record.fieldTime->sourceOrdinal += static_cast<std::uint64_t>(records_);
+
+        values += record.values.size() + record.typedValues.size();
+        symbolUnits += record.symbol.units.size();
+    }
+
+    commitData(decoded, decoded.records.size(), values, symbolUnits);
+    dataStatus(decoded);
+    result.records = std::move(decoded.records);
+}
+
+StreamDataLimits TapeReader::dataBudget() const {
     auto budget = limits_.data;
     budget.processedRecords -= records_;
     budget.wireFields -= fields_;
@@ -1737,18 +1979,11 @@ void TapeReader::dispatch(TapeFeedResult &result) {
             budget.processedRecords, static_cast<std::size_t>(std::numeric_limits<std::uint64_t>::max()) - records_);
     }
 
-    auto decoded =
-        mode_ == TapeMode::RAW_MESSAGE_V1 ? decodeRawData(frame.payload, *context_, budget)
-        : mode_ == TapeMode::BINARY_CATALOG_V1
-            ? decodeStreamDataWithEventPolicy(frame.payload, *context_, budget, DataEventPolicy::BINARY_CATALOG_V1)
-            : decodeStreamData(frame.payload, *context_, budget);
+    return budget;
+}
 
-    for (auto &record : decoded.records) {
-        if (record.fieldTime) {
-            record.fieldTime->sourceOrdinal += static_cast<std::uint64_t>(records_);
-        }
-    }
-
+void TapeReader::commitData(const StreamDataResult &decoded, std::size_t emitted, std::size_t values,
+                            std::size_t symbols) {
     records_ += decoded.processedRecords;
     fields_ += decoded.wireFields;
     fieldBytes_ += decoded.fieldBytes;
@@ -1759,13 +1994,12 @@ void TapeReader::dispatch(TapeFeedResult &result) {
     ownedPayloadBytes_ += decoded.ownedPayloadBytes;
     ownedFieldTimeRecords_ += decoded.ownedFieldTimeRecords;
 
-    for (const auto &r : decoded.records) {
-        values_ += r.values.size() + r.typedValues.size();
-        symbols_ += r.symbol.units.size();
-    }
+    values_ += values;
+    symbols_ += symbols;
+    emitted_ += emitted;
+}
 
-    emitted_ += decoded.records.size();
-    result.records = std::move(decoded.records);
+void TapeReader::dataStatus(const StreamDataResult &decoded) {
     diagnostic_.consumed = decoded.consumed;
     diagnostic_.errorOffset = decoded.errorOffset;
 
@@ -1782,7 +2016,8 @@ void TapeReader::dispatch(TapeFeedResult &result) {
     }
 }
 
-TapeFeedResult TapeReader::feed(std::span<const std::byte> input) {
+TapeFeedResult TapeReader::frame(std::span<const std::byte> input, detail::SourceFrameStorage *storage,
+                                 detail::SourceFrameResult *funded) {
     TapeFeedResult result;
     result.status = status_;
 
@@ -1792,7 +2027,7 @@ TapeFeedResult TapeReader::feed(std::span<const std::byte> input) {
 
     status_ = TapeStatus::NEED_INPUT;
 
-    if (input.empty()) {
+    if (input.empty() && (!storage || framer_.pending().empty())) {
         result.status = status_;
 
         return result;
@@ -1810,14 +2045,23 @@ TapeFeedResult TapeReader::feed(std::span<const std::byte> input) {
 
     auto remaining = limits_.inputBytes - static_cast<std::size_t>(framer_.totalAccepted());
 
-    if (remaining == 0) {
+    if (remaining == 0 && (!storage || !input.empty())) {
         fail(TapeError::RESOURCE_LIMIT, "input");
         result.status = status_;
 
         return result;
     }
 
-    auto framed = framer_.feed(input.first(std::min(input.size(), remaining)));
+    const auto suffix = input.first(std::min(input.size(), remaining));
+    auto framed = [&] {
+        if (storage) {
+            *funded = storage->read(framer_, suffix);
+
+            return std::move(funded->feed);
+        }
+
+        return framer_.feed(suffix);
+    }();
     result.accepted = framed.accepted;
 
     if (framed.status == FrameStatus::FAILED) {
@@ -1830,13 +2074,6 @@ TapeFeedResult TapeReader::feed(std::span<const std::byte> input) {
         ++frames_;
         result.frame = std::move(framed.frame);
         status_ = TapeStatus::EVENT;
-        try {
-            dispatch(result);
-        } catch (const std::bad_alloc &) {
-            fail(TapeError::ALLOCATION_FAILURE, diagnostic_.stage);
-        } catch (const std::length_error &) {
-            fail(TapeError::ALLOCATION_FAILURE, diagnostic_.stage);
-        }
     }
 
     result.status = status_;
@@ -1844,7 +2081,31 @@ TapeFeedResult TapeReader::feed(std::span<const std::byte> input) {
     return result;
 }
 
+void TapeReader::dispatchFramed(TapeFeedResult &result, detail::SourceTapeMetadata *metadata) {
+    try {
+        dispatch(result, metadata);
+    } catch (const std::bad_alloc &) {
+        fail(TapeError::ALLOCATION_FAILURE, diagnostic_.stage);
+    } catch (const std::length_error &) {
+        fail(TapeError::ALLOCATION_FAILURE, diagnostic_.stage);
+    }
+    result.status = status_;
+}
+
+TapeFeedResult TapeReader::feed(std::span<const std::byte> input) {
+    auto result = frame(input);
+
+    if (result.frame)
+        dispatchFramed(result);
+
+    return result;
+}
+
 TapeStatus TapeReader::finish() noexcept {
+    return finish(false);
+}
+
+TapeStatus TapeReader::finish(bool fundedMetadata) noexcept {
     if (status_ == TapeStatus::FAILED || status_ == TapeStatus::FINISHED) {
         return status_;
     }
@@ -1854,7 +2115,7 @@ TapeStatus TapeReader::finish() noexcept {
 
     if (framer_.finish() == FrameStatus::FAILED) {
         fail(TapeError::MALFORMED, "framing", static_cast<std::size_t>(framer_.error()));
-    } else if (!descriptor_ && !(mode_ == TapeMode::BINARY_CATALOG_V1 && !descriptions_.empty())) {
+    } else if (!fundedMetadata && !descriptor_ && !(mode_ == TapeMode::BINARY_CATALOG_V1 && !descriptions_.empty())) {
         fail(TapeError::MALFORMED, "header");
     } else {
         status_ = TapeStatus::FINISHED;

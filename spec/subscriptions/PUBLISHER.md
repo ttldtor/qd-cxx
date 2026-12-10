@@ -158,7 +158,8 @@ call remain contiguous at this handoff. Validation, capacity and allocation fail
 A producer already preparing during close may safely finish its detached work, then receive `CLOSED`.
 No retained publication, schema or reservation depends on a native runtime after termination.
 
-`pendingQuotes` bounds unconsumed source rows, including the worker's detached publication. In catalog
+With omitted `resourcePolicy` or explicit `PublisherLegacyCountPolicy`, `pendingQuotes` bounds
+unconsumed source rows, including the worker's detached publication. In catalog
 and explicit byte modes, `recordLimits.pendingBytes` includes one immutable binding reservation plus
 each publication's queue node/shared control, packed descriptors, source metadata, payload, alignment
 and block control. `rowBytes` continues to bound one row's logical field descriptors, symbol and variable
@@ -166,6 +167,46 @@ payload. A budget too small for the fixed binding is rejected at endpoint creati
 cannot fit an empty input domain reports `RESOURCE_LIMIT` at `publisher-publication-capacity`;
 Temporary byte occupancy reports `publisher-pending-records`; row-quota occupancy uses `publisher-pending-quotes` for typed publication and `publisher-pending-records` for catalog publication. The legacy typed profile derives a finite byte
 capacity from its existing row count and worst single-publication layout, preserving its row capacity.
+
+### Explicit byte resource policy
+
+During qualification, select `PublisherByteResourcePolicy{sourceWorkBytes}` through the optional
+`PublisherOptions::resourcePolicy`. This selection currently supports local mixed and catalog endpoints
+with explicit `streamBytes`; remote sources and the ordinary default remain on the legacy policy.
+It replaces the shared source-row admission quota with the complete finite INPUT capacity from
+`recordLimits.pendingBytes`. The legacy 8 MiB aggregate ceiling does not apply to this selection;
+checked representation and total physical-capacity arithmetic must still fit. `rowBytes` retains its
+separate catalog-row meaning. Non-default `pendingQuotes` and `streamBatchRecords` are rejected as
+conflicting settings. The existing ordinary factories and omitted selection preserve legacy behavior;
+this is source compatibility, without a binary compatibility guarantee for the extended options type.
+
+`sourceWorkBytes` must be positive. It bounds each local STREAM source selection independently of INPUT,
+generator call size, per-peer `deliveryWindowBytes`, and QTP payload/frame limits. A complete first row
+may exceed the soft work window; remaining accepted rows continue on subsequent source turns without
+waiting for another producer call. The local STREAM collector and its Mux queue select their byte
+policies together with this publisher profile; their legacy frame and record-count quotas are disabled.
+Receiver and application-callback capacities remain separate and retain their existing policies.
+
+One detached publisher callback may span multiple wire frames. Its committed and candidate revocation
+masks cover the complete callback capacity derived from the peer record-byte budget, independently of
+wire limits. Both backings and the delivery object's shared control are reserved before peer registration
+becomes observable. The endpoint physical domain pays those allocator requests through final ownership;
+a failed registration refunds all completed requests, and a surviving weak control remains charged.
+`peerDeliveryMetadataBytes` reports this derived per-peer capacity separately from Mux batch metadata.
+Policy replacement stages into the paid candidate mask before committing any family; revoking an
+unstarted frame discards that frame, while revoking a partially written frame retires the peer.
+Committed revocations remain in effect for the same retained callback when a later policy broadens demand;
+ordinary output filtering only adds revocations. Candidate preparation alone starts from an empty mask.
+
+In this selection a request larger than the empty INPUT domain reports `RESOURCE_LIMIT` at
+`publisher-input-capacity`. Temporary occupancy reports `publisher-input-bytes`; retrying after release
+may succeed. A checked conservative fit bound can prove temporary pressure before visiting borrowed
+fields. Such a refusal may defer field diagnostics; after capacity becomes available, the next call
+validates the current caller-owned values again. No borrowed-address cache survives a call. Ambiguous
+sizes still require exact validation and measurement. Allocation failure and closed admission remain
+separate outcomes, and no failed call admits a prefix. `getResourcePolicy()` returns a detached snapshot
+of the accepted policy, its source quantum, and the complete INPUT byte capacity. Committed row counts
+remain statistics rather than an admission quota.
 
 The complete input credit remains charged across detachment and all partial worker steps. It is returned
 only after the collector consumes the entire publication or the publication is definitively discarded;

@@ -1,6 +1,9 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "../../src/core/shared_record_block.hpp"
+#include "../../src/events/candle_restore_plan.hpp"
+#include "../../src/events/owned_event_fields.hpp"
 #include "evidence_cells.hpp"
 #include "qd/events/candle_routes.hpp"
 
@@ -158,6 +161,35 @@ void checkRoute(const e::PreparedCandleRoutes &routes, std::u16string_view sourc
     CHECK(route->symbol == text);
     CHECK(route->context.valid());
 }
+
+void compareRestores(const e::PreparedCandleRoutes &routes, std::int32_t id, std::u16string_view physical) {
+    if (e::detail::owned_fields::buildProfile() == e::detail::owned_fields::Profile::UNKNOWN)
+        return;
+
+    const auto domain = std::make_shared<c::detail::RecordByteState>(1024 * 1024);
+    const auto legacy = routes.restore(id, physical);
+    const auto funded = e::detail::CandleRestore::restore(routes, id, physical, {domain, 0});
+    INFO("physical=", std::string(physical.begin(), physical.end()), " record=", id);
+    REQUIRE(static_cast<bool>(legacy) == static_cast<bool>(funded));
+
+    if (!legacy) {
+        CHECK(funded.error().error == legacy.error().error);
+        CHECK(funded.error().recordId == legacy.error().recordId);
+        CHECK(domain->used.load() == 0);
+
+        return;
+    }
+
+    CHECK(funded->getSymbol() == legacy->getSymbol());
+    CHECK(funded->getBaseSymbol() == legacy->getBaseSymbol());
+    CHECK(funded->getExchange() == legacy->getExchange());
+    CHECK(funded->getPrice() == legacy->getPrice());
+    CHECK(funded->getSession() == legacy->getSession());
+    CHECK(funded->getPeriod() == legacy->getPeriod());
+    CHECK(funded->getAlignment() == legacy->getAlignment());
+    CHECK(funded->getPriceLevel() == legacy->getPriceLevel());
+    CHECK(funded->getDataType() == legacy->getDataType());
+}
 } // namespace
 
 TEST_CASE("Candle routes and reverse symbols match both pinned Java delegate contracts") {
@@ -217,6 +249,7 @@ TEST_CASE("Candle routes and reverse symbols match both pinned Java delegate con
             REQUIRE(restored);
             REQUIRE(restored->getSymbol());
             CHECK(*restored->getSymbol() == units(row[8]));
+            compareRestores(*resolver, result->recordId, result->symbol);
             ++checked;
         }
 
@@ -397,4 +430,60 @@ TEST_CASE("Candle reverse projection rejects an expanded symbol beyond its bound
     const auto tooLong = routes->restore(0, u"IBM");
     REQUIRE_FALSE(tooLong);
     CHECK(tooLong.error().error == e::CandleRouteError::RESOURCE_LIMIT);
+}
+
+TEST_CASE("funded Candle restore preserves explicit values, normalization order and final reparse") {
+    constexpr std::array<std::u16string_view, 4> names{u"Candle", u"TradeHistory", u"Trade.5min",
+                                                       u"Candle{=m,price=bid}"};
+    constexpr std::array<std::int32_t, 4> ids{0, 1, 2, 3};
+    const auto schema = makeSchema(names);
+    auto limits = LIMITS;
+    limits.symbolUnits = 16384;
+    const auto routes = e::PreparedCandleRoutes::prepare(schema, ids, limits);
+    REQUIRE(routes);
+    const std::array inputs{u"IBM{dt=x,price=bad}",
+                            u"IBM{a=bad}",
+                            u"IBM{pl=no}",
+                            u"IBM{=m,dt=x,price=bid}",
+                            u"IBM{z=1,price=bad,price=ask}",
+                            u"IBM{=1tick,a=M,price=L,tho=no}",
+                            u"IBM{a,price=B,tho=TRUE}",
+                            u"IBM&Q{=5MINUTES,dt=,pl=0x1.00000000000008p0}",
+                            u"IBM{dt=,dt=q}",
+                            u"IBM{=1e999min}",
+                            u"IBM{=1e-999min}",
+                            u"IBM{=-0m,pl=-0}",
+                            u"IBM{pl=NaN}",
+                            u"IBM{pl=-Infinity}",
+                            u"IBM{pl=Infinity}",
+                            u"IBM{pl=-2}",
+                            u"IBM{pl=1e999}",
+                            u"IBM{pl=+0}",
+                            u"IBM{pl=-NaN}",
+                            u"IBM{price=b,z=1,price=ask}",
+                            u"IBM{{=m}",
+                            u"IBM{a=}",
+                            u"{}",
+                            u"{dt=}",
+                            u"IBM{}",
+                            u"*",
+                            u"IBM{a,=m,pl=1,}",
+                            u"IBM{=0.1p,pl=4.9e-324}"};
+
+    for (auto id : ids)
+        for (auto input : inputs) {
+            CAPTURE(id);
+            compareRestores(*routes, id, input);
+        }
+
+    const std::u16string zeros(11000, u'0');
+    compareRestores(*routes, 0, u"IBM{pl=0x1." + zeros + u"1p1}");
+    compareRestores(*routes, 0, u"IBM{=0." + zeros + u"7minutes}");
+    compareRestores(*routes, 0, u"IBM{pl=0." + zeros + u"7X}");
+    auto tight = LIMITS;
+    tight.symbolUnits = 10;
+    const auto clipped = e::PreparedCandleRoutes::prepare(schema, ids, tight);
+    REQUIRE(clipped);
+    compareRestores(*clipped, 3, u"IBM{a=X}");
+    compareRestores(*clipped, 3, u"1234567890");
 }

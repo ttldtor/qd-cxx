@@ -3,6 +3,8 @@
 #include "receiving_profile.hpp"
 #include "callback_execution.hpp"
 #include "event_registry_defaults.hpp"
+#include "receiving_byte_catalog.hpp"
+#include "receiving_byte_endpoint.hpp"
 
 #include "../events/candle_receiving_limits.hpp"
 #include "../events/derived_order_sources.hpp"
@@ -593,63 +595,16 @@ void prepareMappings(ReceivingProfile &profile, const EventRegistry &registry, s
             if (!selectsEvent(static_cast<EventSelection>(mask), static_cast<EventType>(binding.kind)))
                 continue;
 
-            const auto mapping = binding.mappingLimits;
-            const auto preparation =
-                add(add(add(mapping.fields, mapping.lookups), add(mapping.selections, mapping.keys)),
-                    add(add(mapping.typeAlternatives, mapping.nameUnits),
-                        add(mapping.totalNameUnits, mapping.comparisonWork)));
-            const auto fields = profile.schema.records()[static_cast<std::size_t>(binding.localId)].fields.size();
-            const bool profileText = binding.kind == client::PreparedEventKind::PROFILE ||
-                                     binding.kind == client::PreparedEventKind::OPTION_SALE;
-            const bool candle = binding.kind == client::PreparedEventKind::CANDLE;
-            const bool timeAndSale = binding.kind == client::PreparedEventKind::TIME_AND_SALE ||
-                                     binding.kind == client::PreparedEventKind::NUAM_TIME_AND_SALE;
-            const bool text = profileText || binding.kind == client::PreparedEventKind::TEXT_MESSAGE ||
-                              binding.kind == client::PreparedEventKind::TEXT_CONFIGURATION || timeAndSale ||
-                              isOrderSourceEvent(static_cast<EventType>(binding.kind));
-            const auto units = candle ? multiply(values.symbolUnits, events::detail::CANDLE_SYMBOL_TEXT_PASSES)
-                               : text ? values.totalUnits
-                                      : values.symbolUnits;
-            const auto strings = binding.kind == client::PreparedEventKind::NUAM_ORDER ? std::size_t{5}
-                                 : timeAndSale                                         ? std::size_t{4}
-                                 : profileText                                         ? std::size_t{3}
-                                               : (text ? std::size_t{2} : std::size_t{1});
-            const auto bytes =
-                add(add(sizeof(client::SubscriptionProjection), multiply(add(units, strings), sizeof(char16_t))),
-                    binding.kind == client::PreparedEventKind::MESSAGE ||
-                            binding.kind == client::PreparedEventKind::CONFIGURATION
-                        ? binding.attachmentBytes
-                    : candle ? events::detail::CANDLE_SYMBOL_FIXED_BYTES
-                             : 0);
             plan.bindingIndices[plan.bindingCount++] = index;
-            plan.limits.bindings = plan.bindingCount;
-            plan.limits.shapeFields = add(plan.limits.shapeFields, fields);
-            plan.limits.selections = add(plan.limits.selections, mapping.selections);
-            plan.work.preparationWork = add(plan.work.preparationWork, preparation);
+            const auto fields = profile.schema.records()[static_cast<std::size_t>(binding.localId)].fields.size();
+            ReceivingBindingWork cost{plan.limits, plan.work, plan.projectionWork};
 
-            if (candle) {
-                plan.work.preparationWork = add(plan.work.preparationWork, preparation);
-                plan.work.visits = add(plan.work.visits, mapping.lookups);
-            }
+            if (!accumulateReceivingBindingWork(cost, binding, fields, plan.bindingCount, CALLBACK_RECORDS))
+                refuse(ErrorCode::RESOURCE_LIMIT, "profile-arithmetic");
 
-            plan.work.visits = add(plan.work.visits, add(plan.bindingCount, 3));
-
-            if (binding.kind == client::PreparedEventKind::SPREAD_ORDER ||
-                binding.kind == client::PreparedEventKind::ANALYTIC_ORDER ||
-                binding.kind == client::PreparedEventKind::OTC_MARKETS_ORDER ||
-                binding.kind == client::PreparedEventKind::SERIES ||
-                binding.kind == client::PreparedEventKind::OPTION_SALE ||
-                binding.kind == client::PreparedEventKind::NUAM_ORDER) {
-                plan.work.visits = add(plan.work.visits, mapping.lookups);
-            }
-
-            constexpr std::size_t DERIVED_DELEGATES = core::MAX_DELIVERY_PROJECTIONS - 1;
-            const auto outputs = multiply(
-                CALLBACK_RECORDS, binding.projection == events::EventProjection::NATIVE ? 1 : DERIVED_DELEGATES);
-            plan.projectionWork.visits =
-                add(plan.projectionWork.visits, multiply(outputs, add(fields, add(mapping.selections, 3))));
-            plan.projectionWork.textUnits = add(plan.projectionWork.textUnits, multiply(outputs, units));
-            plan.projectionWork.bytes = add(plan.projectionWork.bytes, multiply(outputs, bytes));
+            plan.limits = cost.limits;
+            plan.work = cost.work;
+            plan.projectionWork = cost.projectionWork;
         }
 
         plan.projectionWork.visits = add(plan.projectionWork.visits, multiply(CALLBACK_RECORDS, plan.bindingCount));
@@ -657,7 +612,74 @@ void prepareMappings(ReceivingProfile &profile, const EventRegistry &registry, s
 }
 } // namespace
 
+bool accumulateReceivingBindingWork(ReceivingBindingWork &plan, const client::PreparedSubscriptionBinding &binding,
+                                    std::size_t fields, std::size_t position, std::size_t rows) {
+    ReceivingWorkArithmetic math;
+    const auto mapping = binding.mappingLimits;
+    const auto preparation =
+        math.add(math.add(math.add(mapping.fields, mapping.lookups), math.add(mapping.selections, mapping.keys)),
+                 math.add(math.add(mapping.typeAlternatives, mapping.nameUnits),
+                          math.add(mapping.totalNameUnits, mapping.comparisonWork)));
+    const auto values = binding.valueLimits;
+    const bool profileText =
+        binding.kind == client::PreparedEventKind::PROFILE || binding.kind == client::PreparedEventKind::OPTION_SALE;
+    const bool candle = binding.kind == client::PreparedEventKind::CANDLE;
+    const bool timeAndSale = binding.kind == client::PreparedEventKind::TIME_AND_SALE ||
+                             binding.kind == client::PreparedEventKind::NUAM_TIME_AND_SALE;
+    const bool text = profileText || binding.kind == client::PreparedEventKind::TEXT_MESSAGE ||
+                      binding.kind == client::PreparedEventKind::TEXT_CONFIGURATION || timeAndSale ||
+                      isOrderSourceEvent(static_cast<EventType>(binding.kind));
+    const auto units = candle ? math.multiply(values.symbolUnits, events::detail::CANDLE_SYMBOL_TEXT_PASSES)
+                       : text ? values.totalUnits
+                              : values.symbolUnits;
+    const auto strings = binding.kind == client::PreparedEventKind::NUAM_ORDER ? std::size_t{5}
+                         : timeAndSale                                         ? std::size_t{4}
+                         : profileText                                         ? std::size_t{3}
+                                       : (text ? std::size_t{2} : std::size_t{1});
+    const auto bytes = math.add(
+        math.add(sizeof(client::SubscriptionProjection), math.multiply(math.add(units, strings), sizeof(char16_t))),
+        binding.kind == client::PreparedEventKind::MESSAGE || binding.kind == client::PreparedEventKind::CONFIGURATION
+            ? binding.attachmentBytes
+        : candle ? events::detail::CANDLE_SYMBOL_FIXED_BYTES
+                 : 0);
+
+    plan.limits.bindings = math.add(plan.limits.bindings, 1);
+    plan.limits.shapeFields = math.add(plan.limits.shapeFields, fields);
+    plan.limits.selections = math.add(plan.limits.selections, mapping.selections);
+    plan.work.preparationWork = math.add(plan.work.preparationWork, preparation);
+
+    if (candle) {
+        plan.work.preparationWork = math.add(plan.work.preparationWork, preparation);
+        plan.work.visits = math.add(plan.work.visits, mapping.lookups);
+    }
+
+    plan.work.visits = math.add(plan.work.visits, math.add(position, 3));
+
+    if (binding.kind == client::PreparedEventKind::SPREAD_ORDER ||
+        binding.kind == client::PreparedEventKind::ANALYTIC_ORDER ||
+        binding.kind == client::PreparedEventKind::OTC_MARKETS_ORDER ||
+        binding.kind == client::PreparedEventKind::SERIES || binding.kind == client::PreparedEventKind::OPTION_SALE ||
+        binding.kind == client::PreparedEventKind::NUAM_ORDER) {
+        plan.work.visits = math.add(plan.work.visits, mapping.lookups);
+    }
+
+    constexpr std::size_t DERIVED_DELEGATES = core::MAX_DELIVERY_PROJECTIONS - 1;
+    const auto outputs =
+        math.multiply(rows, binding.projection == events::EventProjection::NATIVE ? 1 : DERIVED_DELEGATES);
+    plan.projectionWork.visits =
+        math.add(plan.projectionWork.visits, math.multiply(outputs, math.add(fields, math.add(mapping.selections, 3))));
+    plan.projectionWork.textUnits = math.add(plan.projectionWork.textUnits, math.multiply(outputs, units));
+    plan.projectionWork.bytes = math.add(plan.projectionWork.bytes, math.multiply(outputs, bytes));
+
+    return !math.overflow;
+}
+
 std::expected<EventRegistry, EventRegistryFailure> defaultReceivingRegistry(DeliveryContract contract) {
+    return defaultReceivingRegistry(contract, nullptr);
+}
+
+std::expected<EventRegistry, EventRegistryFailure>
+defaultReceivingRegistry(DeliveryContract contract, core::detail::RecordByteReservation *prepaid) {
     if (contract != DeliveryContract::TICKER && contract != DeliveryContract::STREAM &&
         contract != DeliveryContract::HISTORY) {
         return std::unexpected(EventRegistryFailure{EventRegistryError::INVALID_INPUT, {}});
@@ -680,9 +702,9 @@ std::expected<EventRegistry, EventRegistryFailure> defaultReceivingRegistry(Deli
                                          defaultMapping.comparisonWork;
     work.preparation = limits.registrations * preparationPerRoute;
 
-    return contract == DeliveryContract::HISTORY  ? defaultHistoryEventRegistry(limits, work)
-           : contract == DeliveryContract::TICKER ? defaultTickerEventRegistry(limits, work)
-                                                  : defaultStreamEventRegistry(limits, work);
+    return contract == DeliveryContract::HISTORY  ? defaultHistoryEventRegistry(limits, work, prepaid)
+           : contract == DeliveryContract::TICKER ? defaultTickerEventRegistry(limits, work, prepaid)
+                                                  : defaultStreamEventRegistry(limits, work, prepaid);
 }
 
 bool receivingRouteSupportsContract(const EventRegistration &route, DeliveryContract contract) noexcept {
@@ -811,6 +833,10 @@ events::CandlePhysicalRoute resolveReceivingCandle(const events::PreparedCandleR
 }
 
 ReceivingProfile::ReceivingProfile(core::LocalSchema schema, ReceivingSettings endpoint)
+    : schema(std::move(schema)), endpoint(std::move(endpoint)) {
+}
+
+ReceivingProfile::ReceivingProfile(std::shared_ptr<const core::LocalSchema> schema, ReceivingSettings endpoint)
     : schema(std::move(schema)), endpoint(std::move(endpoint)) {
 }
 
@@ -1400,11 +1426,42 @@ CombinedReceivingProfiles prepareCombinedReceivingProfiles(const RuntimeOptions 
     return {std::move(ticker), std::move(stream), std::move(history)};
 }
 
-const ReceivingEventPlan &receivingEventPlan(const ReceivingProfile &profile, EventSelection selection) {
+std::span<const client::PreparedSubscriptionBinding> ReceivingProfile::bindingView() const noexcept {
+    return byteCatalog ? std::span<const client::PreparedSubscriptionBinding>(byteCatalog->bindings) : bindings;
+}
+
+char16_t ReceivingProfile::bindingExchange(std::size_t index) const noexcept {
+    return byteCatalog ? byteCatalog->metadata[index].exchange : bindingExchanges[index];
+}
+
+std::optional<std::int32_t> ReceivingProfile::bindingSource(std::size_t index) const noexcept {
+    return byteCatalog ? byteCatalog->metadata[index].source : bindingSources[index];
+}
+
+HistoryRangeEncoding ReceivingProfile::bindingTimeEncoding(std::size_t index) const noexcept {
+    return byteCatalog ? byteCatalog->metadata[index].time : bindingTimeEncodings[index];
+}
+
+const events::PreparedCandleRoutes *ReceivingProfile::candleRouteView() const noexcept {
+    const auto &routes = byteCatalog ? byteCatalog->candle : candleRoutes;
+
+    return routes ? &*routes : nullptr;
+}
+
+ReceivingPlanView receivingEventPlan(const ReceivingProfile &profile, EventSelection selection) {
     const auto mask = static_cast<std::size_t>(selection);
 
     if (!mask || (mask & ~static_cast<std::size_t>(EventSelection::ALL))) {
         refuse(ErrorCode::UNSUPPORTED_PROFILE, "subscription-event-type");
+    }
+
+    if (profile.byteCatalog) {
+        auto selected = selectReceivingBytePlan(profile.byteCatalog, selection);
+
+        if (!selected)
+            refuse(ErrorCode::UNSUPPORTED_PROFILE, "subscription-event-type");
+
+        return ReceivingPlanView(*selected);
     }
 
     std::size_t denseMask = 0;
@@ -1423,24 +1480,30 @@ const ReceivingEventPlan &receivingEventPlan(const ReceivingProfile &profile, Ev
     return profile.eventPlans[denseMask];
 }
 
-bool copyReceivingBindings(const ReceivingProfile &profile, const ReceivingEventPlan &plan,
+bool copyReceivingBindings(const ReceivingProfile &profile, const ReceivingPlanView &plan,
                            std::span<client::PreparedSubscriptionBinding> output, client::ReceiverWork &work) noexcept {
-    const auto visits = plan.bindingCount <= MAXIMUM_RECEIVING_BINDINGS ? 2 * plan.bindingCount : 0;
+    constexpr auto perBinding = 3 * sizeof(client::PreparedSubscriptionBinding);
 
-    if (output.size() != MAXIMUM_RECEIVING_BINDINGS || plan.bindingCount > MAXIMUM_RECEIVING_BINDINGS ||
-        work.visits < visits || work.preparationWork < RECEIVING_BINDING_COPY_WORK)
+    if (plan.bindingCount > std::numeric_limits<std::size_t>::max() / perBinding)
+        return false;
+
+    const auto visits = 2 * plan.bindingCount;
+    const auto bytes = profile.byteCatalog ? perBinding * plan.bindingCount : RECEIVING_BINDING_COPY_WORK;
+
+    if ((!profile.byteCatalog && output.size() != MAXIMUM_RECEIVING_BINDINGS) || output.size() < plan.bindingCount ||
+        work.visits < visits || work.preparationWork < bytes)
         return false;
 
     for (std::size_t index = 0; index < plan.bindingCount; ++index) {
-        if (plan.bindingIndices[index] >= profile.bindings.size())
+        if (plan.bindingIndex(index) >= profile.bindingView().size())
             return false;
     }
 
     work.visits -= visits;
-    work.preparationWork -= RECEIVING_BINDING_COPY_WORK;
+    work.preparationWork -= bytes;
 
     for (std::size_t index = 0; index < plan.bindingCount; ++index)
-        output[index] = profile.bindings[plan.bindingIndices[index]];
+        output[index] = profile.bindingView()[plan.bindingIndex(index)];
 
     return true;
 }
@@ -1507,12 +1570,11 @@ void validateReceivingSymbol(const EventRegistry *registry, EventSelection selec
     }
 }
 
-void prepareReceivingSymbols(const ReceivingProfile &profile, const ReceivingEventPlan &plan,
+void prepareReceivingSymbols(const ReceivingProfile &profile, const ReceivingPlanView &plan,
                              std::span<ReceivingSymbol> symbols) {
     const auto candleSelected =
-        profile.candleRoutes &&
-        std::ranges::any_of(std::span(plan.bindingIndices).first(plan.bindingCount), [&](std::size_t index) {
-            return profile.bindings[index].kind == client::PreparedEventKind::CANDLE;
+        profile.candleRouteView() && std::ranges::any_of(plan.indices(), [&](std::size_t index) {
+            return profile.bindingView()[index].kind == client::PreparedEventKind::CANDLE;
         });
 
     for (auto &symbol : symbols) {
@@ -1527,17 +1589,17 @@ void prepareReceivingSymbols(const ReceivingProfile &profile, const ReceivingEve
         }
 
         if (candleSelected && symbol.sourceId.value_or(0) <= 0)
-            symbol.candle = resolveReceivingCandle(*profile.candleRoutes, symbol.logical);
+            symbol.candle = resolveReceivingCandle(*profile.candleRouteView(), symbol.logical);
 
         symbol.exchange = events::market_symbols::getExchangeCode(symbol.logical);
 
         for (std::size_t offset = 0; offset < plan.bindingCount; ++offset) {
-            const auto index = plan.bindingIndices[offset];
-            const auto exchange = profile.bindingExchanges[index];
+            const auto index = plan.bindingIndex(offset);
+            const auto exchange = profile.bindingExchange(index);
 
             if (exchange && exchange == symbol.exchange &&
-                profile.bindings[index].projection == events::EventProjection::NATIVE) {
-                const auto kind = static_cast<std::size_t>(profile.bindings[index].kind);
+                profile.bindingView()[index].projection == events::EventProjection::NATIVE) {
+                const auto kind = static_cast<std::size_t>(profile.bindingView()[index].kind);
                 symbol.regional[kind] = true;
             }
         }
@@ -1556,9 +1618,14 @@ void prepareReceivingSymbols(const ReceivingProfile &profile, const ReceivingEve
 
 core::DeliveryProjectionMask receivingProjectionMask(const ReceivingProfile &profile, std::size_t bindingIndex,
                                                      const ReceivingSymbol &symbol) noexcept {
-    const auto &binding = profile.bindings[bindingIndex];
-    const auto exchange = profile.bindingExchanges[bindingIndex];
+    return receivingBindingProjectionMask(profile.bindingView()[bindingIndex], profile.bindingExchange(bindingIndex),
+                                          profile.bindingSource(bindingIndex), profile.unitaryOrderSources, symbol);
+}
 
+core::DeliveryProjectionMask receivingBindingProjectionMask(const client::PreparedSubscriptionBinding &binding,
+                                                            char16_t exchange, std::optional<std::int32_t> source,
+                                                            bool unitaryOrderSources,
+                                                            const ReceivingSymbol &symbol) noexcept {
     if (binding.kind == client::PreparedEventKind::CANDLE) {
         return symbol.candle && symbol.candle->recordId == binding.localId &&
                        (!symbol.sourceId || *symbol.sourceId <= 0)
@@ -1573,8 +1640,7 @@ core::DeliveryProjectionMask receivingProjectionMask(const ReceivingProfile &pro
 
         // The SDK default matches the production non-unitary configuration: both separate sides.
         if (!symbol.sourceId || *symbol.sourceId < 0) {
-            return profile.unitaryOrderSources ? events::detail::DERIVED_UNITARY_PAIR
-                                               : events::detail::DERIVED_SEPARATE_PAIR;
+            return unitaryOrderSources ? events::detail::DERIVED_UNITARY_PAIR : events::detail::DERIVED_SEPARATE_PAIR;
         }
 
         if (*symbol.sourceId == sources.bid) {
@@ -1593,8 +1659,6 @@ core::DeliveryProjectionMask receivingProjectionMask(const ReceivingProfile &pro
     }
 
     if (usesOrderSource(static_cast<EventType>(binding.kind))) {
-        const auto source = profile.bindingSources[bindingIndex];
-
         return source && (!symbol.sourceId || *symbol.sourceId < 0 || *symbol.sourceId == *source)
                    ? core::NATIVE_DELIVERY_PROJECTION
                    : 0;
@@ -1624,11 +1688,11 @@ bool receivingSymbolMatches(const ReceivingProfile &profile, std::size_t binding
 
 const std::u16string &receivingPhysicalSymbol(const ReceivingProfile &profile, std::size_t bindingIndex,
                                               const ReceivingSymbol &symbol) noexcept {
-    if (profile.bindings[bindingIndex].kind == client::PreparedEventKind::CANDLE && symbol.candle)
+    if (profile.bindingView()[bindingIndex].kind == client::PreparedEventKind::CANDLE && symbol.candle)
         return symbol.candle->symbol;
 
-    return profile.bindingExchanges[bindingIndex] &&
-                   profile.bindings[bindingIndex].projection == events::EventProjection::NATIVE
+    return profile.bindingExchange(bindingIndex) &&
+                   profile.bindingView()[bindingIndex].projection == events::EventProjection::NATIVE
                ? symbol.physical
                : symbol.logical;
 }
@@ -1671,6 +1735,30 @@ void appendReceivingDesiredRequest(std::vector<core::SubscriptionRequest> &reque
 
 std::expected<mux::MuxQueue, mux::QueueFailure> createReceivingQueue(const ReceivingProfile &profile,
                                                                      mux::QueueWork &work) {
+    if (profile.byteCatalog) {
+        const auto family = profile.byteCatalog->family;
+        const auto index = family == DeliveryContract::TICKER ? 0 : family == DeliveryContract::STREAM ? 1 : 2;
+        const auto &lane = *profile.byteOwner->lanes[index];
+        const collectors::detail::NativeFamilyCatalog catalog{receivingSchemaOrigin(profile.byteCatalog->source),
+                                                              profile.byteOwner->profile->inputBudget().state()};
+        const auto &policy = profile.byteOwner->policy;
+        const mux::QueueByteResourcePolicy quanta{policy.work.routeBytes, policy.work.cleanupBytes};
+        using Access = mux::detail::QueueReplaceAccess;
+
+        if (family == DeliveryContract::TICKER)
+            return Access::createTickerBytes(
+                catalog, lane, {false, 100, profile.recoveryOptions.selectors, profile.byteCatalog->versions}, quanta,
+                work);
+
+        if (family == DeliveryContract::HISTORY)
+            return Access::createHistoryBytes(
+                catalog, lane,
+                {false, 100, 10000, profile.recoveryOptions.selectors, profile.byteCatalog->snapshotRetransmit}, quanta,
+                work);
+
+        return Access::createStreamBytes(catalog, lane, profile.recoveryOptions.selectors, quanta, work);
+    }
+
     if (profile.family == core::SubscriptionFamily::TICKER) {
         return mux::MuxQueue::createTicker(profile.schema, profile.interests, profile.tickerLimits,
                                            {false, 100, profile.recoveryOptions.selectors,

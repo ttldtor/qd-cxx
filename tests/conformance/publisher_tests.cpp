@@ -1168,6 +1168,76 @@ TEST_CASE("typed publisher admits more than eight STREAM occurrences under byte 
     CHECK((*endpoint)->getDiagnostic().code == q::api::ErrorCode::NONE);
 }
 
+TEST_CASE("explicit byte policy delivers 1025 typed STREAM rows with an independent source quantum") {
+    auto bootstrap = q::transport::RuntimeBootstrap::create();
+    REQUIRE(bootstrap);
+    q::api::PublisherOptions serverOptions;
+    serverOptions.mixed = true;
+    serverOptions.streamBytes.emplace(512, 4096);
+    serverOptions.recordLimits.pendingBytes = 2 * 1024 * 1024;
+    serverOptions.resourcePolicy = q::api::PublisherByteResourcePolicy{512};
+    auto server = q::api::PublisherEndpoint::create(*bootstrap, serverOptions);
+    requireServer(server);
+    q::api::ApiRuntime runtime(*bootstrap);
+    q::api::EndpointOptions options;
+    options.contract = q::api::DeliveryContract::MIXED;
+    options.maximumAttempts = 1;
+    auto endpoint = runtime.createEndpoint(options);
+    auto subscription = endpoint->getFeed()->createSubscription({q::api::EventType::TIME_AND_SALE});
+
+    struct Observations {
+        std::mutex mutex;
+        std::condition_variable ready;
+        std::vector<q::events::TimeAndSale> rows;
+    };
+
+    auto observations = std::make_shared<Observations>();
+    subscription->addEventListener([observations](std::span<const q::api::RegisteredEvent> batch) {
+        const std::lock_guard lock(observations->mutex);
+
+        for (const auto &event : batch) {
+            if (const auto *sale = std::get_if<q::events::TimeAndSale>(&event))
+                observations->rows.push_back(*sale);
+        }
+
+        observations->ready.notify_all();
+    });
+    subscription->addSymbols("IBM");
+    endpoint->connect("127.0.0.1:" + std::to_string((*server)->port()));
+    REQUIRE(
+        (*server)->awaitDemand(q::core::SubscriptionFamily::STREAM, u"TimeAndSale", u"IBM", true, Clock::now() + 5s));
+    constexpr std::size_t ROWS = 1025;
+    std::vector<q::events::TimeAndSale> sales(ROWS);
+
+    for (std::size_t row = 0; row < ROWS; ++row) {
+        sales[row].symbol = u"IBM";
+        sales[row].index = (std::int64_t{7} << 32) + static_cast<std::int64_t>(row);
+        sales[row].price.raw = static_cast<std::int32_t>(row);
+    }
+
+    REQUIRE((*server)->getPublisher().publish(std::span(sales)));
+
+    {
+        std::unique_lock lock(observations->mutex);
+        REQUIRE(observations->ready.wait_for(lock, 5s, [&] {
+            return observations->rows.size() >= ROWS;
+        }));
+        REQUIRE(observations->rows.size() == ROWS);
+
+        for (std::size_t row = 0; row < ROWS; ++row) {
+            CHECK(observations->rows[row].symbol == u"IBM");
+            CHECK(observations->rows[row].index == sales[row].index);
+            CHECK(observations->rows[row].price.raw == sales[row].price.raw);
+        }
+    }
+
+    (void)endpoint->closeAndAwaitTermination();
+    (*server)->closeAndAwaitTermination();
+    CHECK((*server)->getStatistics().families[1].sentFrames.value > 1);
+    CHECK((*server)->getStatistics().pendingPublications == 0);
+    CHECK((*server)->getDiagnostic().code == q::api::ErrorCode::NONE);
+}
+
 TEST_CASE("mixed publisher preserves STREAM occurrences and indexed HISTORY on one connection") {
     auto bootstrap = q::transport::RuntimeBootstrap::create();
     REQUIRE(bootstrap);

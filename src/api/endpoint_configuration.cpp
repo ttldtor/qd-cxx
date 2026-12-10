@@ -68,6 +68,58 @@ using Selection = std::array<Selected, KEYS.size()>;
     throw Error({code, stage});
 }
 
+void validateReceivingLane(const std::optional<ReceivingLaneBytes> &lane, bool selected, std::string_view stage) {
+    if (lane.has_value() != selected)
+        reject(ErrorCode::INVALID_ARGUMENT, stage);
+
+    if (lane && (!lane->subscriptionIndexBytes || !lane->collectorPayloadBytes ||
+                 lane->collectorPayloadBytes >= lane->collectorResidentBytes || !lane->queueResidentBytes))
+        reject(ErrorCode::INVALID_ARGUMENT, stage);
+}
+
+void validateReceivingPolicy(const EndpointOptions &options) {
+    if (options.receivingResourcePolicy &&
+        std::holds_alternative<ReceivingLegacyCountPolicy>(*options.receivingResourcePolicy))
+        return;
+
+    if (options.batchRecords != EndpointOptions::MAXIMUM_BATCH_RECORDS)
+        reject(ErrorCode::INVALID_ARGUMENT, "receiving-byte-batch-records-conflict");
+
+    if (options.pendingRecords != EndpointOptions::MAXIMUM_PENDING_RECORDS)
+        reject(ErrorCode::INVALID_ARGUMENT, "receiving-byte-pending-records-conflict");
+
+    if (!options.receivingResourcePolicy)
+        return;
+
+    const auto *policy = std::get_if<ReceivingByteResourcePolicy>(&*options.receivingResourcePolicy);
+
+    if (!policy->decodedFrameBytes || policy->decodedFrameBytes > policy->inputBytes)
+        reject(ErrorCode::INVALID_ARGUMENT, "receiving-byte-input");
+
+    if (!policy->desiredSubscriptionBytes)
+        reject(ErrorCode::INVALID_ARGUMENT, "receiving-byte-desired-subscription");
+
+    const auto &consumer = policy->consumer;
+
+    if (!consumer.metadataBytes || !consumer.recordBytes || !consumer.batchBytes || !consumer.callbackBytes)
+        reject(ErrorCode::INVALID_ARGUMENT, "receiving-byte-consumer");
+
+    if (!policy->work.routeBytes || !policy->work.deliveryBytes || !policy->work.cleanupBytes)
+        reject(ErrorCode::INVALID_ARGUMENT, "receiving-byte-work");
+
+    if (policy->output && (!policy->output->frameBytes || policy->output->frameBytes > INT_MAX ||
+                           policy->output->frameBytes > policy->output->residentBytes))
+        reject(ErrorCode::INVALID_ARGUMENT, "receiving-byte-output");
+
+    const bool mixed = options.contract == DeliveryContract::MIXED;
+    validateReceivingLane(policy->ticker, mixed || options.contract == DeliveryContract::TICKER,
+                          "receiving-byte-ticker");
+    validateReceivingLane(policy->stream, mixed || options.contract == DeliveryContract::STREAM,
+                          "receiving-byte-stream");
+    validateReceivingLane(policy->history, mixed || options.contract == DeliveryContract::HISTORY,
+                          "receiving-byte-history");
+}
+
 /** @param value Explicit byte sequence. @return True for printable ASCII, including spaces. */
 bool printable(std::string_view value) {
     return std::ranges::all_of(value, [](unsigned char c) {
@@ -303,6 +355,8 @@ void validateEndpointTls(const std::optional<VerifiedTlsOptions> &tls) {
 }
 
 void validateEndpointOptions(const EndpointOptions &options) {
+    validateReceivingPolicy(options);
+
     if (options.aggregationPeriod.count() < 0 || options.aggregationPeriod > MAXIMUM_LOCAL_AGGREGATION_PERIOD)
         reject(ErrorCode::INVALID_ARGUMENT, "endpoint-local-aggregation-period");
 
@@ -323,6 +377,12 @@ void validateEndpointOptions(const EndpointOptions &options) {
     const auto durationValid = [](std::chrono::milliseconds value) {
         return value.count() > 0 && value.count() <= INT_MAX;
     };
+    const auto bytePolicy = !options.receivingResourcePolicy ||
+                            std::holds_alternative<ReceivingByteResourcePolicy>(*options.receivingResourcePolicy);
+    const auto receiveBytes = options.maximumReceiveMessageBytes;
+    const auto receiveBodyValid = bytePolicy ? receiveBytes != 0 && receiveBytes <= INT_MAX
+                                             : receiveBytes >= EndpointOptions::DEFAULT_RECEIVE_MESSAGE_BYTES &&
+                                                   receiveBytes <= EndpointOptions::MAXIMUM_RECEIVE_MESSAGE_BYTES;
 
     if ((options.contract != DeliveryContract::TICKER && options.contract != DeliveryContract::STREAM &&
          options.contract != DeliveryContract::HISTORY && options.contract != DeliveryContract::MIXED) ||
@@ -332,9 +392,7 @@ void validateEndpointOptions(const EndpointOptions &options) {
         (options.maximumAttempts > 1 && !durationValid(options.retryDelay)) || options.batchRecords == 0 ||
         options.batchRecords > EndpointOptions::MAXIMUM_BATCH_RECORDS || options.pendingRecords == 0 ||
         options.pendingRecords > EndpointOptions::MAXIMUM_PENDING_RECORDS ||
-        options.batchRecords > options.pendingRecords ||
-        options.maximumReceiveMessageBytes < EndpointOptions::DEFAULT_RECEIVE_MESSAGE_BYTES ||
-        options.maximumReceiveMessageBytes > EndpointOptions::MAXIMUM_RECEIVE_MESSAGE_BYTES) {
+        options.batchRecords > options.pendingRecords || !receiveBodyValid) {
         reject(ErrorCode::INVALID_ARGUMENT, "endpoint-options");
     }
 }
@@ -500,6 +558,7 @@ EndpointConfiguration EndpointConfiguration::create(const EndpointOptions &fallb
 
         auto effective = values(options, name);
         EndpointConfigurationSnapshot snapshot;
+        snapshot.requestedReceivingResourcePolicy = options.receivingResourcePolicy;
         snapshot.properties.reserve(ADDRESS);
 
         for (std::size_t key = 0; key < ADDRESS; ++key)

@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: BSL-1.0
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "../../src/api/publication_queue.hpp"
+#include "../../src/api/publisher_delivery.hpp"
 #include "qd/api/publisher.hpp"
+#include "qd/events/event_flags.hpp"
 #include "qd/transport/tcp_runtime.hpp"
 
 #include <array>
@@ -119,6 +121,13 @@ TEST_CASE("publication preparation fails atomically at every data allocation and
     options.mixed = true;
     options.streamBatchRecords = 8;
     options.pendingQuotes = 64;
+    SUBCASE("legacy admission") {
+    }
+    SUBCASE("explicit byte admission") {
+        options.streamBatchRecords = q::api::PublisherOptions::DEFAULT_STREAM_BATCH_RECORDS;
+        options.streamBytes.emplace(128, 1024);
+        options.resourcePolicy = q::api::PublisherByteResourcePolicy{512};
+    }
     auto endpoint = q::api::PublisherEndpoint::create(*runtime, options);
     REQUIRE(endpoint);
     const auto publisher = (*endpoint)->getPublisher();
@@ -154,6 +163,12 @@ TEST_CASE("close completes while a producer prepares and rejects its later commi
     REQUIRE(runtime);
     q::api::PublisherOptions options;
     options.mixed = true;
+    SUBCASE("legacy admission") {
+    }
+    SUBCASE("explicit byte admission") {
+        options.streamBytes.emplace(128, 1024);
+        options.resourcePolicy = q::api::PublisherByteResourcePolicy{512};
+    }
     auto endpoint = q::api::PublisherEndpoint::create(*runtime, options);
     REQUIRE(endpoint);
     auto publisher = (*endpoint)->getPublisher();
@@ -215,16 +230,23 @@ TEST_CASE("whole INPUT credit survives FIFO detachment and physical aliases surv
     const auto nodeBytes =
         d::recordControlBytes<p::Publication>(d::RecordByteReservation{}, d::RecordByteReservation{},
                                               std::shared_ptr<const d::BoundRecordBatch>{}, std::size_t{});
-    auto node = std::allocate_shared<p::Publication>(d::RecordBlockAllocator<p::Publication>{physical.state()},
-                                                     d::RecordByteReservation(input.state(), bytes + nodeBytes),
-                                                     d::RecordByteReservation(count.state(), rows.size()),
-                                                     std::move(*block), std::size_t{1});
+    bool byteResources = false;
+    SUBCASE("legacy row admission") {
+    }
+    SUBCASE("byte admission has no row credit") {
+        byteResources = true;
+    }
+    auto node = std::allocate_shared<p::Publication>(
+        d::RecordBlockAllocator<p::Publication>{physical.state()},
+        d::RecordByteReservation(input.state(), bytes + nodeBytes),
+        byteResources ? d::RecordByteReservation{} : d::RecordByteReservation(count.state(), rows.size()),
+        std::move(*block), std::size_t{1});
     p::PublicationQueue queue;
     queue.commit(std::move(node));
     auto detached = queue.detach();
     CHECK_FALSE(queue.ready());
     CHECK(input.usedBytes() == bytes + nodeBytes);
-    CHECK(count.usedBytes() == rows.size());
+    CHECK(count.usedBytes() == (byteResources ? 0 : rows.size()));
     auto retained = d::SharedRecordPayload::row(detached->block, 0);
     CHECK(retained->fields()[0].raw == -42);
     p::PublicationCursor cursor;
@@ -233,7 +255,7 @@ TEST_CASE("whole INPUT credit survives FIFO detachment and physical aliases surv
     CHECK(input.usedBytes() == bytes + nodeBytes);
     cursor.collected();
     CHECK(input.usedBytes() == bytes + nodeBytes);
-    CHECK(count.usedBytes() == rows.size());
+    CHECK(count.usedBytes() == (byteResources ? 0 : rows.size()));
     cursor.staged(1);
     CHECK(input.usedBytes() == bytes + nodeBytes);
     cursor.collected();
@@ -340,6 +362,285 @@ TEST_CASE("atomic INPUT reservation distinguishes occupied capacity from a perma
         std::this_thread::yield();
     }
 
+    (*endpoint)->closeAndAwaitTermination();
+    CHECK((*endpoint)->getStatistics().pendingPublications == 0);
+}
+
+TEST_CASE("publisher resource selection preserves legacy defaults and validates explicit byte settings") {
+    auto runtime = q::transport::RuntimeBootstrap::create();
+    REQUIRE(runtime);
+    q::api::PublisherOptions options;
+    options.mixed = true;
+    options.streamBytes.emplace(128, 1024);
+
+    SUBCASE("omitted and explicit legacy preserve the count profile") {
+        for (const bool explicitSelection : {false, true}) {
+            if (explicitSelection)
+                options.resourcePolicy = q::api::PublisherLegacyCountPolicy{};
+
+            options.pendingQuotes = 2;
+            auto endpoint = q::api::PublisherEndpoint::create(*runtime, options);
+            REQUIRE(endpoint);
+            const auto effective = (*endpoint)->getResourcePolicy();
+            CHECK(std::holds_alternative<q::api::PublisherLegacyCountPolicy>(effective.selection));
+            CHECK(effective.inputByteCapacity == options.recordLimits.pendingBytes);
+            (*endpoint)->closeAndAwaitTermination();
+        }
+    }
+
+    SUBCASE("byte capacity has no legacy aggregate ceiling and the effective snapshot is detached") {
+        options.resourcePolicy = q::api::PublisherByteResourcePolicy{512};
+        options.recordLimits.pendingBytes = q::api::PublisherRecordLimits::MAX_PENDING_BYTES + 1;
+        auto endpoint = q::api::PublisherEndpoint::create(*runtime, options);
+        REQUIRE(endpoint);
+        const auto effective = (*endpoint)->getResourcePolicy();
+        REQUIRE(std::holds_alternative<q::api::PublisherByteResourcePolicy>(effective.selection));
+        CHECK(std::get<q::api::PublisherByteResourcePolicy>(effective.selection).sourceWorkBytes == 512);
+        CHECK(effective.inputByteCapacity == options.recordLimits.pendingBytes);
+        (*endpoint)->closeAndAwaitTermination();
+        endpoint->reset();
+        CHECK(std::get<q::api::PublisherByteResourcePolicy>(effective.selection).sourceWorkBytes == 512);
+    }
+
+    SUBCASE("invalid byte selections are rejected rather than silently ignored") {
+        options.resourcePolicy = q::api::PublisherByteResourcePolicy{512};
+        std::string_view expectedStage;
+
+        SUBCASE("zero work") {
+            options.resourcePolicy = q::api::PublisherByteResourcePolicy{0};
+            expectedStage = "publisher-resource-source-work-bytes";
+        }
+        SUBCASE("conflicting row quota") {
+            options.pendingQuotes = 2;
+            expectedStage = "publisher-resource-pending-quotes";
+        }
+        SUBCASE("conflicting batch setting") {
+            options.streamBatchRecords = 2;
+            expectedStage = "publisher-resource-stream-batch-records";
+        }
+        SUBCASE("missing wire profile") {
+            options.streamBytes.reset();
+            expectedStage = "publisher-resource-profile";
+        }
+        SUBCASE("remote profile remains unmigrated") {
+            options.source = q::api::PublisherSourceOptions{"127.0.0.1", 1, 20ms};
+            expectedStage = "publisher-resource-profile";
+        }
+
+        const auto endpoint = q::api::PublisherEndpoint::create(*runtime, options);
+        REQUIRE_FALSE(endpoint);
+        CHECK(endpoint.error().code == q::api::ErrorCode::INVALID_ARGUMENT);
+        CHECK(endpoint.error().stage == expectedStage);
+    }
+
+    SUBCASE("unrepresentable total byte accounting is rejected") {
+        options.resourcePolicy = q::api::PublisherByteResourcePolicy{512};
+        options.recordLimits.pendingBytes = std::numeric_limits<std::size_t>::max();
+        const auto endpoint = q::api::PublisherEndpoint::create(*runtime, options);
+        REQUIRE_FALSE(endpoint);
+        CHECK(endpoint.error().code == q::api::ErrorCode::RESOURCE_LIMIT);
+    }
+}
+
+TEST_CASE("byte INPUT admission distinguishes exact capacity and allocation-free occupied retries") {
+    auto catalog = schema();
+    const auto context = catalog.recordContext(0);
+    std::array fields{q::core::FieldValueView{q::core::SerialFieldType::COMPACT_INT, 42, {}, {}}};
+    constexpr std::size_t ROWS = 32;
+    std::array<d::RecordBlockInput, ROWS> input;
+    std::array<q::api::PublisherStreamRecordView, ROWS> rows;
+
+    for (std::size_t row = 0; row < ROWS; ++row) {
+        input[row] = {context, u"IBM", fields, {}};
+        rows[row] = {context, u"IBM", fields};
+    }
+
+    d::RecordByteBudget physical(1024 * 1024);
+    auto copy = catalog;
+    auto binding = d::RecordBlockBinding::create(std::move(copy), {}, physical);
+    REQUIRE(binding);
+    const auto measured = d::SharedRecordBlock::measure(**binding, input);
+    REQUIRE(measured);
+    const auto nodeBytes =
+        d::recordControlBytes<p::Publication>(d::RecordByteReservation{}, d::RecordByteReservation{},
+                                              std::shared_ptr<const d::BoundRecordBatch>{}, std::size_t{});
+    q::api::PublisherOptions options;
+    const std::vector<std::vector<std::u16string>> names{{u"Value"}};
+    options.catalog.emplace(catalog, names);
+    options.streamBytes.emplace(128, 1024);
+    options.recordLimits.rowBytes = 1024;
+    options.recordLimits.pendingBytes = (*binding)->retainedCapacityBytes() + measured->backingAllocationBytes +
+                                        measured->controlAllocationBytes + nodeBytes;
+    options.resourcePolicy = q::api::PublisherByteResourcePolicy{256};
+    auto runtime = q::transport::RuntimeBootstrap::create();
+    REQUIRE(runtime);
+
+    SUBCASE("one byte below the complete publication is permanently impossible") {
+        --options.recordLimits.pendingBytes;
+        auto endpoint = q::api::PublisherEndpoint::create(*runtime, options);
+        REQUIRE(endpoint);
+        const auto result = (*endpoint)->getPublisher().publishStreamRecords(rows);
+        REQUIRE_FALSE(result);
+        CHECK(result.error().stage == "publisher-input-capacity");
+        CHECK((*endpoint)->getStatistics().pendingPublications == 0);
+        (*endpoint)->closeAndAwaitTermination();
+    }
+
+    SUBCASE("exact full credit blocks retry before field validation and is restored after consumption") {
+        auto endpoint = q::api::PublisherEndpoint::create(*runtime, options);
+        REQUIRE(endpoint);
+        const auto publisher = (*endpoint)->getPublisher();
+        AllocationGate gate;
+        std::expected<void, q::api::Diagnostic> prepared;
+        std::jthread producer([&] {
+            allocationGate = &gate;
+            prepared = publisher.publishStreamRecords(rows);
+        });
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+
+        while (!gate.entered.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+
+        const bool entered = gate.entered.load(std::memory_order_acquire);
+        const auto pending = (*endpoint)->getStatistics().pendingPublications;
+        std::array changedFields{q::core::FieldValueView{q::core::SerialFieldType::LONG, 99, {}, {}}};
+        const std::array retry{q::api::PublisherStreamRecordView{context, u"IBM", changedFields}};
+        std::expected<void, q::api::Diagnostic> occupied;
+        std::size_t retryAllocations = 0;
+
+        {
+            AllocationScope fault(0);
+            occupied = publisher.publishStreamRecords(retry);
+            retryAllocations = allocationCount;
+        }
+
+        gate.release.store(true, std::memory_order_release);
+        producer.join();
+        CHECK(entered);
+        CHECK(pending == 0);
+        REQUIRE_FALSE(occupied);
+        CHECK(occupied.error().stage == "publisher-input-bytes");
+        CHECK(retryAllocations == 0);
+        REQUIRE(prepared);
+
+        for (;;) {
+            const auto validated = publisher.publishStreamRecords(retry);
+            REQUIRE_FALSE(validated);
+
+            if (validated.error().stage != "publisher-input-bytes") {
+                CHECK(validated.error().stage == "publisher-record-shape");
+                break;
+            }
+
+            REQUIRE(std::chrono::steady_clock::now() < deadline);
+            std::this_thread::yield();
+        }
+
+        changedFields[0].type = q::core::SerialFieldType::COMPACT_INT;
+        REQUIRE(publisher.publishStreamRecords(retry));
+        (*endpoint)->closeAndAwaitTermination();
+        CHECK((*endpoint)->getStatistics().pendingPublications == 0);
+        const auto closed = publisher.publishStreamRecords(retry);
+        REQUIRE_FALSE(closed);
+        CHECK(closed.error().code == q::api::ErrorCode::CLOSED);
+    }
+}
+
+TEST_CASE("synthetic HISTORY removal remains permanently oversized while byte INPUT is occupied") {
+    using Type = q::core::SerialFieldType;
+    q::core::LocalRecord narrow{0, u"Narrow", false, {{std::to_underlying(Type::COMPACT_INT)}}, {{u"Value", 0}}};
+    q::core::LocalRecord wide{1, u"IndexedWide", true, {}, {}};
+    constexpr std::size_t FIELDS = 64;
+    std::array<q::core::FieldValueView, FIELDS> defaults;
+
+    for (std::size_t field = 0; field < FIELDS; ++field) {
+        const auto type = field == 0 ? Type::LONG : Type::COMPACT_INT;
+        wide.fields.push_back({std::to_underlying(type)});
+        wide.lookups.push_back({std::u16string(u"Field") + static_cast<char16_t>(u'A' + field), field});
+        defaults[field] = {type, 0, {}, {}};
+    }
+
+    wide.indexedTimeLayout = q::core::IndexedTimeSingleInt64{0};
+    const std::array declarations{std::move(narrow), std::move(wide)};
+    auto created =
+        q::core::LocalSchema::create(declarations, {2, 65, 65, 64, 2048}, q::core::LocalProfile::BINARY_FIELDS_V1);
+    REQUIRE(created);
+    const auto catalog = std::move(*created);
+    const std::array fields{q::core::FieldValueView{Type::COMPACT_INT, 42, {}, {}}};
+    const std::array input{d::RecordBlockInput{catalog.recordContext(0), u"IBM", fields, {}},
+                           d::RecordBlockInput{catalog.recordContext(0), u"IBM", fields, {}},
+                           d::RecordBlockInput{catalog.recordContext(0), u"IBM", fields, {}},
+                           d::RecordBlockInput{catalog.recordContext(0), u"IBM", fields, {}}};
+    std::array<q::api::PublisherStreamRecordView, input.size()> rows;
+
+    for (std::size_t row = 0; row < rows.size(); ++row)
+        rows[row] = {input[row].context, input[row].symbol, fields};
+
+    d::RecordByteBudget physical(1024 * 1024);
+    auto copy = catalog;
+    auto binding = d::RecordBlockBinding::create(std::move(copy), {}, physical);
+    REQUIRE(binding);
+    const auto measured = d::SharedRecordBlock::measure(**binding, input);
+    REQUIRE(measured);
+    const auto nodeBytes =
+        d::recordControlBytes<p::Publication>(d::RecordByteReservation{}, d::RecordByteReservation{},
+                                              std::shared_ptr<const d::BoundRecordBatch>{}, std::size_t{});
+    q::api::PublisherOptions options;
+    std::vector<std::vector<std::u16string>> names;
+
+    for (const auto &record : catalog.records()) {
+        auto &recordNames = names.emplace_back();
+
+        for (const auto &lookup : record.lookups)
+            recordNames.push_back(lookup.name);
+    }
+
+    options.catalog.emplace(catalog, names);
+    options.streamBytes.emplace(128, 1024);
+    options.recordLimits.rowBytes = sizeof(q::core::FieldValueView) + 3 * sizeof(char16_t);
+    options.recordLimits.pendingBytes = (*binding)->retainedCapacityBytes() + measured->backingAllocationBytes +
+                                        measured->controlAllocationBytes + nodeBytes;
+    options.resourcePolicy = q::api::PublisherByteResourcePolicy{512};
+    d::RecordBlockMetadata metadata;
+    metadata.flags = q::events::indexed_event_flags::REMOVE_EVENT;
+    metadata.removalTime = -7;
+    const std::array removal{d::RecordBlockInput{catalog.recordContext(1), u"IBM", defaults, metadata}};
+    const auto removalBytes = d::SharedRecordBlock::measure(**binding, removal);
+    REQUIRE(removalBytes);
+    REQUIRE(removalBytes->backingAllocationBytes + removalBytes->controlAllocationBytes >
+            measured->backingAllocationBytes + measured->controlAllocationBytes);
+    auto runtime = q::transport::RuntimeBootstrap::create();
+    REQUIRE(runtime);
+    auto endpoint = q::api::PublisherEndpoint::create(*runtime, options);
+    REQUIRE(endpoint);
+    const auto publisher = (*endpoint)->getPublisher();
+    const auto attempt = [&] {
+        return publisher.publishRecord(q::core::SubscriptionFamily::HISTORY, catalog.recordContext(1), u"IBM", {},
+                                       {q::events::indexed_event_flags::REMOVE_EVENT, -7});
+    };
+    const auto empty = attempt();
+    REQUIRE_FALSE(empty);
+    CHECK(empty.error().stage == "publisher-input-capacity");
+    AllocationGate gate;
+    std::expected<void, q::api::Diagnostic> prepared;
+    std::jthread producer([&] {
+        allocationGate = &gate;
+        prepared = publisher.publishStreamRecords(rows);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+
+    while (!gate.entered.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+
+    const bool entered = gate.entered.load(std::memory_order_acquire);
+    const auto occupied = attempt();
+    gate.release.store(true, std::memory_order_release);
+    producer.join();
+    CHECK(entered);
+    REQUIRE(prepared);
+    REQUIRE_FALSE(occupied);
+    CHECK(occupied.error().stage == "publisher-input-capacity");
     (*endpoint)->closeAndAwaitTermination();
     CHECK((*endpoint)->getStatistics().pendingPublications == 0);
 }
@@ -745,4 +1046,86 @@ TEST_CASE("byte oversize stays permanent when a valid bulk call also meets tempo
             CHECK((*endpoint)->getStatistics().pendingPublications == 0);
         }
     }
+}
+
+TEST_CASE("publisher complete delivery masks charge exact bytes and refund failed registration") {
+    constexpr std::size_t ROWS = 32769;
+    const auto requested = p::Delivery::allocationBytes(ROWS);
+    const auto backing = 2 * p::DeliveryMask::backingBytes(ROWS);
+    REQUIRE(backing > 0);
+    MESSAGE("deliveryAllocationBytes=", requested, ", bothMaskBackingBytes=", backing);
+    d::RecordByteBudget budget(requested);
+    auto created = p::Delivery::create(ROWS, budget.state());
+    REQUIRE(created);
+    CHECK(budget.usedBytes() == requested);
+    CHECK((*created)->suppressed.capacity() >= ROWS);
+    CHECK((*created)->candidateRevocations.capacity() >= ROWS);
+    std::weak_ptr<p::Delivery> weak = *created;
+    std::size_t allocations = 0;
+    {
+        AllocationScope scope(0);
+        (*created)->candidateRevocations.set(ROWS - 1);
+        (*created)->suppressed |= (*created)->candidateRevocations;
+        (*created)->candidateRevocations.reset();
+        allocations = allocationCount;
+    }
+    CHECK(allocations == 0);
+    CHECK((*created)->suppressed[ROWS - 1]);
+    CHECK_FALSE((*created)->candidateRevocations.any());
+    (*created)->clear();
+    CHECK_FALSE((*created)->suppressed.any());
+    CHECK(budget.usedBytes() == requested);
+    created->reset();
+    CHECK(weak.expired());
+    CHECK(budget.usedBytes() == requested - backing); // Weak control lifetime remains paid.
+    weak.reset();
+    CHECK(budget.usedBytes() == 0);
+
+    d::RecordByteBudget undersized(requested - 1);
+    const auto permanent = p::Delivery::create(ROWS, undersized.state());
+    REQUIRE_FALSE(permanent);
+    CHECK(permanent.error() == d::RecordBlockError::CAPACITY_EXCEEDED);
+    CHECK(undersized.usedBytes() == 0);
+    {
+        d::RecordByteReservation occupied(budget.state(), 1);
+        const auto temporary = p::Delivery::create(ROWS, budget.state());
+        REQUIRE_FALSE(temporary);
+        CHECK(temporary.error() == d::RecordBlockError::WOULD_BLOCK);
+        CHECK(budget.usedBytes() == 1);
+    }
+    CHECK(budget.usedBytes() == 0);
+
+    for (std::size_t failAfter = 0; failAfter < 3; ++failAfter) {
+        std::expected<std::shared_ptr<p::Delivery>, d::RecordBlockError> failed;
+        {
+            AllocationScope scope(failAfter);
+            failed = p::Delivery::create(ROWS, budget.state());
+        }
+        REQUIRE_FALSE(failed);
+        CHECK(failed.error() == d::RecordBlockError::ALLOCATION_FAILURE);
+        CHECK(budget.usedBytes() == 0);
+        auto retry = p::Delivery::create(ROWS, budget.state());
+        REQUIRE(retry);
+        CHECK(budget.usedBytes() == requested);
+    }
+
+    CHECK(budget.usedBytes() == 0);
+}
+
+TEST_CASE("publisher reports its separately paid derived delivery mask capacity") {
+    auto bootstrap = q::transport::RuntimeBootstrap::create();
+    REQUIRE(bootstrap);
+    q::api::PublisherOptions options;
+    options.mixed = true;
+    options.streamBytes.emplace();
+    options.resourcePolicy = q::api::PublisherByteResourcePolicy{512};
+    auto endpoint = q::api::PublisherEndpoint::create(*bootstrap, options);
+    REQUIRE(endpoint);
+    const auto policy = (*endpoint)->getResourcePolicy();
+    REQUIRE(policy.stream);
+    const auto rows = policy.stream->peerRecordBytes / sizeof(q::mux::detail::PublisherStreamRow);
+    CHECK(policy.stream->peerDeliveryMetadataBytes == p::Delivery::allocationBytes(rows));
+    CHECK(policy.stream->peerDeliveryMetadataBytes > 0);
+    (*endpoint)->closeAndAwaitTermination();
+    CHECK((*endpoint)->getDiagnostic().code == q::api::ErrorCode::NONE);
 }

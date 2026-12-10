@@ -13,6 +13,8 @@ namespace org::ttldtor::qdcxx::transport::detail {
  * only outside an active method, after future facade callbacks release their operation lease.
  */
 class RawByteOwner {
+    core::detail::RecordByteReservation inputBacking_;
+    core::detail::RecordByteReservation outputBacking_;
     BootstrapLease bootstrap_;          ///< Outer borrow, released after the native child and all byte backing.
     RawByteState bytes_;                ///< Whole input/output backing, released after core/engine retirement.
     std::unique_ptr<RuntimeCore> core_; ///< Single existing DNS/socket/completion spine.
@@ -43,11 +45,33 @@ class RawByteOwner {
      */
     [[nodiscard]] static std::expected<std::unique_ptr<RawByteOwner>, TcpDiagnostic>
     createImpl(RuntimeBootstrap *facade, const BootstrapLease *lease, TcpOptions options, RawByteLimits limits,
-               protocol::LiveWork &work, std::unique_ptr<ByteEngine> engine);
+               protocol::LiveWork &work, std::unique_ptr<ByteEngine> engine, const SourceRawAdmission *source = nullptr,
+               core::detail::RecordBlockError *pressure = nullptr);
 
     public:
     /** Drain native callbacks before byte backing, engine configuration or outer lease retirement. */
     ~RawByteOwner();
+    static void operator delete(RawByteOwner *owner, std::destroying_delete_t) noexcept;
+    /** Validate complete cold source/native demands without reserving bytes or constructing SDK state.
+     * @param bootstrap Stable counted process borrow used only during this call.
+     * @param source Existing domains and mandatory source floors, excluding these raw/native owners.
+     * @param options Explicit validated-route preferences; no ambient settings are consulted.
+     * @param limits Whole raw input/output windows.
+     * @param work Actual validation/pricing credits, without refunds.
+     * @param pressure Optional synchronous physical refusal discriminator; never retained.
+     * @return Success or typed configuration, work or intrinsic admission refusal; occupancy is not observed.
+     */
+    [[nodiscard]] static std::expected<void, TcpDiagnostic>
+    preflightForSource(const BootstrapLease &bootstrap, const SourceRawAdmission &source, TcpOptions options,
+                       RawByteLimits limits, protocol::LiveWork &work,
+                       core::detail::RecordBlockError *pressure = nullptr);
+
+    /** @return This funded raw/native owner's mandatory INPUT, excluding caller floors, rows and DNS startup. */
+    [[nodiscard]] std::size_t fixedInputBytes() const noexcept;
+    /** Prepare a plain raw source under the existing endpoint domains. The admission is borrowed only by this call. */
+    [[nodiscard]] static std::expected<std::unique_ptr<RawByteOwner>, TcpDiagnostic>
+    createForSource(const BootstrapLease &bootstrap, const SourceRawAdmission &source, TcpOptions options,
+                    RawByteLimits limits, protocol::LiveWork &work, core::detail::RecordBlockError *pressure = nullptr);
     RawByteOwner(const RawByteOwner &) = delete;
     RawByteOwner &operator=(const RawByteOwner &) = delete;
     /** Prepare one bounded unactivated operation without any QTP schema or session.

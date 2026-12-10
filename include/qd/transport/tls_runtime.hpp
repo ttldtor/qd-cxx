@@ -66,7 +66,7 @@ struct TlsOptions {
     TlsDnsOptions dns{};              ///< Explicit route resolver configuration, copied into the common core.
     std::size_t sdkInstanceBytes = 0; ///< Positive private SDK allowance, at least the computed requirement.
     std::size_t sdkSharedBytes = 0;   ///< Positive shared SDK allowance, including preexisting and failed prefixes.
-    std::size_t residentBytes = 0;    ///< Whole run allowance: adapter, retained snapshot, TCP/session and SDK bounds.
+    std::size_t residentBytes = 0; ///< Whole-run allowance; funded sources sum INPUT, OUTPUT and same-image SDK grants.
 };
 
 /** One serialized TLS attempt; CONNECTED never denotes an unverified native connection. */

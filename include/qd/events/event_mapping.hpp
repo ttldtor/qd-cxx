@@ -17,6 +17,8 @@
 namespace org::ttldtor::qdcxx::events {
 
 namespace detail {
+struct ProjectionFieldAccess;
+
 /** Inline source business value paired with its WideDecimal projection, without source references. */
 struct BusinessNumericSnapshot {
     std::int64_t wideRaw = 0; ///< Captured wide bits; a getter uses directValue only while these still match.
@@ -76,6 +78,7 @@ struct BorrowedRecordValueView {
 
 /** Immutable local-to-event selections, independent of protocol and preparation input lifetime. */
 class EventMapping {
+    friend struct detail::ProjectionFieldAccess;
     friend class PreparedCandle;
     friend class PreparedGreeks;
     friend class PreparedUnderlying;

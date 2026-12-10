@@ -534,7 +534,7 @@ TEST_CASE("TimeAndSale default regional catalogs fit complete expanded peer desc
         auto writer = p::SubscriptionWriter::create(profile.schema, profile.blueprint, budgets.layout, budgets.writer,
                                                     writerWork, profile.recoveryOptions.selectors);
         REQUIRE(writer);
-        auto schema = profile.schema;
+        auto schema = profile.schema.get();
         auto work = budgets.protocolTurn;
         auto live = p::LiveSession::create(std::move(schema), std::move(*writer), budgets.session, work);
         REQUIRE(live);

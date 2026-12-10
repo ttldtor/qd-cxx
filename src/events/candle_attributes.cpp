@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/candle_attributes.hpp"
 #include "../detail/java_double.hpp"
+#include "candle_restore_plan.hpp"
 #include "qd/events/market_event_symbols.hpp"
 
 #include <array>
@@ -81,7 +82,7 @@ std::u16string_view enumText(Enum value, const std::array<std::u16string_view, S
  * @throws std::invalid_argument Null or invalid selection text.
  */
 template <class Enum, std::size_t Size>
-Enum parseEnum(Symbol text, const std::array<std::u16string_view, Size> &names, bool prefix) {
+std::optional<Enum> tryEnum(Symbol text, const std::array<std::u16string_view, Size> &names, bool prefix) {
     if (text) {
         for (std::size_t i = 0; i < names.size(); ++i) {
             if (matches(names[i], *text, prefix)) {
@@ -89,6 +90,14 @@ Enum parseEnum(Symbol text, const std::array<std::u16string_view, Size> &names, 
             }
         }
     }
+
+    return std::nullopt;
+}
+
+template <class Enum, std::size_t Size>
+Enum parseEnum(Symbol text, const std::array<std::u16string_view, Size> &names, bool prefix) {
+    if (auto parsed = tryEnum<Enum>(text, names, prefix))
+        return *parsed;
 
     throw std::invalid_argument("Invalid candle attribute text");
 }
@@ -121,6 +130,18 @@ OwnedSymbol normalize(Symbol symbol, std::u16string_view key, std::u16string_vie
                                  : market_symbols::changeAttributeStringByKey(symbol, key, canonical);
 }
 } // namespace
+
+std::optional<CandlePrice> detail::tryPrice(std::u16string_view text) noexcept {
+    return tryEnum<CandlePrice>(text, PRICES, true);
+}
+
+std::optional<CandleAlignment> detail::tryAlignment(std::u16string_view text) noexcept {
+    return tryEnum<CandleAlignment>(text, ALIGNMENTS, false);
+}
+
+bool detail::regularSession(std::u16string_view text) noexcept {
+    return matches(u"true", text, false);
+}
 
 std::u16string_view candlePriceText(CandlePrice value) {
     return enumText(value, PRICES);
@@ -172,7 +193,7 @@ CandleSession parseCandleSession(Symbol text) {
 CandleSession getCandleSession(Symbol symbol) {
     auto text = market_symbols::getAttributeStringByKey(symbol, CANDLE_SESSION_ATTRIBUTE_KEY);
 
-    return text && matches(u"true", *text, false) ? CandleSession::REGULAR : DEFAULT_CANDLE_SESSION;
+    return text && detail::regularSession(*text) ? CandleSession::REGULAR : DEFAULT_CANDLE_SESSION;
 }
 
 OwnedSymbol changeCandleSession(Symbol symbol, CandleSession value) {
@@ -190,7 +211,7 @@ OwnedSymbol normalizeCandleSession(Symbol symbol) {
         return copySymbol(symbol);
     }
 
-    bool regular = matches(u"true", *text, false);
+    bool regular = detail::regularSession(*text);
 
     if (!regular) {
         (void)market_symbols::removeAttributeStringByKey(symbol, CANDLE_SESSION_ATTRIBUTE_KEY);
@@ -247,11 +268,11 @@ double CandlePriceLevel::getValue() const noexcept {
 }
 
 std::u16string CandlePriceLevel::toString() const {
-    return detail::formatCandleDouble(value_);
+    return qdcxx::detail::formatCandleDouble(value_);
 }
 
 CandlePriceLevel CandlePriceLevel::parse(Symbol text) {
-    auto value = text ? detail::parseJavaDouble(*text) : std::nullopt;
+    auto value = text ? qdcxx::detail::parseJavaDouble(*text) : std::nullopt;
 
     if (!value) {
         throw std::invalid_argument("Invalid candle price level text");

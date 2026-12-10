@@ -169,6 +169,16 @@ bool retryLater(int error) noexcept {
 #endif
 }
 
+struct DeferredSourceEntry {};
+
+/** The enclosing allocation and both adapter arenas exist before the SDK sees this allocator. */
+ArenaAllocator<void> contextAllocator(FixedArena &arena, SourceSdkEntry entry) {
+    if (entry.tryEnter && !entry.tryEnter(entry.context))
+        throw DeferredSourceEntry{};
+
+    return ArenaAllocator<void>(arena);
+}
+
 } // namespace
 
 /** Own all fallible runtime storage before transferring pure-session configuration.
@@ -176,15 +186,23 @@ bool retryLater(int error) noexcept {
  * @param borrow Independent counted borrow, retained before fallible native members.
  * @param config Validated explicit settings.
  */
-RuntimeCore::RuntimeCore(RuntimeBootstrap::State &process, BootstrapLease &&borrow, TcpOptions config)
+RuntimeCore::RuntimeCore(RuntimeBootstrap::State &process, BootstrapLease &&borrow, TcpOptions config,
+                         SourceSdkEntry entry)
     : bootstrap(&process), bootstrapBorrow(std::move(borrow)), options(config),
       contextArena(config.limits.contextBytes), handlerArena(config.limits.handlerBytes),
-      context(std::allocator_arg, detail::ArenaAllocator<void>(contextArena), 1), socket(context),
+      context(std::allocator_arg, contextAllocator(contextArena, entry), 1), socket(context),
       input(std::make_unique<std::byte[]>(config.limits.inputBytes)) {
     std::copy(config.endpoint.begin(), config.endpoint.end(), host.begin());
     std::copy(config.dnsServers.begin(), config.dnsServers.end(), servers.begin());
     options.endpoint = {host.data(), config.endpoint.size()};
     options.dnsServers = {servers.data(), config.dnsServers.size()};
+}
+
+/** Keep native backing admitted throughout owner destruction and object deallocation. */
+void RuntimeCore::operator delete(RuntimeCore *owner, std::destroying_delete_t) noexcept {
+    auto credit = std::move(owner->adapterBacking);
+    std::destroy_at(owner);
+    ::operator delete(owner);
 }
 
 /** Release the bootstrap borrow after every owned descriptor/handler is retired. */
@@ -299,7 +317,9 @@ bool RuntimeCore::setDeadline(Clock::time_point &target, std::chrono::millisecon
 /** Preserve simultaneous SDK/session admission peaks before either owner scope releases storage. */
 void RuntimeCore::observePeak() noexcept {
     if (session) {
-        peakBytes = (std::max)(peakBytes, adapterBytes + dns.envelopeBytes() + session->peakBytes());
+        const auto peak =
+            adapterBacking.size() ? session->peakBytes() : adapterBytes + dns.envelopeBytes() + session->peakBytes();
+        peakBytes = (std::max)(peakBytes, peak);
     } else if (session.raw()) {
         peakBytes = (std::max)(peakBytes, adapterBytes + dns.envelopeBytes());
     }
@@ -324,6 +344,7 @@ void RuntimeCore::applyClose() noexcept {
 #endif
     observePeak();
     dns.close();
+    dnsBacking = {};
 
     if (const auto error = dns.failure()) {
         fail(*error);
@@ -422,14 +443,15 @@ void RuntimeCore::completed(bool reading, asio::error_code error, std::size_t by
 
 #endif
 
-    bool expectedPauseRead = false;
+    bool expectedOwnedReadCancellation = false;
 #ifdef _WIN32
     // ERROR_CONNECTION_ABORTED is returned by an owned closesocket cancellation on Windows.
-    expectedPauseRead = reading && pauseCancellation && closeRequested &&
-                        error == asio::error_code(ERROR_CONNECTION_ABORTED, asio::error::get_system_category());
+    expectedOwnedReadCancellation =
+        reading && (pauseCancellation || closeApplied) && closeRequested &&
+        error == asio::error_code(ERROR_CONNECTION_ABORTED, asio::error::get_system_category());
 #endif
 
-    if (error && !expectedPauseRead && (error != asio::error::operation_aborted || !closeRequested) &&
+    if (error && !expectedOwnedReadCancellation && (error != asio::error::operation_aborted || !closeRequested) &&
         (!reading || error != asio::error::eof)) {
         recordFailure(diagnostic(reading ? TcpError::READ_FAILURE : TcpError::WRITE_FAILURE,
                                  reading ? "socket-read" : "socket-write", error.value()));
@@ -912,6 +934,27 @@ std::expected<std::unique_ptr<RuntimeCore>, TcpDiagnostic>
 RuntimeCore::create(RuntimeBootstrap::State *bootstrap, core::LocalSchema &&schema,
                     protocol::SubscriptionWriter &&composer, protocol::LiveLimits sessionLimits, TcpOptions options,
                     protocol::LiveWork &work, std::unique_ptr<ByteEngine> codec) {
+    return createSession(bootstrap, &schema, &composer, sessionLimits, options, work, std::move(codec), nullptr);
+}
+
+std::expected<std::unique_ptr<RuntimeCore>, TcpDiagnostic>
+RuntimeCore::createForSource(RuntimeBootstrap::State *bootstrap, protocol::detail::SourceSession &source,
+                             protocol::LiveLimits sessionLimits, TcpOptions options, protocol::LiveWork &work,
+                             core::detail::RecordBlockError *pressure, SourceSdkEntry entry,
+                             std::unique_ptr<ByteEngine> codec) {
+    auto configuration = source;
+    configuration.pressure = pressure;
+    configuration.outputPressure = false;
+
+    return createSession(bootstrap, nullptr, nullptr, sessionLimits, options, work, std::move(codec), &configuration,
+                         entry);
+}
+
+std::expected<std::unique_ptr<RuntimeCore>, TcpDiagnostic>
+RuntimeCore::createSession(RuntimeBootstrap::State *bootstrap, core::LocalSchema *schema,
+                           protocol::SubscriptionWriter *composer, protocol::LiveLimits sessionLimits,
+                           TcpOptions options, protocol::LiveWork &work, std::unique_ptr<ByteEngine> codec,
+                           protocol::detail::SourceSession *source, SourceSdkEntry entry) {
     if (work.operations == 0) {
         return std::unexpected(diagnostic(TcpError::WORK_LIMIT, "runtime-create-attempt"));
     }
@@ -946,20 +989,21 @@ RuntimeCore::create(RuntimeBootstrap::State *bootstrap, core::LocalSchema &&sche
         }
     }
 
-    std::size_t backing = sizeof(RuntimeCore) + sizeof(RuntimeBootstrap::State);
-
-    if (!addBytes(backing, limits.inputBytes) || !addBytes(backing, limits.contextBytes) ||
-        !addBytes(backing, limits.handlerBytes)) {
-        return std::unexpected(diagnostic(TcpError::RESOURCE_LIMIT, "runtime-reservation"));
-    }
-
+    std::size_t backing = sizeof(RuntimeCore) + (source ? 0 : sizeof(RuntimeBootstrap::State));
+    const bool validBacking = addBytes(backing, limits.inputBytes) && addBytes(backing, limits.contextBytes) &&
+                              addBytes(backing, limits.handlerBytes);
     std::size_t totalReservation = backing;
 
-    if ((namedEndpoint && !addBytes(totalReservation, detail::DnsResolver::ENVELOPE_BYTES)) ||
-        sessionLimits.residentBytes > limits.residentBytes ||
-        totalReservation > limits.residentBytes - sessionLimits.residentBytes) {
+    if (!validBacking || (namedEndpoint && !addBytes(totalReservation, detail::DnsResolver::ENVELOPE_BYTES))) {
+        if (source && source->pressure)
+            *source->pressure = core::detail::RecordBlockError::CAPACITY_EXCEEDED;
+
         return std::unexpected(diagnostic(TcpError::RESOURCE_LIMIT, "runtime-reservation"));
     }
+
+    if (!source && (sessionLimits.residentBytes > limits.residentBytes ||
+                    totalReservation > limits.residentBytes - sessionLimits.residentBytes))
+        return std::unexpected(diagnostic(TcpError::RESOURCE_LIMIT, "runtime-reservation"));
 
     constexpr auto PREPARATION_VISITS = 2 * detail::FixedArena::MAX_BLOCKS * detail::FixedArena::MAX_BLOCKS;
     constexpr std::size_t PREPARATION_BYTE_PASSES =
@@ -990,7 +1034,32 @@ RuntimeCore::create(RuntimeBootstrap::State *bootstrap, core::LocalSchema &&sche
     }
 
     try {
-        auto impl = std::make_unique<RuntimeCore>(*bootstrap, std::move(*borrow), options);
+        protocol::detail::SourceSession::StartupBacking native{totalReservation};
+        core::detail::RecordByteReservation resolver;
+        std::optional<protocol::LiveSession> session;
+
+        if (source) {
+            auto epoch = *source;
+            epoch.permanentInputBytes = core::detail::recordByteSum(epoch.permanentInputBytes, backing);
+            epoch.startupInputBytes = core::detail::recordByteSum(epoch.startupInputBytes, totalReservation - backing);
+            epoch.startupBacking = &native;
+            auto prepared = epoch.create(sessionLimits, work);
+
+            if (!prepared) {
+                if (epoch.outputPressure)
+                    return std::unexpected(diagnostic(TcpError::RESOURCE_LIMIT, "source-output"));
+
+                return std::unexpected(protocolDiagnostic(prepared.error()));
+            }
+
+            session.emplace(std::move(*prepared));
+            resolver = std::move(*native.credit.split(totalReservation - backing));
+        }
+
+        // A throwing constructor frees raw storage before its caller releases either reservation.
+        auto impl = std::unique_ptr<RuntimeCore>(::new RuntimeCore(*bootstrap, std::move(*borrow), options, entry));
+        impl->adapterBacking = std::move(native.credit);
+        impl->dnsBacking = std::move(resolver);
         impl->engine = std::move(codec);
         impl->adapterBytes = backing;
         impl->namedEndpoint = namedEndpoint;
@@ -1006,16 +1075,27 @@ RuntimeCore::create(RuntimeBootstrap::State *bootstrap, core::LocalSchema &&sche
             impl->addressCount = 1;
         }
 
-        auto session = protocol::LiveSession::create(std::move(schema), std::move(composer), sessionLimits, work);
+        if (!source) {
+            auto prepared =
+                protocol::LiveSession::create(std::move(*schema), std::move(*composer), sessionLimits, work);
 
-        if (!session) {
-            return std::unexpected(protocolDiagnostic(session.error()));
+            if (!prepared)
+                return std::unexpected(protocolDiagnostic(prepared.error()));
+
+            session.emplace(std::move(*prepared));
         }
 
         impl->session.emplace(std::move(*session));
-        impl->peakBytes = totalReservation + impl->session->peakBytes();
+        impl->observePeak();
 
         return impl;
+    } catch (const DeferredSourceEntry &) {
+        return std::unexpected(diagnostic(TcpError::WORK_LIMIT, "source-entry-deferred"));
+    } catch (core::detail::RecordBlockError failure) {
+        if (source && source->pressure)
+            *source->pressure = failure;
+
+        return std::unexpected(diagnostic(TcpError::RESOURCE_LIMIT, "runtime-reservation"));
     } catch (const std::bad_alloc &) {
         return std::unexpected(diagnostic(TcpError::ALLOCATION_FAILURE, "runtime-storage"));
     } catch (const asio::system_error &error) {
@@ -1026,6 +1106,17 @@ RuntimeCore::create(RuntimeBootstrap::State *bootstrap, core::LocalSchema &&sche
 std::expected<std::unique_ptr<RuntimeCore>, TcpDiagnostic>
 RuntimeCore::createRaw(RuntimeBootstrap::State *bootstrap, RawByteState &raw, std::size_t externalBytes,
                        TcpOptions options, protocol::LiveWork &work, std::unique_ptr<ByteEngine> codec) {
+    auto prepared = prepareRaw(bootstrap, externalBytes, options, work, false);
+
+    if (!prepared)
+        return std::unexpected(prepared.error());
+
+    return createRawPrepared(bootstrap, raw, *prepared, options, std::move(codec), nullptr);
+}
+
+std::expected<RuntimeCore::RawPreparation, TcpDiagnostic>
+RuntimeCore::prepareRaw(RuntimeBootstrap::State *bootstrap, std::size_t externalBytes, TcpOptions options,
+                        protocol::LiveWork &work, bool funded, core::detail::RecordBlockError *pressure) {
     if (work.operations == 0) {
         return std::unexpected(diagnostic(TcpError::WORK_LIMIT, "runtime-create-attempt"));
     }
@@ -1058,17 +1149,33 @@ RuntimeCore::createRaw(RuntimeBootstrap::State *bootstrap, RawByteState &raw, st
         }
     }
 
-    std::size_t backing = sizeof(RuntimeCore) + sizeof(RuntimeBootstrap::State);
+    const auto invalidNativeSize = [&] {
+        if (pressure)
+            *pressure = core::detail::RecordBlockError::CAPACITY_EXCEEDED;
+
+        return std::unexpected(diagnostic(TcpError::RESOURCE_LIMIT, funded ? "raw-input" : "runtime-reservation"));
+    };
+    std::size_t backing = sizeof(RuntimeCore) + (funded ? 0 : sizeof(RuntimeBootstrap::State));
 
     if (!addBytes(backing, limits.inputBytes) || !addBytes(backing, limits.contextBytes) ||
         !addBytes(backing, limits.handlerBytes)) {
-        return std::unexpected(diagnostic(TcpError::RESOURCE_LIMIT, "runtime-reservation"));
+        return invalidNativeSize();
     }
 
     std::size_t totalReservation = backing;
 
-    if ((namedEndpoint && !addBytes(totalReservation, detail::DnsResolver::ENVELOPE_BYTES)) ||
-        !addBytes(totalReservation, externalBytes) || totalReservation > limits.residentBytes) {
+    if (namedEndpoint && !addBytes(totalReservation, detail::DnsResolver::ENVELOPE_BYTES))
+        return invalidNativeSize();
+
+    if (!addBytes(totalReservation, externalBytes)) {
+        // A funded source has separate domains, but its complete preparation must fit one caller's work counter.
+        if (funded)
+            return std::unexpected(diagnostic(TcpError::WORK_LIMIT, "runtime-preparation-work"));
+
+        return std::unexpected(diagnostic(TcpError::RESOURCE_LIMIT, "runtime-reservation"));
+    }
+
+    if (!funded && totalReservation > limits.residentBytes) {
         return std::unexpected(diagnostic(TcpError::RESOURCE_LIMIT, "runtime-reservation"));
     }
 
@@ -1094,6 +1201,13 @@ RuntimeCore::createRaw(RuntimeBootstrap::State *bootstrap, RawByteState &raw, st
     work.bytes -= preparationBytes;
     work.visits -= PREPARATION_VISITS + dnsPreparation.visits;
 
+    return RawPreparation{address, namedEndpoint, backing, namedEndpoint ? detail::DnsResolver::ENVELOPE_BYTES : 0,
+                          totalReservation};
+}
+
+std::expected<std::unique_ptr<RuntimeCore>, TcpDiagnostic>
+RuntimeCore::createRawPrepared(RuntimeBootstrap::State *bootstrap, RawByteState &raw, const RawPreparation &plan,
+                               TcpOptions options, std::unique_ptr<ByteEngine> codec, SourceRawLoans *funding) {
     auto borrow = BootstrapLease::acquire(bootstrap);
 
     if (!borrow) {
@@ -1101,24 +1215,32 @@ RuntimeCore::createRaw(RuntimeBootstrap::State *bootstrap, RawByteState &raw, st
     }
 
     try {
-        auto impl = std::make_unique<RuntimeCore>(*bootstrap, std::move(*borrow), options);
-        impl->engine = std::move(codec);
-        impl->adapterBytes = backing + externalBytes;
-        impl->namedEndpoint = namedEndpoint;
+        // A throwing native constructor must release raw storage without invoking the completed owner's destroying
+        // delete.
+        auto impl = std::unique_ptr<RuntimeCore>(::new RuntimeCore(*bootstrap, std::move(*borrow), options));
 
-        if (namedEndpoint) {
+        if (funding) {
+            impl->adapterBacking = std::move(funding->native);
+            impl->dnsBacking = std::move(funding->resolver);
+        }
+
+        impl->engine = std::move(codec);
+        impl->adapterBytes = plan.totalBytes - plan.resolverBytes;
+        impl->namedEndpoint = plan.namedEndpoint;
+
+        if (plan.namedEndpoint) {
             auto initialized = impl->dns.initialize(impl->options);
 
             if (!initialized) {
                 return std::unexpected(initialized.error());
             }
         } else {
-            impl->addresses[0] = {address, options.port};
+            impl->addresses[0] = {plan.address, options.port};
             impl->addressCount = 1;
         }
 
         impl->session.selectRaw(raw);
-        impl->peakBytes = totalReservation;
+        impl->peakBytes = plan.totalBytes;
 
         return impl;
     } catch (const std::bad_alloc &) {
@@ -1178,9 +1300,10 @@ RuntimeCore::dnsPreparationWorkRequirement(std::size_t serverCount) noexcept {
  */
 TcpPollResult RuntimeCore::pollEngine(TcpWork &work, protocol::LiveWork &sessionWork) {
     auto *raw = session.raw();
+    const bool retryingInput = !raw && session && protocol::detail::SourceSession::retryInput(*session);
     const bool decodePaused =
-        (!raw ? sessionWork.operations == 0 : sessionWork.operations == 0 || !raw->input().empty()) &&
-        !engine->plaintext().empty();
+        retryingInput || ((!raw ? sessionWork.operations == 0 : sessionWork.operations == 0 || !raw->input().empty()) &&
+                          !engine->plaintext().empty());
 
     if (writeReady) {
 #ifndef _WIN32
@@ -1197,6 +1320,9 @@ TcpPollResult RuntimeCore::pollEngine(TcpWork &work, protocol::LiveWork &session
         return {TcpPollStatus::PROGRESS, std::nullopt};
     }
 
+    if (retryingInput && sessionWork.operations == 0)
+        return {TcpPollStatus::YIELD, std::nullopt};
+
     if (readReady && !decodePaused && (!raw || engine->plaintext().empty())) {
 #ifndef _WIN32
 
@@ -1211,7 +1337,7 @@ TcpPollResult RuntimeCore::pollEngine(TcpWork &work, protocol::LiveWork &session
         return {TcpPollStatus::PROGRESS, std::nullopt};
     }
 
-    if (!engine->plaintext().empty()) {
+    if (!engine->plaintext().empty() || retryingInput) {
         if (!engine->verified()) {
             fail(diagnostic(TcpError::INVALID_CONFIGURATION, "unverified-plaintext"));
 
@@ -1238,6 +1364,9 @@ TcpPollResult RuntimeCore::pollEngine(TcpWork &work, protocol::LiveWork &session
             engine->consumePlaintext(result.accepted);
             frameBytes += result.accepted;
             observePeak();
+
+            if (protocol::detail::SourceSession::retryInput(*session))
+                return {TcpPollStatus::YIELD, std::nullopt};
 
             if (result.status == protocol::LiveStatus::FAILED) {
                 fail({TcpError::PROTOCOL_FAILURE, "session-input", 0, session->diagnostic().error});
@@ -1436,6 +1565,7 @@ std::expected<TcpPollResult, TcpDiagnostic> RuntimeCore::poll(TcpWork &work, pro
 
                 state.observePeak();
                 state.dns.close();
+                state.dnsBacking = {};
                 state.runState = TcpState::CONNECTING;
                 (void)state.setDeadline(state.connectDeadline, state.options.connectTimeout);
             } else if (progress != TcpPollStatus::YIELD) {
@@ -1452,6 +1582,9 @@ std::expected<TcpPollResult, TcpDiagnostic> RuntimeCore::poll(TcpWork &work, pro
         if (state.engine) {
             return state.pollEngine(work, sessionWork);
         }
+
+        const bool retryingInput = state.session && protocol::detail::SourceSession::retryInput(*state.session);
+        const bool submitOutput = (state.output || !state.applicationBytes().empty()) && !state.writePending;
 
         if (state.writeReady) {
 #ifndef _WIN32
@@ -1474,7 +1607,8 @@ std::expected<TcpPollResult, TcpDiagnostic> RuntimeCore::poll(TcpWork &work, pro
             work.socketBytes -= state.options.limits.inputBytes;
 #endif
             state.readStep();
-        } else if (state.inputBegin != state.inputEnd && sessionWork.operations != 0) {
+        } else if ((state.inputBegin != state.inputEnd || retryingInput) && sessionWork.operations != 0 &&
+                   !(retryingInput && submitOutput)) {
             if (auto *raw = state.session.raw()) {
                 const auto count = (std::min)(state.inputEnd - state.inputBegin, sessionWork.bytes);
 
@@ -1505,6 +1639,9 @@ std::expected<TcpPollResult, TcpDiagnostic> RuntimeCore::poll(TcpWork &work, pro
 
             state.observePeak();
 
+            if (protocol::detail::SourceSession::retryInput(*state.session))
+                return TcpPollResult{TcpPollStatus::YIELD, std::nullopt};
+
             if (result.status == protocol::LiveStatus::FAILED) {
                 state.fail({TcpError::PROTOCOL_FAILURE, "session-input", 0, state.session->diagnostic().error});
             }
@@ -1514,7 +1651,7 @@ std::expected<TcpPollResult, TcpDiagnostic> RuntimeCore::poll(TcpWork &work, pro
 
                 return TcpPollResult{TcpPollStatus::EVENT, std::move(result.event)};
             }
-        } else if (state.readErrorPending && state.inputBegin == state.inputEnd) {
+        } else if (state.readErrorPending && state.inputBegin == state.inputEnd && !retryingInput) {
             state.readErrorPending = false;
 
             if (state.readError == asio::error::eof) {
@@ -1522,7 +1659,7 @@ std::expected<TcpPollResult, TcpDiagnostic> RuntimeCore::poll(TcpWork &work, pro
             } else {
                 state.fail(diagnostic(TcpError::READ_FAILURE, "socket-read", state.readError.value()));
             }
-        } else if ((state.output || !state.applicationBytes().empty()) && !state.writePending) {
+        } else if (submitOutput) {
 #ifdef _WIN32
             const auto bytes = (std::min)(state.options.limits.writeBytes, state.wireBytes().size());
 
@@ -1533,7 +1670,7 @@ std::expected<TcpPollResult, TcpDiagnostic> RuntimeCore::poll(TcpWork &work, pro
             work.socketBytes -= bytes;
 #endif
             state.beginWrite();
-        } else if (state.inputBegin == state.inputEnd && !state.readPending &&
+        } else if (state.inputBegin == state.inputEnd && !state.readPending && !retryingInput &&
                    (!state.session.raw() || state.session.raw()->input().empty())) {
 #ifdef _WIN32
 
@@ -1651,7 +1788,7 @@ TcpResources RuntimeCore::resources() noexcept {
     return {this->adapterBytes,
             dns,
             current,
-            this->adapterBytes + dns + current,
+            adapterBacking.size() && !session.raw() ? current : this->adapterBytes + dns + current,
             this->peakBytes,
             this->pending + (this->dns.pending() ? 1 : 0) + (this->connecting ? 1 : 0)};
 }

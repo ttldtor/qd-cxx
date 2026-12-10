@@ -1,6 +1,7 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #include "recovery_configuration.hpp"
+#include "source_replay.hpp"
 
 #include "recovery_copy_profile.hpp"
 
@@ -401,6 +402,76 @@ RecoveryConfiguration::prepare(const client::EndpointOptions &endpoint,
     } catch (const std::length_error &) {
         return std::unexpected(RecoveryDiagnostic{RecoveryError::RESOURCE_LIMIT, "recovery-preparation-length"});
     }
+}
+
+std::expected<RecoveryConfiguration, RecoveryDiagnostic>
+RecoveryConfiguration::prepareSource(const SourceRecoveryProfile &profile, RecoveryQueues &queues,
+                                     const RecoveryOptions &options, client::EndpointSecurity security,
+                                     RecoveryPreparationWork &work) {
+    try {
+        const auto &endpoint = profile.endpoint;
+
+        if (!profile.origin.schema || !profile.blueprint ||
+            !endpoint.schema().sharesIdentityWith(*profile.origin.schema) ||
+            !profile.blueprint->backing.belongsTo(profile.domains.output()) ||
+            endpoint.settings().security != security || options.dns.serverCount > options.dns.servers.size() ||
+            !profile.decodedFrameBytes || !profile.outputFrameBytes ||
+            profile.permanentInputBytes > profile.domains.input()->capacity ||
+            profile.permanentOutputBytes > profile.domains.output()->capacity ||
+            profile.permanentOutputBytes < profile.blueprint->backing.size())
+            refuse(RecoveryError::INVALID_CONFIGURATION, "source-recovery-profile");
+
+        std::uint8_t families = 0;
+        RecoveryCapacity capacity{};
+
+        for (std::size_t i = 0; i < 3; ++i) {
+            debit(1, work.recovery.visits);
+            auto &q = queueAt(queues, i);
+
+            if (!q)
+                continue;
+
+            auto binding = q->validateBinding(endpoint.schema(), sourceFamily(i), options.selectors, work.queues[i]);
+
+            if (!binding) {
+                RecoveryDiagnostic diag{binding.error().error == mux::QueueError::WORK_LIMIT
+                                            ? RecoveryError::WORK_LIMIT
+                                            : RecoveryError::INVALID_CONFIGURATION,
+                                        "recovery-queue-binding"};
+                diag.queue = binding.error();
+
+                return std::unexpected(diag);
+            }
+
+            families |= static_cast<std::uint8_t>(1U << i);
+            capacity.queues[i] = q->capacity();
+        }
+
+        if (options.requireAllContracts && (!queues.ticker || !queues.stream || !queues.history))
+            refuse(RecoveryError::INVALID_CONFIGURATION, "recovery-required-contract-queues");
+
+        const auto retry = endpoint.settings().retry;
+        const RecoveryConfig scheduler{retry.maximumAttempts, retry.delay, options.heartbeatInterval,
+                                       options.protocolInactivity, families};
+
+        if (!RecoveryState::create(scheduler, &capacity))
+            refuse(RecoveryError::INVALID_CONFIGURATION, "recovery-liveness");
+
+        return RecoveryConfiguration{endpoint, {}, {}, {}, {}, options, capacity, scheduler, {}};
+    } catch (const Refusal &error) {
+        return std::unexpected(error.diagnostic);
+    }
+}
+
+std::span<const protocol::OutgoingRecord> RecoveryConfiguration::descriptions() const noexcept {
+    if (source)
+        return source->profile.blueprint->records;
+
+    return blueprint;
+}
+
+std::uint64_t RecoveryConfiguration::capturedRevision(std::size_t family) const noexcept {
+    return source ? source->replay[family].revision : replay[family].banks[0].revision;
 }
 
 bool RecoveryConfiguration::adopt(std::vector<protocol::OutgoingRecord> &&blueprintInput,

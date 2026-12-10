@@ -111,15 +111,15 @@ inline RecoveryObservation recoveryResult(RecoveryTicket ticket,
     return result;
 }
 
-/** Recognize only the actual common runtime's sole-output-slot refusal.
+/** Recognize only library-owned output-slot occupancy or funded physical OUTPUT pressure.
  * This matches a library-owned static checkpoint plus typed evidence, never peer/SDK strings.
  * @param failure Actual composition result.
- * @return True only for that exact nonterminal occupancy tuple.
+ * @return True only for either exact nonterminal occupancy tuple.
  */
 inline bool recoveryOutputBlocked(const RecoveryDiagnostic &failure) noexcept {
     return failure.error == RecoveryError::RESOURCE_LIMIT && failure.transport.error == TcpError::RESOURCE_LIMIT &&
-           failure.transport.stage == "output-slot" && failure.transport.nativeCode == 0 &&
-           failure.transport.protocolError == protocol::LiveError::NONE;
+           (failure.transport.stage == "output-slot" || failure.transport.stage == "source-output-occupied") &&
+           failure.transport.nativeCode == 0 && failure.transport.protocolError == protocol::LiveError::NONE;
 }
 
 } // namespace org::ttldtor::qdcxx::transport::detail

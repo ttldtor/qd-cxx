@@ -18,6 +18,8 @@ namespace org::ttldtor::qdcxx::core {
 
 namespace detail {
 struct SubscriptionStateAccess;
+struct RecordByteState;
+enum class RecordBlockError;
 } // namespace detail
 
 /** Immutable delivery contract selected for one desired-state owner. */
@@ -181,13 +183,18 @@ class SubscriptionState {
     std::uint64_t lastActivation_ = 0;
 
     SubscriptionState() noexcept;
+    void releaseFundedBacking() noexcept;
+    [[nodiscard]] static std::expected<SubscriptionState, SubscriptionError>
+    createImpl(const LocalSchema &schema, SubscriptionFamily family, SubscriptionLimits limits,
+               SubscriptionSelectorPolicy policy, const std::shared_ptr<detail::RecordByteState> &index,
+               detail::RecordBlockError *pressure);
     [[nodiscard]] bool owns(const Candidate &candidate) const noexcept;
     [[nodiscard]] bool isCurrentIn(std::span<const SubscriptionEntry> entries,
                                    const SubscriptionMembership &membership) const noexcept;
-    [[nodiscard]] std::expected<Candidate, SubscriptionError> prepare(Command command,
-                                                                      std::span<const SubscriptionRequest> requests,
-                                                                      std::span<const SubscriptionKey> keys,
-                                                                      SubscriptionWork &work);
+    [[nodiscard]] std::expected<Candidate, SubscriptionError>
+    prepare(Command command, std::span<const SubscriptionRequest> requests, std::span<const SubscriptionKey> keys,
+            SubscriptionWork &work, detail::RecordBlockError *pressure = nullptr,
+            std::size_t intrinsicSiblingBytes = 0);
     [[nodiscard]] std::expected<SubscriptionChange, SubscriptionError> publish(Candidate &&candidate) noexcept;
     [[nodiscard]] std::expected<SubscriptionChange, SubscriptionError>
     apply(Command command, std::span<const SubscriptionRequest> requests, std::span<const SubscriptionKey> keys,

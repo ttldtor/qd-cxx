@@ -14,16 +14,18 @@ SubscriptionSelector::SubscriptionSelector(SubscriptionSymbolKind kind, std::u16
     : kind_(kind), symbol_(std::move(symbol)), sourceId_(sourceId), fromTime_(fromTime) {
 }
 
+SubscriptionSelector::SubscriptionSelector(const SubscriptionSelector &other)
+    : kind_(other.kind_), symbol_(std::in_place_type<std::u16string>, other.eventSymbol()), sourceId_(other.sourceId_),
+      fromTime_(other.fromTime_) {
+}
+
 SubscriptionSelector &SubscriptionSelector::operator=(const SubscriptionSelector &other) {
     if (this == &other) {
         return *this;
     }
 
     auto replacement = other;
-    std::swap(kind_, replacement.kind_);
-    symbol_.swap(replacement.symbol_);
-    std::swap(sourceId_, replacement.sourceId_);
-    std::swap(fromTime_, replacement.fromTime_);
+    *this = std::move(replacement);
 
     return *this;
 }
@@ -49,7 +51,12 @@ SubscriptionSymbolKind SubscriptionSelector::kind() const noexcept {
 }
 
 std::u16string_view SubscriptionSelector::eventSymbol() const noexcept {
-    return symbol_;
+    if (const auto *owned = std::get_if<std::u16string>(&symbol_))
+        return *owned;
+
+    const auto &slice = std::get<BankText>(symbol_);
+
+    return slice.data ? std::u16string_view(slice.data.get(), slice.units) : std::u16string_view{};
 }
 
 std::optional<std::int32_t> SubscriptionSelector::sourceId() const noexcept {
@@ -81,7 +88,7 @@ std::optional<std::int64_t> SubscriptionSelector::qdTime() const noexcept {
 }
 
 bool SubscriptionSelector::operator==(const SubscriptionSelector &other) const noexcept {
-    return kind_ == other.kind_ && symbol_ == other.symbol_ && sourceId_ == other.sourceId_;
+    return kind_ == other.kind_ && eventSymbol() == other.eventSymbol() && sourceId_ == other.sourceId_;
 }
 
 bool SubscriptionSelector::sameDemand(const SubscriptionSelector &other) const noexcept {
@@ -98,7 +105,7 @@ std::int32_t SubscriptionSelector::hashCode() const noexcept {
 
     std::uint32_t result = 0;
 
-    for (const auto unit : symbol_) {
+    for (const auto unit : eventSymbol()) {
         result = result * JAVA_HASH_MULTIPLIER + static_cast<std::uint32_t>(unit);
     }
 

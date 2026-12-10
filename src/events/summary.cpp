@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/summary.hpp"
 #include "decimal_projection.hpp"
+#include "market_event_symbols.hpp"
 #include "qd/events/event_flags.hpp"
 #include "qd/events/market_event_symbols.hpp"
+#include "receiver_projection_fields.hpp"
 #include "wide_integer_projection.hpp"
 #include <bit>
 #include <cmath>
@@ -112,56 +114,64 @@ std::int64_t businessInterest(core::SerialFieldType type, std::int64_t raw) noex
  * @param eventTime Independent FIELD metadata milliseconds.
  * @param exchange Syntactic record exchange or zero for composite.
  * @return Independent complete Summary or resource/allocation refusal.
+ * @tparam Price Select field pricing or construction after the same validation.
  */
-template <class Field>
-std::expected<Summary, MappingError> projectSummary(std::u16string_view symbol, std::span<const Field> fields,
-                                                    std::span<const std::optional<std::size_t>> selections,
-                                                    std::size_t symbolUnits, std::int64_t eventTime,
-                                                    char16_t exchange) {
-    if (symbol.size() > symbolUnits ||
-        (exchange && !market_symbols::hasExchangeCode(symbol) && symbolUnits - symbol.size() < 2)) {
+template <bool Price = false, class Field>
+detail::ProjectionResult<Price, Summary> projectSummary(std::u16string_view symbol, std::span<const Field> fields,
+                                                        std::span<const std::optional<std::size_t>> selections,
+                                                        std::size_t symbolUnits, std::int64_t eventTime,
+                                                        char16_t exchange) {
+    const auto construction =
+        market_symbols::detail::BorrowedMarketSymbolConstruction::forProjection(symbol, exchange, symbolUnits);
+
+    if (!construction) {
         return std::unexpected(MappingError::RESOURCE_LIMIT);
     }
 
-    const auto raw = [&](std::size_t index) {
-        return selections[index]
-                   ? detail::projectPhysicalInt(fields[*selections[index]].type, fields[*selections[index]].raw)
-                   : 0;
-    };
-    try {
-        Summary result;
-        result.symbol = exchange ? *market_symbols::changeExchangeCode(symbol, exchange) : std::u16string(symbol);
-        result.eventTime = eventTime;
-        result.dayId = raw(0);
-        result.prevDayId = raw(5);
-        result.flags = raw(9);
-        std::array<detail::BusinessNumericSnapshot, 6> snapshots{};
-        std::array<core::WideDecimal *, 6> targets{&result.dayOpenPrice,      &result.dayHighPrice,
-                                                   &result.dayLowPrice,       &result.dayClosePrice,
-                                                   &result.prevDayClosePrice, &result.prevDayVolume};
+    if constexpr (Price) {
+        return detail::priceFields(*construction);
+    } else {
+        const auto raw = [&](std::size_t index) {
+            return selections[index]
+                       ? detail::projectPhysicalInt(fields[*selections[index]].type, fields[*selections[index]].raw)
+                       : 0;
+        };
 
-        for (std::size_t index = 0; index < targets.size(); ++index) {
-            if (!selections[NUMERIC_SELECTIONS[index]]) {
-                continue;
+        try {
+            Summary result;
+            result.symbol = construction->materialize();
+            result.eventTime = eventTime;
+            result.dayId = raw(0);
+            result.prevDayId = raw(5);
+            result.flags = raw(9);
+            std::array<detail::BusinessNumericSnapshot, 6> snapshots{};
+            std::array<core::WideDecimal *, 6> targets{&result.dayOpenPrice,      &result.dayHighPrice,
+                                                       &result.dayLowPrice,       &result.dayClosePrice,
+                                                       &result.prevDayClosePrice, &result.prevDayVolume};
+
+            for (std::size_t index = 0; index < targets.size(); ++index) {
+                if (!selections[NUMERIC_SELECTIONS[index]]) {
+                    continue;
+                }
+
+                const auto &field = fields[*selections[NUMERIC_SELECTIONS[index]]];
+                *targets[index] = detail::projectPresentDecimal(field.type, field.raw);
+                snapshots[index] = {targets[index]->raw, detail::projectPresentBusinessDouble(field.type, field.raw)};
             }
 
-            const auto &field = fields[*selections[NUMERIC_SELECTIONS[index]]];
-            *targets[index] = detail::projectPresentDecimal(field.type, field.raw);
-            snapshots[index] = {targets[index]->raw, detail::projectPresentBusinessDouble(field.type, field.raw)};
+            if (selections[8]) {
+                const auto &field = fields[*selections[8]];
+                result.openInterest = businessInterest(field.type, field.raw);
+            }
+
+            result.businessNumericSnapshot = snapshots;
+
+            return result;
+        } catch (const std::bad_alloc &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
+        } catch (const std::length_error &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
         }
-
-        if (selections[8]) {
-            const auto &field = fields[*selections[8]];
-            result.openInterest = businessInterest(field.type, field.raw);
-        }
-
-        result.businessNumericSnapshot = snapshots;
-
-        return result;
-    } catch (const std::bad_alloc &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
-    } catch (const std::length_error &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
     }
 }
 } // namespace
@@ -252,15 +262,38 @@ std::expected<Summary, MappingError> PreparedSummary::map(std::u16string_view sy
     return projectSummary(symbol, values.values, mapping_.selections(), symbolUnits, eventTime, recordExchange_);
 }
 
+template <> struct detail::ProjectionFieldAccess::Mapper<PreparedSummary> {
+    /** @copydetails ProjectionFieldAccess::price(const PreparedSummary &, std::u16string_view, BorrowedRecordValueView,
+     * std::size_t, std::int64_t)
+     * @tparam Price Select pricing or ordinary DTO construction.
+     * @return Owning DTO or exact field backing, preserving original mapper refusals.
+     */
+    template <bool Price>
+    static detail::ProjectionResult<Price, Summary>
+    projectView(const PreparedSummary &prepared, std::u16string_view symbol, BorrowedRecordValueView values,
+                std::size_t symbolUnits, std::int64_t eventTime) {
+        auto validation = prepared.mapping_.validateView(values);
+
+        if (!validation) {
+            return std::unexpected(validation.error());
+        }
+
+        return projectSummary<Price>(symbol, values.values, prepared.mapping_.selections(), symbolUnits, eventTime,
+                                     prepared.recordExchange_);
+    }
+};
+
 std::expected<Summary, MappingError> PreparedSummary::mapView(std::u16string_view symbol,
                                                               BorrowedRecordValueView values, std::size_t symbolUnits,
                                                               std::int64_t eventTime) const {
-    auto validation = mapping_.validateView(values);
+    return detail::ProjectionFieldAccess::Mapper<PreparedSummary>::projectView<false>(*this, symbol, std::move(values),
+                                                                                      symbolUnits, eventTime);
+}
 
-    if (!validation) {
-        return std::unexpected(validation.error());
-    }
-
-    return projectSummary(symbol, values.values, mapping_.selections(), symbolUnits, eventTime, recordExchange_);
+detail::ProjectionFieldPrice detail::ProjectionFieldAccess::price(const PreparedSummary &prepared,
+                                                                  std::u16string_view symbol,
+                                                                  BorrowedRecordValueView values,
+                                                                  std::size_t symbolUnits, std::int64_t eventTime) {
+    return Mapper<PreparedSummary>::projectView<true>(prepared, symbol, std::move(values), symbolUnits, eventTime);
 }
 } // namespace org::ttldtor::qdcxx::events

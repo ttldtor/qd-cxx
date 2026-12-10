@@ -1,8 +1,10 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #pragma once
+#include <array>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -32,6 +34,13 @@ int compareBinaryToDecimal(double value, std::string_view text);
  * @throws std::length_error Temporary string exceeds its maximum size.
  */
 std::optional<double> parseJavaDouble(std::u16string_view value);
+/** Parse through the same numeric implementation using previously funded storage.
+ * @param value Borrowed UTF-16 text, not retained.
+ * @param scratch Caller-owned ASCII storage with at least value.size() slots; borrowed through return.
+ * @return Parsed reference value or nullopt for invalid syntax; performs no allocation.
+ * @throws std::length_error The supplied storage is too small.
+ */
+std::optional<double> parseJavaDouble(std::u16string_view value, std::span<char> scratch);
 /** @param value Any binary64 value.
  * @return Java signed64 narrowing: NaN zero, saturated overflow, truncation otherwise.
  */
@@ -42,4 +51,25 @@ std::int64_t javaLong(double value) noexcept;
  * @throws std::length_error Output exceeds string capacity.
  */
 std::u16string formatCandleDouble(double value);
+
+/** The digit engine emits at most 20 digits. Scientific notation adds a sign, point, E,
+ * exponent sign and at most three exponent digits (-324 through 308, plus rounding).
+ * Fixed notation has at most two leading fractional zeroes in the chosen magnitude interval.
+ * The extra two code units allow a Candle period's longest unit suffix.
+ */
+struct CandleNumberText {
+    static constexpr std::size_t DIGIT_ITERATIONS = 20;
+    static constexpr std::size_t NUMBER_UNITS = DIGIT_ITERATIONS + 7;
+    static constexpr std::size_t MAX_TYPE_SUFFIX = 2;
+    static constexpr std::size_t CAPACITY = NUMBER_UNITS + MAX_TYPE_SUFFIX;
+    std::array<char16_t, CAPACITY> units{};
+    std::size_t size = 0;
+
+    std::u16string_view view() const noexcept {
+        return {units.data(), size};
+    }
+};
+
+/** Render without allocations, using the same integer branch and digit engine as the owning adapter. */
+CandleNumberText renderCandleDouble(double value) noexcept;
 } // namespace org::ttldtor::qdcxx::detail

@@ -27,6 +27,7 @@ namespace org::ttldtor::qdcxx::mux {
 namespace detail {
 struct QueueReplaceAccess;
 struct QueueScheduleAccess;
+struct QueuePreOffer;
 /** Detached implementation type; no execution-owner access is exposed. */
 struct QueuePort;
 /** Detached implementation type; no execution-owner access is exposed. */
@@ -39,24 +40,48 @@ struct QueueOrigin;
 
 /** Local delivery errors; no value implies socket, wire or peer completion. */
 enum class QueueError {
-    INVALID_STATE,         ///< Empty owner or incompatible local lifecycle.
-    INVALID_CONFIGURATION, ///< Invalid capacities or unrepresentable requested backing.
-    INVALID_CLIENT,        ///< Foreign, closed or reused registration.
-    INVALID_EVENT,         ///< Not a complete admitted compatible source event.
-    INVALID_CONTEXT,       ///< Independent local provenance or invalid exact key.
-    INVALID_EPOCH,         ///< Foreign source epoch requires explicit reset before new admission.
-    REENTRANT,             ///< Recursive owner mutation/progress from a callback.
-    BUSY,                  ///< Pending event or mandatory owner phase prevents new source admission.
-    CLOSING,               ///< Ordinary command/data admission has closed.
-    COMMAND_LIMIT,         ///< No ordinary copied command slot.
-    RESULT_LIMIT,          ///< All finite completion slots remain pending or caller-retained.
-    RESOURCE_LIMIT,        ///< Client or aggregate requested reservation exceeded.
-    WORK_LIMIT,            ///< Retry with a new explicit turn; spent work is not refunded.
-    ALLOCATION_FAILURE,    ///< Allocation failed before the relevant transaction published.
-    IDENTITY_EXHAUSTED,    ///< Non-reused scalar identity cannot advance.
-    CALLBACK_FAILURE,      ///< Consumer threw; side effects are never retried.
-    SOURCE_FAILURE,        ///< Actual interest/collector component failed.
-    INVALID_SUBSCRIPTION   ///< Incoming batch action or family is incompatible with this queue.
+    INVALID_STATE,           ///< Empty owner or incompatible local lifecycle.
+    INVALID_CONFIGURATION,   ///< Invalid capacities or unrepresentable requested backing.
+    INVALID_CLIENT,          ///< Foreign, closed or reused registration.
+    INVALID_EVENT,           ///< Not a complete admitted compatible source event.
+    INVALID_CONTEXT,         ///< Independent local provenance or invalid exact key.
+    INVALID_EPOCH,           ///< Foreign source epoch requires explicit reset before new admission.
+    REENTRANT,               ///< Recursive owner mutation/progress from a callback.
+    BUSY,                    ///< Pending event or mandatory owner phase prevents new source admission.
+    CLOSING,                 ///< Ordinary command/data admission has closed.
+    COMMAND_LIMIT,           ///< No ordinary copied command slot.
+    RESULT_LIMIT,            ///< All finite completion slots remain pending or caller-retained.
+    RESOURCE_LIMIT,          ///< Client or aggregate requested reservation exceeded.
+    WORK_LIMIT,              ///< Retry with a new explicit turn; spent work is not refunded.
+    ALLOCATION_FAILURE,      ///< Allocation failed before the relevant transaction published.
+    IDENTITY_EXHAUSTED,      ///< Non-reused scalar identity cannot advance.
+    CALLBACK_FAILURE,        ///< Consumer threw; side effects are never retried.
+    SOURCE_FAILURE,          ///< Actual interest/collector component failed.
+    INVALID_SUBSCRIPTION,    ///< Incoming batch action or family is incompatible with this queue.
+    RESOURCE_POLICY_CONFLICT ///< Explicit resource selection conflicts with a named setting.
+};
+
+/** Configuration checkpoint for an explicit queue resource policy; no borrowed names are retained. */
+enum class QueueResourceSetting {
+    SOURCE_POLICY,             ///< This slice requires a STREAM collector using the matching byte policy.
+    SOURCE_STAGED_BYTES,       ///< Whole DATA owner cannot fit the collector's independent event region.
+    SOURCE_RECORDS,            ///< Replaced aggregate whole-event row setting must be zero.
+    ROUTE_RECORDS,             ///< Replaced aggregate route-row setting must be zero.
+    BATCH_RECORDS,             ///< Replaced aggregate callback-row setting must be zero.
+    CLEANUP_RECORDS,           ///< Replaced aggregate cleanup-row setting must be zero.
+    DATA_ITEMS,                ///< Replaced aggregate detached-record count must be zero.
+    BATCH_OWNERS,              ///< Replaced aggregate composite count must be zero.
+    ROUTE_WORK_BYTES,          ///< Source-route soft work quantum must be positive.
+    CLEANUP_WORK_BYTES,        ///< Cleanup soft work quantum must be positive.
+    CLIENT_DATA_ITEMS,         ///< Replaced registration record/slot count must be zero.
+    CLIENT_BATCH_OWNERS,       ///< Replaced registration composite count must be zero.
+    CLIENT_BATCH_RECORDS,      ///< Replaced registration callback-row count must be zero.
+    CLIENT_METADATA_BYTES,     ///< Complete fixed/control/data-metadata reservation must fit.
+    CLIENT_BATCH_RECORD_BYTES, ///< Existing callback record-byte window must be positive.
+    CLIENT_RECORD_BYTES,       ///< A registration's complete immutable-record backing capacity.
+    CLIENT_BATCH_BYTES,        ///< A registration's complete immutable-composite backing capacity.
+    RECORD_BYTES,              ///< Aggregate immutable-record backing capacity.
+    BATCH_BYTES                ///< Aggregate immutable-composite backing capacity.
 };
 /** Exact nested pure-component cause. */
 using QueueSourceError = std::variant<MuxError, core::SubscriptionError, collectors::StreamError,
@@ -64,8 +89,9 @@ using QueueSourceError = std::variant<MuxError, core::SubscriptionError, collect
 
 /** Typed local failure, optionally preserving an actual component error. */
 struct QueueFailure {
-    QueueError error;                       ///< Local category.
-    std::optional<QueueSourceError> source; ///< Actual nested error, never an invented exception message.
+    QueueError error;                              ///< Local category.
+    std::optional<QueueSourceError> source;        ///< Actual nested error, never an invented exception message.
+    std::optional<QueueResourceSetting> setting{}; ///< Named incompatible or insufficient policy setting, when known.
 };
 /** Result of a passive exact TICKER observation. */
 enum class TickerLatestObservation {
@@ -173,6 +199,12 @@ class QueueIdentity {
     [[nodiscard]] bool matches(const QueueIdentity &other) const noexcept;
 };
 
+/** Explicit STREAM work selection; storage remains in independent source/metadata/record/composite byte regions. */
+struct QueueByteResourcePolicy {
+    std::size_t routeWorkBytes;   ///< Positive soft source-route quantum; one complete item may exceed it.
+    std::size_t cleanupWorkBytes; ///< Positive soft cleanup quantum; hard backing and caller work remain enforced.
+};
+
 /** Explicit aggregate reservations; zero never means unlimited. */
 struct QueueLimits {
     std::size_t clients;        ///< Active plus retained retired registration generations.
@@ -188,6 +220,7 @@ struct QueueLimits {
     std::size_t resultSlots;    ///< Aggregate reserved pending/retained completion slots.
     std::size_t controlSlots;   ///< Two separate slots per activated generation.
     std::size_t residentBytes;  ///< All queue-owned requested blocks including STL controls; component scopes separate.
+    std::optional<QueueByteResourcePolicy> resourcePolicy{}; ///< Omitted retains all legacy count settings.
 };
 
 /** One registration's immutable maxima, reserved before activation. */
@@ -208,6 +241,7 @@ struct ClientLimits {
     std::size_t commandSymbolUnits;   ///< Fixed UTF16 capacity in each command slot.
     bool compactRecordArena = false;  ///< Charge and allocate each record's measured arena instead of its maximum.
     std::size_t batchRecordBytes = 0; ///< Selected record backing per batch; zero disables, first row always fits.
+    std::size_t metadataBytes = 0;    ///< Byte policy's complete fixed/control/data-array generation reservation.
 };
 
 /** Producer-local finite submit credits. */
@@ -465,6 +499,15 @@ struct ClientResources {
     std::size_t queuedCommands = 0;        ///< Ordinary accepted commands still awaiting application/cancellation.
     std::size_t resultSlotsInUse = 0;      ///< Pending or externally retained finite completion slots.
     std::size_t controlSlots = 0;          ///< Reserved reset and terminal control slots.
+    bool bytePolicy = false;               ///< Count fields were replaced by this generation's byte storage plan.
+    std::size_t metadataByteCapacity = 0;  ///< Complete configured fixed/control/data-metadata reservation.
+    std::size_t fixedControlBytes = 0;     ///< Actual fixed client/port/budget/context/mapping/command/result requests.
+    std::size_t dataMetadataByteCapacity = 0; ///< Independent remainder after fixed/control reservation.
+    std::size_t dataMetadataBackingBytes = 0; ///< Complete initialized data-slot array requests in that remainder.
+    std::size_t queueSlots = 0;               ///< Effective ring/STREAM-range positions derived from metadata bytes.
+    std::size_t recordByteCapacity = 0;       ///< Independent immutable-record backing capacity.
+    std::size_t batchByteCapacity = 0;        ///< Independent immutable-composite backing capacity.
+    std::size_t callbackByteWindow = 0;       ///< Soft selected-record backing window; first whole row may exceed it.
 };
 
 /** Immutable independently enforced capacities; byte subtotals exclude the separate desired-count scopes.
@@ -476,6 +519,12 @@ struct QueueCapacity {
     std::size_t collectorBytes = 0; ///< Collector byte ceiling, excluding its separate desired/session scopes.
     std::size_t desiredOwners = 0;  ///< Maximum simultaneous desired owners: one STREAM owner or source view slots.
     core::SubscriptionLimits desiredPerOwner{}; ///< Immutable count ceilings for each source desired owner.
+    std::optional<QueueByteResourcePolicy> resourcePolicy{}; ///< Accepted selection, detached from queue lifetime.
+    std::size_t fixedBytes = 0;                 ///< Actual queue-owner/context/route-scratch requested backing.
+    std::size_t sourceFixedBytes = 0;           ///< Collector object request, excluding its metadata/event regions.
+    std::size_t sourceMetadataBytes = 0;        ///< Collector's independent metadata byte capacity.
+    std::size_t sourceMetadataBackingBytes = 0; ///< Complete initialized collector frame/item array requests.
+    std::size_t sourceStagedBytes = 0;          ///< Collector's independent whole-event backing capacity.
 };
 
 /** Context known scopes; source events overlap the separately enforced session ledger. */
@@ -676,6 +725,17 @@ class MuxQueue {
      */
     enum class ProgressMode { NORMAL, RETAINED, DEFER_CALLBACKS };
     std::expected<QueueProgress, QueueFailure> progressImpl(QueueWork &work, ProgressMode mode);
+    /** Choose the callback representation and private hook before publishing a fully paid registration.
+     * @param limits Existing finite client reservations.
+     * @param consumer Ordinary callback owner.
+     * @param work Remaining registration work.
+     * @param publisherStream Whether the trusted compact publisher representation is required.
+     * @param preparation Optional prepaid pure transaction stored before client publication.
+     * @return Complete registration or original atomic refusal.
+     */
+    std::expected<MuxHandle, QueueFailure> openImpl(ClientLimits limits, const std::shared_ptr<MuxConsumer> &consumer,
+                                                    QueueWork &work, bool publisherStream,
+                                                    const std::shared_ptr<detail::QueuePreOffer> &preparation = {});
 
     public:
     /** Transfer serialized ownership.

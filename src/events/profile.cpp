@@ -1,6 +1,9 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/profile.hpp"
+#include "market_event_symbols.hpp"
+#include "owned_event_fields.hpp"
+#include "receiver_projection_fields.hpp"
 
 #include "decimal_projection.hpp"
 
@@ -178,18 +181,6 @@ template <typename Field> std::optional<std::u16string_view> borrowText(const Fi
     return std::u16string_view(*field.units);
 }
 
-/** Copy one already bounded nullable payload into its final event storage.
- * @param text Borrowed exact text; null and empty remain distinct.
- * @return Independently owned nullable text; allocation failure is handled by the projection boundary.
- */
-std::optional<std::u16string> ownText(std::optional<std::u16string_view> text) {
-    if (!text) {
-        return std::nullopt;
-    }
-
-    return std::u16string(*text);
-}
-
 /** Project validated Profile fields, copying text only into the complete owned event.
  * @tparam Field Canonical core FieldValue or FieldValueView.
  * @param symbol Borrowed exact UTF-16 symbol.
@@ -198,11 +189,12 @@ std::optional<std::u16string> ownText(std::optional<std::u16string_view> text) {
  * @param limits Maximum copied symbol, per-string and aggregate UTF-16 units.
  * @param eventTime Explicit caller metadata milliseconds, independent of business fields.
  * @return Complete owned Profile or resource/allocation error.
+ * @tparam Price Select field pricing or construction after the same validation.
  */
-template <typename Field>
-std::expected<Profile, MappingError> projectProfileFields(std::u16string_view symbol, std::span<const Field> fields,
-                                                          std::span<const std::optional<std::size_t>> selections,
-                                                          EventValueLimits limits, std::int64_t eventTime) {
+template <bool Price = false, typename Field>
+detail::ProjectionResult<Price, Profile> projectProfileFields(std::u16string_view symbol, std::span<const Field> fields,
+                                                              std::span<const std::optional<std::size_t>> selections,
+                                                              EventValueLimits limits, std::int64_t eventTime) {
     constexpr std::size_t STATUS_REASON_INDEX = 15;
     constexpr std::int64_t MILLISECONDS_PER_SECOND = 1000;
     const auto description = borrowText(fields[*selections[DESCRIPTION_INDEX]]);
@@ -225,55 +217,62 @@ std::expected<Profile, MappingError> projectProfileFields(std::u16string_view sy
         remainingUnits -= count;
     }
 
-    const auto raw = [&](std::size_t selection) -> std::int64_t {
-        if (!selections[selection]) {
-            return 0;
+    const auto primary = market_symbols::detail::BorrowedMarketSymbolConstruction::literal(symbol);
+
+    if constexpr (Price) {
+        return detail::priceFields(primary, description, statusReason);
+    } else {
+        const auto raw = [&](std::size_t selection) -> std::int64_t {
+            if (!selections[selection]) {
+                return 0;
+            }
+
+            const auto &field = fields[*selections[selection]];
+
+            return detail::projectPhysicalInt(field.type, field.raw);
+        };
+        std::array<detail::BusinessNumericSnapshot, 10> businessValues{};
+        const auto decimal = [&](std::size_t selection, std::size_t numericIndex) -> core::WideDecimal {
+            if (!selections[selection]) {
+                return {0};
+            }
+
+            const auto &field = fields[*selections[selection]];
+            const auto raw = field.raw;
+            const auto projected = detail::projectPresentDecimal(field.type, raw);
+            businessValues[numericIndex] = {projected.raw, detail::projectPresentBusinessDouble(field.type, raw)};
+
+            return projected;
+        };
+
+        try {
+            // Selection numbers follow the default declarations, independently of schema field positions.
+            Profile result{primary.materialize(),
+                           decimal(0, 0),
+                           decimal(1, 1),
+                           decimal(2, 2),
+                           decimal(3, 3),
+                           static_cast<std::int32_t>(raw(4)),
+                           decimal(5, 4),
+                           decimal(6, 5),
+                           decimal(7, 6),
+                           decimal(8, 7),
+                           decimal(9, 8),
+                           decimal(10, 9),
+                           raw(11) * MILLISECONDS_PER_SECOND,
+                           raw(12) * MILLISECONDS_PER_SECOND,
+                           static_cast<std::int32_t>(raw(13)),
+                           detail::owned_fields::ownNullableText(description),
+                           detail::owned_fields::ownNullableText(statusReason),
+                           eventTime};
+            result.businessNumericSnapshot = businessValues;
+
+            return result;
+        } catch (const std::bad_alloc &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
+        } catch (const std::length_error &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
         }
-
-        const auto &field = fields[*selections[selection]];
-
-        return detail::projectPhysicalInt(field.type, field.raw);
-    };
-    std::array<detail::BusinessNumericSnapshot, 10> businessValues{};
-    const auto decimal = [&](std::size_t selection, std::size_t numericIndex) -> core::WideDecimal {
-        if (!selections[selection]) {
-            return {0};
-        }
-
-        const auto &field = fields[*selections[selection]];
-        const auto raw = field.raw;
-        const auto projected = detail::projectPresentDecimal(field.type, raw);
-        businessValues[numericIndex] = {projected.raw, detail::projectPresentBusinessDouble(field.type, raw)};
-
-        return projected;
-    };
-    try {
-        // Selection numbers follow the default declarations, independently of schema field positions.
-        Profile result{std::u16string(symbol),
-                       decimal(0, 0),
-                       decimal(1, 1),
-                       decimal(2, 2),
-                       decimal(3, 3),
-                       static_cast<std::int32_t>(raw(4)),
-                       decimal(5, 4),
-                       decimal(6, 5),
-                       decimal(7, 6),
-                       decimal(8, 7),
-                       decimal(9, 8),
-                       decimal(10, 9),
-                       raw(11) * MILLISECONDS_PER_SECOND,
-                       raw(12) * MILLISECONDS_PER_SECOND,
-                       static_cast<std::int32_t>(raw(13)),
-                       ownText(description),
-                       ownText(statusReason),
-                       eventTime};
-        result.businessNumericSnapshot = businessValues;
-
-        return result;
-    } catch (const std::bad_alloc &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
-    } catch (const std::length_error &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
     }
 }
 } // namespace
@@ -289,15 +288,37 @@ std::expected<Profile, MappingError> PreparedProfile::map(std::u16string_view sy
     return projectProfileFields(symbol, values.values, mapping_.selections(), limits, eventTime);
 }
 
+template <> struct detail::ProjectionFieldAccess::Mapper<PreparedProfile> {
+    /** @copydetails ProjectionFieldAccess::price(const PreparedProfile &, std::u16string_view, BorrowedRecordValueView,
+     * EventValueLimits, std::int64_t)
+     * @tparam Price Select pricing or ordinary DTO construction.
+     * @return Owning DTO or exact field backing, preserving original mapper refusals.
+     */
+    template <bool Price>
+    static detail::ProjectionResult<Price, Profile>
+    projectView(const PreparedProfile &prepared, std::u16string_view symbol, BorrowedRecordValueView values,
+                EventValueLimits limits, std::int64_t eventTime) {
+        const auto validation = prepared.mapping_.validateView(values);
+
+        if (!validation) {
+            return std::unexpected(validation.error());
+        }
+
+        return projectProfileFields<Price>(symbol, values.values, prepared.mapping_.selections(), limits, eventTime);
+    }
+};
+
 std::expected<Profile, MappingError> PreparedProfile::mapView(std::u16string_view symbol,
                                                               BorrowedRecordValueView values, EventValueLimits limits,
                                                               std::int64_t eventTime) const {
-    const auto validation = mapping_.validateView(values);
+    return detail::ProjectionFieldAccess::Mapper<PreparedProfile>::projectView<false>(*this, symbol, std::move(values),
+                                                                                      limits, eventTime);
+}
 
-    if (!validation) {
-        return std::unexpected(validation.error());
-    }
-
-    return projectProfileFields(symbol, values.values, mapping_.selections(), limits, eventTime);
+detail::ProjectionFieldPrice detail::ProjectionFieldAccess::price(const PreparedProfile &prepared,
+                                                                  std::u16string_view symbol,
+                                                                  BorrowedRecordValueView values,
+                                                                  EventValueLimits limits, std::int64_t eventTime) {
+    return Mapper<PreparedProfile>::projectView<true>(prepared, symbol, std::move(values), limits, eventTime);
 }
 } // namespace org::ttldtor::qdcxx::events

@@ -4,6 +4,7 @@
 // One-shot creator allocations fail after caller options preparation; no worker or network starts.
 #include "qd/api/feed.hpp"
 
+#include "../../src/api/callback_execution.hpp"
 #include "bootstrap_lease.hpp"
 
 #include <cstdlib>
@@ -130,6 +131,77 @@ namespace bootstrap_allocations {
 int run() {
     namespace q = org::ttldtor::qdcxx;
     constexpr std::size_t MAXIMUM_CREATOR_ALLOCATION_SITES = 16;
+    {
+        using q::core::detail::RecordByteBudget;
+        RecordByteBudget callback(4096), retained(4096);
+        q::api::ReceivingConsumerBytes limits{};
+        limits.callbackBytes = 256;
+        limits.retainedBytes = 128;
+
+        for (std::size_t site = 0; site < 2; ++site) {
+            auto parent = std::make_shared<q::api::detail::RuntimeCallbackBytes>(8192, 4, 4);
+            remaining = site;
+            armed = true;
+            try {
+                auto pool = q::api::detail::CallbackSlotPool::create(parent);
+                armed = false;
+
+                return 23;
+            } catch (const std::bad_alloc &) {
+                armed = false;
+
+                if (parent->used.load() || parent->fixedBytes.load())
+                    return 24;
+            }
+        }
+
+        // Failed allocate_shared refunds its own slice; the stack reservation refunds only the untouched third control.
+        const auto charge = q::core::detail::recordControlBytes<int>(1);
+        {
+            q::client::detail::ReceiverFixedReservation fixed(callback.state(), 3 * charge);
+            auto first = fixed.allocate<int>(1);
+            remaining = 0;
+            armed = true;
+            try {
+                (void)fixed.allocate<int>(2);
+                armed = false;
+
+                return 25;
+            } catch (const std::bad_alloc &) {
+                armed = false;
+
+                if (callback.usedBytes() != 2 * charge || *first != 1)
+                    return 26;
+            }
+        }
+
+        if (callback.usedBytes())
+            return 27;
+
+        // Initialize the ABI measurement before arming the two real allocate_shared requests.
+        auto initial = q::api::detail::grantReceiverGeneration(callback.state(), retained.state(), limits, true);
+        initial = {};
+
+        for (std::size_t site = 0; site < 2; ++site) {
+            remaining = site;
+            armed = true;
+            try {
+                auto generation =
+                    q::api::detail::grantReceiverGeneration(callback.state(), retained.state(), limits, true);
+                armed = false;
+
+                return 21;
+            } catch (const q::api::Error &error) {
+                armed = false;
+
+                if (error.diagnostic().code != q::api::ErrorCode::ALLOCATION_FAILURE ||
+                    error.diagnostic().stage !=
+                        (site ? "receiving-byte-retained-grant" : "receiving-byte-callback-grant") ||
+                    callback.usedBytes() || retained.usedBytes())
+                    return 22;
+            }
+        }
+    }
     auto host = q::transport::RuntimeBootstrap::create();
 
     if (!host) {

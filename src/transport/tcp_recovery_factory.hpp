@@ -6,10 +6,25 @@
 #include "callback_retirement.hpp"
 #include "qd/transport/aggregation.hpp"
 #include "qd/transport/tcp_recovery.hpp"
+#include "source_recovery_profile.hpp"
 
 namespace org::ttldtor::qdcxx::transport::detail {
 
 class RecoveryCore;
+
+/** Caller-owned finite work seeds for a prepared byte-funded recovery and one serialized turn. */
+struct SourceRecoveryWork {
+    RecoveryPreparationWork preparation; ///< One owner preparation, including prepaid final retirement.
+    RecoveryTurnWork turn;               ///< Fresh turn limits; lane budgets retain their actual owner meanings.
+};
+
+/** Materialize caller-owned technical work without turning a work quantum into physical admission.
+ * @param profile Immutable capacities and session/runtime configuration retained by the endpoint.
+ * @param lanes Actual caller-selected queue credits in TICKER, STREAM, HISTORY order.
+ * @return Finite preparation and turn seeds; all arithmetic saturates instead of wrapping.
+ */
+[[nodiscard]] SourceRecoveryWork sourceRecoveryWork(const SourceRecoveryProfile &profile,
+                                                    const std::array<mux::QueueWork, 3> &lanes) noexcept;
 
 /** Private recovery assembly from stable process state, independent of its movable public facade. */
 struct TcpRecoveryFactory {
@@ -86,6 +101,25 @@ struct TcpRecoveryFactory {
     create(const BootstrapLease &bootstrap, const client::EndpointOptions &endpoint,
            std::vector<protocol::OutgoingRecord> &&blueprint, RecoveryQueues &&queues, const RecoveryOptions &options,
            RecoveryPreparationWork &work);
+
+    /** Prepare one source owner without native entry; queues transfer only after preparation succeeds.
+     * @param bootstrap Counted process borrow retained through native and callback retirement.
+     * @param profile Owning immutable configuration and physical source domains.
+     * @param queues Exact compatible family owners; preserved on preparation refusal.
+     * @param options Explicit scheduler, capability and selector policy.
+     * @param work Actual preparation credits; successful charges are never refunded.
+     * @param pressure Optional synchronous physical refusal discriminator; never retained by the factory.
+     * @return Prepared serialized owner, or typed refusal before any socket or resolver starts.
+     */
+    [[nodiscard]] static std::expected<TcpRecovery, RecoveryDiagnostic>
+    createForSource(const BootstrapLease &bootstrap, SourceRecoveryProfile profile, RecoveryQueues &&queues,
+                    const RecoveryOptions &options, RecoveryPreparationWork &work,
+                    core::detail::RecordBlockError *pressure = nullptr);
+    /** Observe control lifetime without keeping the recovery, its domains or callbacks alive.
+     * @param owner Existing facade, possibly empty after a move.
+     * @return Weak control lease; expiration proves final owner/control retirement.
+     */
+    [[nodiscard]] static std::weak_ptr<const void> weakControl(const TcpRecovery &owner) noexcept;
 
     private:
     friend class transport::TcpRecovery;

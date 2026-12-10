@@ -3,6 +3,8 @@
 #include "qd/events/nuam_order.hpp"
 #include "order_fields.hpp"
 #include "order_record_source.hpp"
+#include "owned_event_fields.hpp"
+#include "receiver_projection_fields.hpp"
 #include <new>
 #include <stdexcept>
 #include <utility>
@@ -44,8 +46,8 @@ constexpr std::array STRING_TYPES{core::SerialFieldType::UTF_CHAR_ARRAY, core::S
 constexpr std::array NUMERIC{Extra::TRIGGER_PRICE,    Extra::ORDER_QUANTITY,  Extra::DISPLAY_QUANTITY,
                              Extra::REFRESH_QUANTITY, Extra::LEAVES_QUANTITY, Extra::MATCHED_QUANTITY};
 
-template <class Field>
-std::expected<NuamOrder, MappingError>
+template <bool Price = false, class Field>
+detail::ProjectionResult<Price, NuamOrder>
 project(std::u16string_view symbol, std::span<const Field> fields, std::span<const std::optional<std::size_t>> selected,
         std::int32_t sourceId, EventValueLimits limits, std::int64_t eventTime, std::int32_t eventFlags) {
     if (symbol.size() > limits.symbolUnits || symbol.size() > limits.totalUnits)
@@ -54,9 +56,11 @@ project(std::u16string_view symbol, std::span<const Field> fields, std::span<con
     auto remaining = limits.totalUnits - symbol.size();
     constexpr std::array textFields{Extra::CLIENT_ID, Extra::ACCOUNT, Extra::CUSTOMER_INFO, Extra::EXCHANGE_INFO};
 
-    for (const auto field : textFields) {
-        const auto &value = fields[*selected[index(field)]];
-        const auto length = value.units ? value.units->size() : 0;
+    std::array<std::optional<std::u16string_view>, textFields.size()> texts{};
+
+    for (std::size_t i = 0; i < textFields.size(); ++i) {
+        texts[i] = fields[*selected[index(textFields[i])]].units;
+        const auto length = texts[i] ? texts[i]->size() : 0;
 
         if (length > limits.stringUnits || length > remaining)
             return std::unexpected(MappingError::RESOURCE_LIMIT);
@@ -68,55 +72,56 @@ project(std::u16string_view symbol, std::span<const Field> fields, std::span<con
     std::array<std::optional<std::size_t>, BASE_FIELDS> baseSelections{};
     std::ranges::copy(selected.first(BASE_FIELDS), baseSelections.begin());
     baseSelections[detail::order_fields::fieldIndex(detail::order_fields::OrderField::MARKET_MAKER)].reset();
-    auto base =
-        detail::order_fields::projectOrder(symbol, fields, baseSelections, sourceId, limits, eventTime, eventFlags);
+    auto base = detail::order_fields::projectOrder<Price>(symbol, fields, baseSelections, sourceId, limits, eventTime,
+                                                          eventFlags);
 
     if (!base)
         return std::unexpected(base.error());
 
-    try {
-        NuamOrder result;
-        static_cast<Order &>(result) = std::move(*base);
-        const auto raw = [&](Extra field) {
-            const auto &value = fields[*selected[index(field)]];
+    if constexpr (Price) {
+        return detail::priceAdditionalFields(*base, texts);
+    } else {
+        try {
+            NuamOrder result;
+            static_cast<Order &>(result) = std::move(*base);
+            const auto raw = [&](Extra field) {
+                const auto &value = fields[*selected[index(field)]];
 
-            return detail::projectPhysicalInt(value.type, value.raw);
-        };
-        result.actorId = raw(Extra::ACTOR);
-        result.participantId = raw(Extra::PARTICIPANT);
-        result.submitterId = raw(Extra::SUBMITTER);
-        result.onBehalfOfSubmitterId = raw(Extra::ON_BEHALF);
-        result.timeInForceData = raw(Extra::TIME_IN_FORCE_DATA);
-        result.triggerOrderBookId = raw(Extra::TRIGGER_BOOK);
-        result.triggerSessionType = raw(Extra::TRIGGER_SESSION);
-        result.nuamFlags = raw(Extra::FLAGS);
-        const std::array textTargets{&result.clientOrderId, &result.customerAccount, &result.customerInfo,
-                                     &result.exchangeInfo};
+                return detail::projectPhysicalInt(value.type, value.raw);
+            };
+            result.actorId = raw(Extra::ACTOR);
+            result.participantId = raw(Extra::PARTICIPANT);
+            result.submitterId = raw(Extra::SUBMITTER);
+            result.onBehalfOfSubmitterId = raw(Extra::ON_BEHALF);
+            result.timeInForceData = raw(Extra::TIME_IN_FORCE_DATA);
+            result.triggerOrderBookId = raw(Extra::TRIGGER_BOOK);
+            result.triggerSessionType = raw(Extra::TRIGGER_SESSION);
+            result.nuamFlags = raw(Extra::FLAGS);
+            const std::array textTargets{&result.clientOrderId, &result.customerAccount, &result.customerInfo,
+                                         &result.exchangeInfo};
 
-        for (std::size_t i = 0; i < textFields.size(); ++i) {
-            const auto &value = fields[*selected[index(textFields[i])]];
+            for (std::size_t i = 0; i < textFields.size(); ++i) {
+                *textTargets[i] = detail::owned_fields::ownNullableText(texts[i]);
+            }
 
-            if (value.units)
-                textTargets[i]->emplace(*value.units);
+            const std::array numericTargets{&result.triggerPrice,    &result.orderQuantity,  &result.displayQuantity,
+                                            &result.refreshQuantity, &result.leavesQuantity, &result.matchedQuantity};
+            std::array<detail::BusinessNumericSnapshot, NUMERIC.size()> snapshots{};
+
+            for (std::size_t i = 0; i < NUMERIC.size(); ++i) {
+                const auto &value = fields[*selected[index(NUMERIC[i])]];
+                *numericTargets[i] = detail::projectPresentDecimal(value.type, value.raw);
+                snapshots[i] = {numericTargets[i]->raw, detail::projectPresentBusinessDouble(value.type, value.raw)};
+            }
+
+            result.nuamNumericSnapshot = snapshots;
+
+            return result;
+        } catch (const std::bad_alloc &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
+        } catch (const std::length_error &) {
+            return std::unexpected(MappingError::ALLOCATION_FAILURE);
         }
-
-        const std::array numericTargets{&result.triggerPrice,    &result.orderQuantity,  &result.displayQuantity,
-                                        &result.refreshQuantity, &result.leavesQuantity, &result.matchedQuantity};
-        std::array<detail::BusinessNumericSnapshot, NUMERIC.size()> snapshots{};
-
-        for (std::size_t i = 0; i < NUMERIC.size(); ++i) {
-            const auto &value = fields[*selected[index(NUMERIC[i])]];
-            *numericTargets[i] = detail::projectPresentDecimal(value.type, value.raw);
-            snapshots[i] = {numericTargets[i]->raw, detail::projectPresentBusinessDouble(value.type, value.raw)};
-        }
-
-        result.nuamNumericSnapshot = snapshots;
-
-        return result;
-    } catch (const std::bad_alloc &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
-    } catch (const std::length_error &) {
-        return std::unexpected(MappingError::ALLOCATION_FAILURE);
     }
 }
 } // namespace
@@ -243,13 +248,38 @@ std::expected<NuamOrder, MappingError> PreparedNuamOrder::map(std::u16string_vie
     return project(symbol, values.values, mapping_.selections(), sourceId_, limits, eventTime, eventFlags);
 }
 
+template <> struct detail::ProjectionFieldAccess::Mapper<PreparedNuamOrder> {
+    /** @copydetails ProjectionFieldAccess::price(const PreparedNuamOrder &, std::u16string_view,
+     * BorrowedRecordValueView, EventValueLimits, std::int64_t, std::int32_t)
+     * @tparam Price Select pricing or ordinary DTO construction.
+     * @return Owning DTO or exact field backing, preserving original mapper refusals.
+     */
+    template <bool Price>
+    static detail::ProjectionResult<Price, NuamOrder>
+    projectView(const PreparedNuamOrder &prepared, std::u16string_view symbol, BorrowedRecordValueView values,
+                EventValueLimits limits, std::int64_t eventTime, std::int32_t eventFlags) {
+        if (const auto valid = prepared.mapping_.validateView(values); !valid)
+            return std::unexpected(valid.error());
+
+        return project<Price>(symbol, values.values, prepared.mapping_.selections(), prepared.sourceId_, limits,
+                              eventTime, eventFlags);
+    }
+};
+
 std::expected<NuamOrder, MappingError> PreparedNuamOrder::mapView(std::u16string_view symbol,
                                                                   BorrowedRecordValueView values,
                                                                   EventValueLimits limits, std::int64_t eventTime,
                                                                   std::int32_t eventFlags) const {
-    if (const auto valid = mapping_.validateView(values); !valid)
-        return std::unexpected(valid.error());
+    return detail::ProjectionFieldAccess::Mapper<PreparedNuamOrder>::projectView<false>(
+        *this, symbol, std::move(values), limits, eventTime, eventFlags);
+}
 
-    return project(symbol, values.values, mapping_.selections(), sourceId_, limits, eventTime, eventFlags);
+detail::ProjectionFieldPrice detail::ProjectionFieldAccess::price(const PreparedNuamOrder &prepared,
+                                                                  std::u16string_view symbol,
+                                                                  BorrowedRecordValueView values,
+                                                                  EventValueLimits limits, std::int64_t eventTime,
+                                                                  std::int32_t eventFlags) {
+    return Mapper<PreparedNuamOrder>::projectView<true>(prepared, symbol, std::move(values), limits, eventTime,
+                                                        eventFlags);
 }
 } // namespace org::ttldtor::qdcxx::events

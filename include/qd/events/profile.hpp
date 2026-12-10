@@ -121,6 +121,8 @@ struct Profile {
 
 /** Immutable Profile field selections tied to one validated local record context. */
 class PreparedProfile {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
 
     /** Take a complete independently owned field plan.

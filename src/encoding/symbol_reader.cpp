@@ -156,12 +156,6 @@ Result readSymbol(std::span<const std::byte> input, SymbolLimits limits, std::op
     const auto unitLimit = std::min(limits.codeUnits, limits.stateUnits);
     auto nextMru = mruFlags;
     try {
-        if constexpr (std::is_same_v<Value, PmrSymbolValue>) {
-            constexpr std::size_t MAX_PENTA_UNITS = 35 / GROUP_BITS;
-            const auto previousUnits = previous ? previous->units.size() : 0;
-            value.units.reserve(std::min(unitLimit, std::max({input.size(), previousUnits, MAX_PENTA_UNITS})));
-        }
-
         unsigned prefix;
 
         while (true) {

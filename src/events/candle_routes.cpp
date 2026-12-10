@@ -1,6 +1,7 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/candle_routes.hpp"
+#include "candle_restore_plan.hpp"
 
 #include "qd/events/market_event_symbols.hpp"
 
@@ -14,8 +15,6 @@ namespace org::ttldtor::qdcxx::events {
 namespace {
 using Symbol = std::optional<std::u16string_view>;
 using OwnedSymbol = std::optional<std::u16string>;
-constexpr char16_t FIRST_PRINTABLE = 0x20;
-constexpr char16_t LAST_PRINTABLE = 0x7e;
 const CandlePeriod MINUTE{1, CandleType::MINUTE};
 
 /** @param text Optional owning text, borrowed during the call.
@@ -23,16 +22,6 @@ const CandlePeriod MINUTE{1, CandleType::MINUTE};
  */
 Symbol view(const OwnedSymbol &text) noexcept {
     return text ? Symbol(*text) : std::nullopt;
-}
-
-/** Validate a printable exact selector using the Feed's accepted spelling domain.
- * @param text Borrowed non-null symbol.
- * @return True for a nonempty non-wildcard printable ASCII selector.
- */
-bool validSymbol(std::u16string_view text) noexcept {
-    return !text.empty() && text.front() != u'*' && std::ranges::all_of(text, [](char16_t unit) {
-        return unit >= FIRST_PRINTABLE && unit <= LAST_PRINTABLE;
-    });
 }
 
 /** Resolve an exact schema lookup name.
@@ -169,7 +158,7 @@ PreparedCandleRoutes::prepare(const core::LocalSchema &schema, std::span<const s
 std::expected<CandlePhysicalRoute, CandleRouteFailure> PreparedCandleRoutes::resolve(const CandleSymbol &symbol) const {
     const auto original = symbol.getSymbol();
 
-    if (!original || !validSymbol(*original))
+    if (!original || !detail::validPhysicalCandle(*original))
         return std::unexpected(CandleRouteFailure{CandleRouteError::INVALID_INPUT, {}, {}});
 
     if (original->size() > symbolUnits_)
@@ -211,7 +200,7 @@ std::expected<CandlePhysicalRoute, CandleRouteFailure> PreparedCandleRoutes::res
             physical.emplace(*original);
         }
 
-        if (!physical || !validSymbol(*physical))
+        if (!physical || !detail::validPhysicalCandle(*physical))
             return std::unexpected(CandleRouteFailure{CandleRouteError::INVALID_INPUT, chosen->recordId, {}});
 
         if (physical->size() > symbolUnits_)
@@ -235,7 +224,7 @@ PreparedCandleRoutes::restore(std::int32_t recordId, std::u16string_view physica
         return entry.recordId == recordId;
     });
 
-    if (found == entries_.end() || !validSymbol(physicalSymbol))
+    if (found == entries_.end() || !detail::validPhysicalCandle(physicalSymbol))
         return std::unexpected(CandleRouteFailure{CandleRouteError::INVALID_INPUT, recordId, {}});
 
     if (physicalSymbol.size() > symbolUnits_)
@@ -253,7 +242,7 @@ PreparedCandleRoutes::restore(std::int32_t recordId, std::u16string_view physica
         }();
         const auto text = logical.getSymbol();
 
-        if (!text || !validSymbol(*text))
+        if (!text || !detail::validPhysicalCandle(*text))
             return std::unexpected(CandleRouteFailure{CandleRouteError::INVALID_INPUT, recordId, {}});
 
         if (text->size() > symbolUnits_)
@@ -269,5 +258,33 @@ PreparedCandleRoutes::restore(std::int32_t recordId, std::u16string_view physica
     } catch (const std::out_of_range &) {
         return std::unexpected(CandleRouteFailure{CandleRouteError::INVALID_INPUT, recordId, {}});
     }
+}
+
+std::expected<CandleSymbol, CandleRouteFailure> detail::CandleRestore::restore(const PreparedCandleRoutes &routes,
+                                                                               std::int32_t recordId,
+                                                                               std::u16string_view physical,
+                                                                               const CandleFunding &funding) {
+    return restoreImpl<false>(routes, recordId, physical, funding);
+}
+
+std::expected<detail::CandleFieldPrice, CandleRouteFailure>
+detail::CandleRestore::price(const PreparedCandleRoutes &routes, std::int32_t recordId, std::u16string_view physical,
+                             const CandleFunding &funding) {
+    return restoreImpl<true>(routes, recordId, physical, funding);
+}
+
+template <bool Price>
+detail::CandleRestore::Result<Price>
+detail::CandleRestore::restoreImpl(const PreparedCandleRoutes &routes, std::int32_t recordId,
+                                   std::u16string_view physical, const CandleFunding &funding) {
+    const auto found = std::ranges::find(routes.entries_, recordId, &PreparedCandleRoutes::Entry::recordId);
+
+    if (found == routes.entries_.end() || !validPhysicalCandle(physical))
+        return std::unexpected(CandleRouteFailure{CandleRouteError::INVALID_INPUT, recordId, {}});
+
+    if (physical.size() > routes.symbolUnits_)
+        return std::unexpected(CandleRouteFailure{CandleRouteError::RESOURCE_LIMIT, recordId, {}});
+
+    return buildImpl<Price>(physical, found->period, found->price, routes.symbolUnits_, recordId, funding);
 }
 } // namespace org::ttldtor::qdcxx::events

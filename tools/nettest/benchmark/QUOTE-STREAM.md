@@ -16,6 +16,21 @@ existing profile. The generator's BATCH remains independent of both limits.
 `--clients N` selects 1 to 8 consumers. `--pending-records N` sets the input
 slots and `--delivery-bytes N` sets the per-peer byte-mode delivery window.
 
+Use `--byte-resources INPUT SOURCE` with `--stream-bytes` to admit complete
+publications against an INPUT byte budget. SOURCE sets the soft byte budget
+for one source service step. Each argument must be positive. This mode
+excludes `--pending-records`. The generator still submits BATCH rows per call.
+For example, the following unpaced publisher uses 8 MiB of INPUT, a 256 KiB
+source quantum and a 256 KiB per-peer delivery window.
+
+~~~sh
+qdcxx-quote-stream-nettest 7300 250000 0 8 --stream-bytes 8000 65536 --byte-resources 8388608 262144 --delivery-bytes 262144
+~~~
+
+Before the probe, `POLICY` reports the selected admission mode, effective INPUT
+capacity, source quantum or legacy row limit, generator batch size and any
+configured STREAM output limits. Record these settings with each comparison.
+
 ~~~sh
 qdcxx-quote-stream-nettest 7300 250000 50000 8
 javac -cp "$QD_CLASSPATH" -d classes tools/nettest/benchmark/StreamReceiver.java

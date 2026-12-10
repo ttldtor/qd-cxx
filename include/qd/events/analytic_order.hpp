@@ -30,6 +30,8 @@ struct AnalyticOrder : Order {
 
 /** Immutable complete-field analytic mapper, independent of source schema and cursor lifetime. */
 class PreparedAnalyticOrder {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
     std::int32_t sourceId_;
     /** @param mapping Independently owned complete shape and selections.

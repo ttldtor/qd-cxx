@@ -13,9 +13,11 @@ command/delivery completion does not establish socket writes, peer application o
 
 | Factory | Actual source and routing |
 | --- | --- |
-| `createStream` | One union [StreamCollector](../subscriptions/STREAM-COLLECTOR.md); each bounded source chunk publishes to all healthy selected clients atomically |
+| `createStream` | One union [StreamCollector](../subscriptions/STREAM-COLLECTOR.md); legacy count policy publishes each bounded source chunk to all healthy selected clients atomically; byte policy publishes an independent fitting prefix for each selected client |
 | `createTicker` | One shared [TickerCollector](../subscriptions/TICKER-COLLECTOR.md), with an actual independent source view per client |
 | `createHistory` | One shared [HistoryCollector](../subscriptions/HISTORY-COLLECTOR.md), with an actual independent source view per client |
+
+Whole source-event admission remains atomic under both policies. Byte-policy client publication commits independent prefixes without silently dropping selected rows; a later client refusal does not undo another client's committed prefix.
 
 The queue reuses the collectors' cache/snapshot/transaction semantics. It does not fork their
 algorithms or interpret business values. Detached records retain exact context, symbol, generic
@@ -460,3 +462,99 @@ method introduces no wire flags, business event source or execution thread.
 Ordinary `progress()` remains unchanged. Retained values/epochs and their original
 charges remain valid. Explicit final drain after a pause must keep the same origin
 gate so close cannot re-enable a previously fenced live FIFO.
+
+## Explicit STREAM byte policy
+
+An optional trailing `QueueLimits::resourcePolicy = QueueByteResourcePolicy{routeWorkBytes,
+cleanupWorkBytes}` selects the STREAM byte profile with a matching byte-profile collector. Both work
+quanta must be positive. A complete first item may exceed a soft quantum; it may never exceed a hard
+capacity or caller work credit. This profile does not migrate TICKER/HISTORY or alter omitted legacy
+options. The replaced aggregate fields `sourceRecords`, `routeRecords`, `batchRecords`, `cleanupRecords`,
+`dataItems`, `batchOwners` and per-client `dataItems`, `batchOwners`, `batchRecords` must all be zero.
+Conflicts carry their named `QueueResourceSetting`. Record-field/text/arena and command/result settings
+keep their existing meanings. The existing positive `batchRecordBytes` supplies the callback record-byte
+window; there is no second callback-byte setting.
+
+Each registration reserves its complete `metadataBytes` before activation. Its fixed/control requests
+include Client, port, pure budget, contexts/mappings, commands, results and their control allocations.
+The remaining bytes pay the complete paired record-link, projection/selection and STREAM-range arrays;
+their actual element sizes determine `queueSlots`. `resources(client)` reports configured metadata,
+fixed/control, data remainder and actual data backing separately. Arrays do not each spend the same
+full metadata capacity. `recordBytes` and `batchBytes` independently pay immutable records/payload
+leases and composite control/view/root/range requests, including detached retention. None is an
+additional promise of the same backing. Source fixed/metadata/staged regions are reported separately
+by `capacity()`; the queue and desired/session scopes retain their documented boundaries.
+
+The whole event is admitted atomically into the existing source collector. One prepared source offer
+then has paid per-registration cursors. Each client publishes its own fitting prefix in FIFO order;
+another client's small queue never chooses the healthy client's source/service quantum. Packed logical
+rows occupy one physical range link, while copied rows use their real per-row links. Conditional whole
+owner sharing includes its binding and cold accounting metadata; selected-row copying remains the
+fallback when retaining that larger owner would reject a fitting subset. No second decode is performed.
+An already paid same-registration lease is held strongly through preflight and candidate construction.
+Its backing is not charged again: only the additional run/row/root metadata must fit. A failed cold
+upper bound alone cannot prove hard pressure when this retained representation is available.
+
+The byte profile indexes live accounting owners by immutable backing identity in each queue ledger.
+The backing's global weak hint is only a shortcut: sharing that backing with another Mux cannot hide an
+owner still paid by this ledger. The index retains weak identity and pure accounting only. Final owner
+release unlinks its registration before releasing the backing; index allocation, deallocation and final
+owner release run outside the index mutex. Fixed empty-index storage and each actual value node are
+included in the corresponding fixed and record-byte domains.
+
+A homogeneous packed prefix pins each consecutive backing group once, then constructs one exact run.
+Planning is linear in rows and fields, with logarithmic indexed-owner lookup per group and configured
+client-cache initialization/disposal work for each cold backing. It does not repeatedly construct and
+shrink trial prefixes. Cold cache slots, node preparation and rollback/disposal work are paid before
+allocation; work refusal preserves the unpublished prefix and already committed client cursors.
+
+A queued SDK prefix that an active callback can release yields that client's cursor until the callback
+phase. Actual PAUSE or externally retained hard pressure keeps the existing isolated overflow outcome.
+`progressWithoutCallbacks()` remains an explicit callback fence. Callback selection includes the actual
+composite view and root/range geometry; a larger soft window cannot require an oversized composite.
+Allocation/work failure rolls back the current unpublished prefix, preserving earlier client commits.
+
+The minimum completed cursor is used only to release source ownership, never to size service. Partial
+source ACK preserves the suffix, including withdrawn cells; if all participants are excluded it consumes
+the rest without inventing client delivery. ACK work exhaustion retries consumption without replaying
+committed clients. Source and per-client delivery/discard counters remain separate. The complete source
+event credit lasts until its final source row or funded discard, independently of callback release.
+
+ABORT immediately fences that client's callbacks and excludes its cursor. Its cleanup/control processing
+continues, but shared desired clear and both synchronization paths wait for the active borrowed offer;
+healthy peers are not first marked sync-blocked. Terminal publication follows actual removal. GRACEFUL
+includes the entire finite admitted source, rather than the current service prefix. Global reset/ABORT
+funds source/transient disposal before invalidating the offer. Detached values preserve their original
+generation; a reused slot cannot inherit a previous cursor. These continuation rules apply only to the
+explicit byte profile; the count profile keeps its existing all-client route action.
+
+## Internal pre-offer preparation
+
+A private, explicitly installed receiver adapter may prepare one prospective selection before any
+irreversible FIFO consumption. The borrow exposes exact ordinary projection masks and metadata or
+compact STREAM ranges; it cannot retain generic backing. Its liability includes the complete
+transitive owner graph, including every backing of a partially selected shared run, and the batch
+control/arrays. Shared owners are priced once. Existing queue grants pay prospective pins; a generic
+retention adapter must prepay its separate escrow before committing. A typed-only adapter offers no
+such generic retention contract.
+
+Temporary callback/retention occupancy and attempted-work refusal leave logical FIFO ownership,
+remaining projection masks, callback counts and in-flight counters unchanged. Unarmed preparation
+is aborted without acknowledging delivery or posting a host task. After preparation, the adapter
+revalidates its epoch, desired, listener and close fences under SDK endpoint-before-subscription
+locks. A stack-only, single-attempt no-fail consume token then transfers the selected FIFO prefix,
+updates in-flight accounting, and lets the adapter arm exactly one completion before unlocking.
+Any fence refusal precedes consumption. Application invocation and host posting remain after that
+unlock, under the existing postcommit cancellation and after-return rules. Source ACK remains the
+separate acknowledgement of already enqueued source rows.
+
+This private seam preserves ordinary legacy dispatch when no adapter is installed. It does not
+qualify or enable the ordinary Feed byte-policy endpoint; that integration retains its explicit
+unsupported guard until its independent output-allocation and adapter checks are complete.
+
+Pre-offer graph pricing follows physical allocation ownership. Shared ordinary rows have no
+independent payload arena request even when their legacy logical `arenaSize` is nonzero. A record
+allocated inside a shared slab pins that slab's full capacity and slab control, including alignment
+and other row-control slices; this physical backing is priced once across selected roots. Independent
+record controls/arenas and distinct shared payload leases are added only where actually owned.
+Existing legacy row admission and callback-window reservation meanings remain separate.

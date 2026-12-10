@@ -1,8 +1,12 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#if defined(QDCXX_TEST_FUNDED_CATALOG)
+#    include "../../src/api/receiving_byte_catalog.hpp"
+#endif
 #include "../../src/collectors/history_replace.hpp"
 #include "../../src/collectors/history_replay.hpp"
+#include "../../src/protocol/stripe_event_access.hpp"
 #include "qd/collectors/history.hpp"
 #include "qd/encoding/char_array.hpp"
 #include "qd/encoding/compact.hpp"
@@ -43,6 +47,23 @@ namespace q = org::ttldtor::qdcxx::events;
 using Error = s::HistoryError;
 bool failAllocations = false;         ///< Enabled only around an explicit production operation.
 std::size_t allocationsRemaining = 0; ///< Successful ordinary allocation requests allowed before failure.
+
+struct CatalogRetirementProbe {
+    bool record = false;
+    void *last = nullptr;
+    void *target = nullptr;
+    std::weak_ptr<const void> identity;
+    bool observed = false;
+    bool catalogAlive = false;
+} catalogRetirement;
+
+/** Observe only the final desired array's physical release, without assertions or allocation inside delete. */
+void observeCatalogRetirement(void *pointer) noexcept {
+    if (pointer && pointer == catalogRetirement.target) {
+        catalogRetirement.observed = true;
+        catalogRetirement.catalogAlive = !catalogRetirement.identity.expired();
+    }
+}
 
 /** Narrow allocation failure injection, disabled before any assertion executes. */
 struct AllocationFault {
@@ -339,6 +360,34 @@ Fixture fixture(bool store = false, s::HistoryLimits bounds = limits(), std::spa
     return {std::move(local), std::move(live), std::move(*collector)};
 }
 
+#if defined(QDCXX_TEST_FUNDED_CATALOG)
+/** Attach a real funded schema, byte ledger and native live decoder to the conformance fixture. */
+s::detail::NativeFamilyCatalog historyCatalog(const c::LocalSchema &local) {
+    namespace api = org::ttldtor::qdcxx::api;
+    api::EventRegistryWork registryWork{};
+    auto registration = api::EventRegistry::create(local, {}, {}, registryWork);
+    REQUIRE(registration);
+    c::detail::RecordByteBudget input(4 * 1024 * 1024);
+    auto owner = api::detail::retainReceivingRegistry(*registration, input.state());
+    REQUIRE(owner);
+
+    return {api::detail::receivingSchemaOrigin(*owner), input.state()};
+}
+
+Fixture nativeFixture(const s::detail::NativeCollectorDomains &domains, bool store = false,
+                      std::span<const std::int32_t> retransmit = {}) {
+    auto local = schema();
+    auto live = session(local);
+    auto catalog = historyCatalog(local);
+    auto work = turn();
+    auto history = s::detail::HistoryReplaceAccess::createBytes(
+        catalog, domains, {store, 100, 10000, c::SubscriptionSelectorPolicy::EXACT_ONLY, retransmit}, work);
+    REQUIRE(history);
+
+    return {std::move(local), std::move(live), std::move(*history)};
+}
+#endif
+
 /** Open a bounded projection.
  * @param f Serialized graph.
  * @param snapshot True for snapshot/transaction flags.
@@ -415,6 +464,507 @@ std::vector<Output> drain(Fixture &f, const s::HistoryViewToken &view, std::size
     return out;
 }
 } // namespace
+
+#if defined(QDCXX_TEST_FUNDED_CATALOG)
+TEST_CASE("byte HISTORY keeps signed snapshots, transaction boundaries and independent views" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    constexpr std::size_t ROOM = 4 * 1024 * 1024;
+    c::detail::RecordByteBudget index(ROOM), resident(ROOM), payload(ROOM);
+    {
+        auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+        auto f = nativeFixture(domains);
+        auto a = open(f);
+        auto b = open(f);
+        add(f, a, -4);
+        add(f, b, -4);
+        send(f, {{0, u"ALPHA", 4, 40, 4}, {0, u"ALPHA", -1, 10, 0}, {0, u"ALPHA", -4, 0, 10}});
+        auto seed = drain(f, a);
+        REQUIRE(seed.size() == 3);
+        CHECK(seed.front().flags == 4);
+        CHECK(seed[1].time == -1);
+        CHECK(seed.back().flags == 10);
+        REQUIRE(drain(f, b).size() == 3);
+        REQUIRE(payload.usedBytes() > 0);
+        auto work = turn();
+        auto query = f.history.retainedRange({{f.schema.recordContext(0), u"ALPHA"}, -4, 4, 10}, work);
+        REQUIRE(query);
+        CHECK(query->state == s::HistoryRetainedState::COMPLETE);
+        CHECK(query->rows.size() == 2);
+        send(f, {{0, u"ALPHA", 4, 41, 1}});
+        auto update = drain(f, a);
+        REQUIRE(update.size() == 1);
+        CHECK(update.front().flags == 1);
+        CHECK(f.history.pendingCount(b) == 1);
+        send(f, {{0, u"ALPHA", -1, 11, 0}});
+        auto end = drain(f, a);
+        REQUIRE(end.size() == 1);
+        CHECK(end.front().flags == 0);
+        CHECK(drain(f, b).size() == 2);
+        REQUIRE(f.history.reset(work));
+        CHECK(payload.usedBytes() == 0);
+    }
+    CHECK(resident.usedBytes() == 0);
+    CHECK(index.usedBytes() == 0);
+}
+
+TEST_CASE("byte HISTORY captures a snipped retained range, retransmits and resets under occupied grants" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    constexpr std::size_t ROOM = 4 * 1024 * 1024;
+    c::detail::RecordByteBudget index(ROOM), resident(ROOM), payload(ROOM);
+    auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+    std::array<std::int32_t, 1> selected{0};
+    auto f = nativeFixture(domains, false, selected);
+    selected[0] = 1;
+    auto work = turn();
+    auto view = open(f);
+    add(f, view, -9);
+    send(f, {{0, u"ALPHA", 5, 20, 4}, {0, u"ALPHA", -2, 21, 16}});
+    const auto values = drain(f, view);
+    REQUIRE(values.size() == 2);
+    CHECK((values.back().flags & 16) != 0);
+
+    struct Capture {
+        std::array<std::int64_t, 2> times{};
+        std::size_t required = 0;
+        std::size_t count = 0;
+        bool refuse = false;
+    } output;
+
+    const s::HistoryRetainedQuery query{{f.schema.recordContext(0), u"ALPHA"}, -9, 6, 10};
+    auto capture = [&](bool refuse) {
+        output.refuse = refuse;
+
+        return s::detail::HistoryReplaceAccess::retained(
+            f.history, query, work, &output,
+            [](void *raw, std::size_t count) -> std::expected<void, s::HistoryFailure> {
+                auto &out = *static_cast<Capture *>(raw);
+                out.required = count;
+
+                if (out.refuse || count > out.times.size()) {
+                    return std::unexpected(s::HistoryFailure{Error::RESOURCE_LIMIT, {}});
+                }
+
+                return {};
+            },
+            [](void *raw, const s::HistoryRetainedRecord &row) {
+                auto &out = *static_cast<Capture *>(raw);
+                out.times[out.count++] = row.rawTime;
+            });
+    };
+    CHECK_FALSE(capture(true));
+    REQUIRE(output.required == 2);
+    CHECK(output.count == 0);
+    auto kept = [&] {
+        AllocationFault witness(0);
+
+        return capture(false);
+    }();
+    REQUIRE(kept);
+    CHECK(*kept == s::HistoryRetainedState::TRUNCATED);
+    CHECK(output.count == 2);
+    send(f, {{0, u"ALPHA", 5, 22, 4}});
+    const auto replay = drain(f, view);
+    REQUIRE(replay.size() == 1);
+    CHECK((replay.front().flags & 4) != 0);
+    c::detail::RecordByteReservation all(resident.state(), ROOM - resident.usedBytes());
+    auto reset = [&] {
+        AllocationFault witness(0);
+
+        return f.history.reset(work);
+    }();
+    REQUIRE(reset);
+    CHECK(payload.usedBytes() == 0);
+    CHECK(f.history.pointCount() == 0);
+    REQUIRE(f.history.acknowledgeReset(reset->sequence));
+    all = {};
+    send(f, {{0, u"ALPHA", -3, 11, 4}});
+    REQUIRE(drain(f, view).size() == 1);
+}
+
+TEST_CASE("byte HISTORY factory qualifies the full initial graph before allocation and releases failed attempts" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    constexpr std::size_t ROOM = 4 * 1024 * 1024;
+    constexpr auto ALL = std::numeric_limits<std::size_t>::max();
+    const auto catalog = historyCatalog(schema());
+    auto run = [&](std::size_t cap, std::size_t ordinal, bool shortByOne) {
+        c::detail::RecordByteBudget index(ROOM), resident(cap), payload(ROOM);
+        auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+        const auto book = resident.usedBytes();
+        auto work = turn();
+        const std::array<std::int32_t, 1> selected{0};
+        const s::HistoryOptions options{false, 100, 10000, c::SubscriptionSelectorPolicy::EXACT_ONLY, selected};
+        c::detail::RecordBlockError reason{};
+        std::size_t peak = 0;
+        std::size_t observed = 0;
+        {
+            auto history = [&] {
+                AllocationFault witness(ordinal);
+
+                return s::detail::HistoryReplaceAccess::createBytes(catalog, domains, options, work, &reason);
+            }();
+            observed = ordinal - allocationsRemaining;
+
+            if (shortByOne) {
+                REQUIRE_FALSE(history);
+                CHECK(reason == c::detail::RecordBlockError::CAPACITY_EXCEEDED);
+                CHECK(observed == 0);
+            } else if (ordinal != ALL) {
+                REQUIRE_FALSE(history);
+                CHECK(history.error().error == Error::ALLOCATION_FAILURE);
+            } else {
+                REQUIRE(history);
+            }
+
+            peak = resident.state()->peak.load();
+            CHECK(payload.usedBytes() == 0);
+        }
+        CHECK(resident.usedBytes() == book);
+
+        return std::pair{peak, observed};
+    };
+    const auto [peak, allocations] = run(ROOM, ALL, false);
+    REQUIRE(allocations > 0);
+    run(peak, ALL, false);
+    run(peak - 1, ALL, true);
+
+    for (std::size_t n = 0; n < allocations; ++n) {
+        CAPTURE(n);
+        run(peak, n, false);
+    }
+}
+
+TEST_CASE("byte HISTORY shares the desired index and rejects mutations until the prepared replacement settles" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    constexpr std::size_t ROOM = 4 * 1024 * 1024;
+    c::detail::RecordByteBudget index(ROOM), resident(ROOM), payload(ROOM);
+    auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+    auto f = nativeFixture(domains);
+    auto work = turn();
+    auto coreWork = command();
+    c::detail::RecordBlockError reason{};
+    const auto initialResident = resident.usedBytes();
+    {
+        c::detail::RecordByteReservation occupied(index.state(), ROOM);
+        auto view = s::detail::HistoryReplaceAccess::open(f.history, {true}, work, &reason);
+        REQUIRE_FALSE(view);
+        CHECK(reason == c::detail::RecordBlockError::WOULD_BLOCK);
+        CHECK(resident.usedBytes() == initialResident);
+    }
+    auto a = open(f);
+    auto b = open(f);
+    const c::SubscriptionRequest two[]{{{f.schema.recordContext(0), u"ALPHA"}, -10},
+                                       {{f.schema.recordContext(0), u"BRAVO"}, 0}};
+    const auto prior = index.usedBytes();
+    {
+        c::detail::RecordByteReservation occupied(index.state(), ROOM - prior);
+        auto change = s::detail::HistoryReplaceAccess::prepare(f.history, a, two, coreWork, work, false, &reason);
+        REQUIRE_FALSE(change);
+        CHECK(reason == c::detail::RecordBlockError::WOULD_BLOCK);
+    }
+
+    for (const bool publish : {false, true}) {
+        auto change = s::detail::HistoryReplaceAccess::prepare(f.history, a, two, coreWork, work, false, &reason);
+        REQUIRE(change);
+        REQUIRE(s::detail::HistoryReplaceAccess::entries(*change).size() == 2);
+        CHECK_FALSE(f.history.closeView(b, work));
+        CHECK_FALSE(f.history.reset(work));
+        CHECK_FALSE(f.history.front(a, work));
+        const Input input[]{{0, u"ALPHA", -1, 41, 4}};
+        auto frame = admit(f.live, data(input));
+        auto denied = f.history.stage(std::move(frame), work);
+        REQUIRE_FALSE(denied);
+        CHECK(denied.error().error == Error::INVALID_STATE);
+        CHECK(frame.residentBytes() > 0);
+
+        if (publish) {
+            (void)s::detail::HistoryReplaceAccess::commit(f.history, std::move(*change));
+            REQUIRE(f.history.stage(std::move(frame), work));
+        }
+    }
+
+    REQUIRE(drain(f, a).size() == 1);
+    auto closed = [&] {
+        AllocationFault witness(0);
+
+        return f.history.closeView(a, work);
+    }();
+    REQUIRE(closed);
+    CHECK(f.history.pointCount() == 0);
+    CHECK_FALSE(f.history.desired(a));
+    REQUIRE(f.history.closeView(b, work));
+    CHECK(index.usedBytes() == 0);
+    auto reopened = open(f);
+    CHECK_FALSE(f.history.desired(a));
+    REQUIRE(f.history.desired(reopened));
+}
+
+TEST_CASE("byte HISTORY can exceed the count profile's views partitions and points" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    constexpr std::size_t ROOM = 64 * 1024 * 1024;
+    c::detail::RecordByteBudget index(ROOM), resident(ROOM), payload(ROOM);
+    auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+    auto f = nativeFixture(domains, true);
+    auto source = liveLimits();
+    source.residentBytes = ROOM;
+    f.live = session(f.schema, source);
+    auto work = turn();
+    std::vector<s::HistoryViewToken> views;
+
+    for (std::size_t v = 0; v <= limits().viewSlots; ++v) {
+        views.push_back(open(f));
+    }
+
+    for (std::size_t n = 0; n <= limits().partitions; ++n) {
+        std::u16string symbol(limits().symbolUnitsPerPartition + 1, u'Z');
+        symbol.front() = static_cast<char16_t>(u'A' + n);
+        add(f, views.front(), 0, 0, symbol);
+    }
+
+    CHECK(f.history.desired(views.front())->entries().size() > limits().partitions);
+
+    for (std::size_t offset = 0; offset <= limits().points; offset += 16) {
+        std::array<Input, 16> rows{};
+
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            rows[i] = {0, u"ALPHA", static_cast<std::int64_t>(offset + i), 11, 0};
+        }
+
+        auto frame = admit(f.live, ::data(std::span<const Input>(rows)));
+        auto credited = turn();
+        REQUIRE(f.history.stage(std::move(frame), credited));
+    }
+
+    CHECK(f.history.pointCount() > limits().points);
+
+    for (auto &v : views) {
+        REQUIRE(f.history.closeView(v, work));
+    }
+
+    CHECK(index.usedBytes() == 0);
+    CHECK(f.history.pointCount() > limits().points);
+}
+
+TEST_CASE("byte HISTORY growth faults preserve the prior borrowed offer and permit an exact retry" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    constexpr std::size_t ROOM = 4 * 1024 * 1024;
+    constexpr auto NO_FAULT = std::numeric_limits<std::size_t>::max();
+    auto run = [&](std::size_t ordinal) {
+        c::detail::RecordByteBudget index(ROOM), resident(ROOM), payload(ROOM);
+        auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+        auto f = nativeFixture(domains);
+        auto view = open(f);
+        add(f, view);
+        send(f, {{0, u"ALPHA", 3, 30, 4}, {0, u"ALPHA", 0, 0, 10}});
+        auto work = turn();
+        auto offer = f.history.front(view, work);
+        REQUIRE(offer);
+        REQUIRE(*offer);
+        const auto *fields = (**offer).record.fields.data();
+        const auto before = resident.usedBytes();
+        const auto dataBytes = payload.usedBytes();
+        const Input rows[]{{0, u"ALPHA", 3, 31, 1}, {0, u"ALPHA", 5, 50, 0}};
+        auto next = admit(f.live, data(rows));
+        auto changed = [&] {
+            AllocationFault witness(ordinal);
+
+            return f.history.stage(std::move(next), work);
+        }();
+        const auto observed = ordinal - allocationsRemaining;
+
+        if (ordinal == NO_FAULT) {
+            REQUIRE(changed);
+            CHECK(changed->changedPoints == 2);
+
+            return observed;
+        }
+
+        REQUIRE_FALSE(changed);
+        CHECK(changed.error().error == Error::ALLOCATION_FAILURE);
+        CHECK(next.residentBytes() > 0);
+        CHECK(f.history.state() == s::HistoryState::CURRENT);
+        CHECK(fields[2].raw == 30);
+        CHECK(resident.usedBytes() == before);
+        CHECK(payload.usedBytes() == dataBytes);
+        REQUIRE(f.history.pop(view, work));
+        REQUIRE(f.history.stage(std::move(next), work));
+        CHECK(f.history.pointCount() == 2);
+
+        return observed;
+    };
+    const auto n = run(NO_FAULT);
+    REQUIRE(n > 0);
+
+    for (std::size_t i = 0; i < n; ++i) {
+        CAPTURE(i);
+        run(i);
+    }
+}
+
+TEST_CASE("byte HISTORY preserves shared STALE and temporary retry at the actual source overlap" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    using Reason = c::detail::RecordBlockError;
+    constexpr std::size_t ROOM = 4 * 1024 * 1024;
+    const auto run = [&](std::size_t byteLimit, bool foreign, bool permanent, bool total) {
+        c::detail::RecordByteBudget index(ROOM), resident(total ? byteLimit : ROOM), payload(total ? ROOM : byteLimit);
+        auto &selected = total ? resident : payload;
+        auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+        auto f = nativeFixture(domains, true);
+        send(f, {{0, u"ALPHA", -3, 13, 4}});
+        const Input rows[]{{0, u"ALPHA", -3, 15, 0}};
+        auto event = admit(f.live, data(rows));
+        auto work = turn();
+        c::detail::RecordByteReservation loan;
+
+        if (foreign) {
+            loan = c::detail::RecordByteReservation(selected.state(), 1);
+        }
+
+        Reason reason{};
+        auto next = s::detail::HistoryReplaceAccess::stage(f.history, std::move(event), work, &reason);
+
+        if (permanent || foreign) {
+            REQUIRE_FALSE(next);
+            CHECK(next.error().error == Error::RESOURCE_LIMIT);
+            CHECK(event.residentBytes() > 0);
+
+            if (permanent) {
+                CHECK(f.history.state() == s::HistoryState::STALE);
+                CHECK(reason == Reason::CAPACITY_EXCEEDED);
+            } else {
+                CHECK(f.history.state() == s::HistoryState::CURRENT);
+                CHECK(reason == Reason::WOULD_BLOCK);
+                loan = {};
+                REQUIRE(f.history.stage(std::move(event), work));
+            }
+        } else {
+            REQUIRE(next);
+        }
+
+        return selected.state()->peak.load();
+    };
+
+    for (const bool total : {false, true}) {
+        CAPTURE(total);
+        const auto bound = run(ROOM, false, false, total);
+        run(bound, false, false, total);
+        run(bound - 1, false, true, total);
+        run(bound, true, false, total);
+    }
+}
+
+TEST_CASE("byte HISTORY can acknowledge a pending-only source under pressure before retrying the same frame" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    constexpr std::size_t ROOM = 4 * 1024 * 1024;
+    const auto run = [&](std::size_t byteLimit, bool firstDrain, bool blocked) {
+        c::detail::RecordByteBudget index(ROOM), resident(ROOM), payload(byteLimit);
+        auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+        auto f = nativeFixture(domains);
+        auto view = open(f);
+        add(f, view);
+        add(f, view, 0, 0, u"BRAVO");
+        send(f, {{0, u"ALPHA", 0, 10, 4}, {0, u"BRAVO", 0, 20, 4}});
+        REQUIRE(drain(f, view).size() == 2);
+        send(f, {{0, u"ALPHA", 0, 0, 2}});
+        REQUIRE(f.history.pointCount() == 1);
+        REQUIRE(f.history.pendingCount(view) == 1);
+
+        if (firstDrain) {
+            REQUIRE(drain(f, view).size() == 1);
+        }
+
+        std::vector<Input> rows(16, Input{0, u"IGNORED", 1, 1, 0});
+        rows[0] = {0, u"ALPHA", 0, 11, 0};
+        auto event = admit(f.live, ::data(std::span<const Input>(rows)));
+        auto work = turn();
+        c::detail::RecordBlockError reason{};
+        auto next = s::detail::HistoryReplaceAccess::stage(f.history, std::move(event), work, &reason);
+
+        if (blocked) {
+            REQUIRE_FALSE(next);
+            CHECK(reason == c::detail::RecordBlockError::WOULD_BLOCK);
+            CHECK(f.history.state() == s::HistoryState::CURRENT);
+            CHECK(f.history.viewState(view) == s::HistoryViewState::ACTIVE);
+            CHECK_FALSE(f.history.viewFailure(view));
+            CHECK(event.residentBytes() > 0);
+            const auto offered = f.history.front(view, work);
+            REQUIRE(offered);
+            REQUIRE(*offered);
+            auto ack = [&] {
+                AllocationFault noAllocation(0);
+
+                return f.history.pop(view, work);
+            }();
+            REQUIRE(ack);
+            REQUIRE(f.history.stage(std::move(event), work));
+        } else {
+            REQUIRE(next);
+        }
+
+        return payload.state()->peak.load();
+    };
+    const auto drained = run(ROOM, true, false);
+    const auto stalled = run(ROOM, false, false);
+    REQUIRE(stalled > drained);
+    run(drained, false, true);
+}
+
+TEST_CASE("byte HISTORY fails only the view that needs an intrinsically oversized pending-only source" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    constexpr std::size_t ROOM = 4 * 1024 * 1024;
+    const auto run = [&](std::size_t capacity, bool limited) {
+        c::detail::RecordByteBudget index(ROOM), resident(ROOM), payload(capacity);
+        auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+        auto f = nativeFixture(domains);
+        auto selected = open(f);
+        auto unrelated = open(f);
+        add(f, selected);
+        add(f, unrelated, 0, 0, u"BRAVO");
+        const Input initial[]{{0, u"ALPHA", 0, 10, 4}, {0, u"BRAVO", 0, 20, 4}};
+        auto base = admit(f.live, data(initial));
+        auto work = turn();
+        const auto initialBytes = s::detail::nativeFramePayloadBytes(base, work.visits);
+        REQUIRE(f.history.stage(std::move(base), work));
+        REQUIRE(drain(f, selected).size() == 1);
+        REQUIRE(drain(f, unrelated).size() == 1);
+        std::vector<Input> rows(16, Input{0, u"MISS", 1, 10, 0});
+        rows.back() = {0, u"ALPHA", 0, 0, 2};
+        auto frame = admit(f.live, ::data(std::span<const Input>(rows)));
+        std::array<std::size_t, 16> positions{};
+
+        for (std::size_t i = 0; i < positions.size(); ++i) {
+            positions[i] = i;
+        }
+
+        auto copyWork = liveTurn();
+        auto sliced = p::detail::StripeEventAccess::select(frame, positions, {ROOM, ROOM, ROOM}, copyWork);
+        REQUIRE(sliced);
+        const auto incoming = s::detail::nativeFramePayloadBytes(*sliced, work.visits);
+        REQUIRE(incoming > initialBytes);
+        auto change = f.history.stage(std::move(*sliced), work);
+        REQUIRE(change);
+        CHECK(f.history.state() == s::HistoryState::CURRENT);
+        CHECK(f.history.viewState(unrelated) == s::HistoryViewState::ACTIVE);
+
+        if (limited) {
+            CHECK(change->failedViews == 1);
+            CHECK(f.history.viewState(selected) == s::HistoryViewState::FAILED);
+            auto cause = f.history.viewFailure(selected);
+            REQUIRE(cause);
+            CHECK(cause->sourceRecordOrdinal == positions.size() - 1);
+            CHECK(cause->pendingItemsDiscarded == 1);
+            CHECK(f.history.pointCount() == 1);
+            CHECK(f.history.desired(selected)->entries().size() == 1);
+        } else {
+            CHECK(change->failedViews == 0);
+        }
+
+        return initialBytes;
+    };
+    const auto initial = run(ROOM, false);
+    run(initial, true);
+}
+
+#endif
 
 TEST_CASE("HISTORY empty and complete snapshots expose actual projected boundaries") {
     auto f = fixture();
@@ -1061,6 +1611,10 @@ void *operator new(std::size_t size) {
     }
 
     if (auto *value = std::malloc(size ? size : 1)) {
+        if (catalogRetirement.record) {
+            catalogRetirement.last = value;
+        }
+
         return value;
     }
 
@@ -1079,6 +1633,7 @@ void *operator new[](std::size_t size) {
  * @param value Original pointer, or null.
  */
 void operator delete(void *value) noexcept {
+    observeCatalogRetirement(value);
     std::free(value);
 }
 
@@ -1086,6 +1641,7 @@ void operator delete(void *value) noexcept {
  * @param value Original pointer.
  */
 void operator delete[](void *value) noexcept {
+    observeCatalogRetirement(value);
     std::free(value);
 }
 
@@ -1095,6 +1651,7 @@ void operator delete[](void *value) noexcept {
  */
 void operator delete(void *value, std::size_t size) noexcept {
     (void)size;
+    observeCatalogRetirement(value);
     std::free(value);
 }
 
@@ -1104,7 +1661,44 @@ void operator delete(void *value, std::size_t size) noexcept {
  */
 void operator delete[](void *value, std::size_t size) noexcept {
     (void)size;
+    observeCatalogRetirement(value);
     std::free(value);
+}
+
+/** Route the nonthrowing allocation form through the same observed replaceable scalar allocator.
+ * @param count Actual request size.
+ * @param tag Standard nonthrowing allocation selection.
+ * @return Matching ordinary storage, or null when the observed allocator rejects the request.
+ */
+void *operator new(std::size_t count, const std::nothrow_t &tag) noexcept {
+    static_cast<void>(tag);
+    try {
+        return ::operator new(count);
+    } catch (const std::bad_alloc &) {
+        return nullptr;
+    }
+}
+
+/** Pair nonthrowing array allocation with this executable's ordinary array release. */
+void *operator new[](std::size_t count, const std::nothrow_t &tag) noexcept {
+    static_cast<void>(tag);
+    try {
+        return ::operator new[](count);
+    } catch (const std::bad_alloc &) {
+        return nullptr;
+    }
+}
+
+/** Match nonthrowing scalar allocation if element construction throws. */
+void operator delete(void *storage, const std::nothrow_t &tag) noexcept {
+    static_cast<void>(tag);
+    ::operator delete(storage);
+}
+
+/** Match nonthrowing array allocation if element construction throws. */
+void operator delete[](void *storage, const std::nothrow_t &tag) noexcept {
+    static_cast<void>(tag);
+    ::operator delete[](storage);
 }
 
 TEST_CASE("HISTORY factory rejects insufficient fixed resident backing before any allocation") {
@@ -2721,3 +3315,36 @@ TEST_CASE("MarketMaker HISTORY keeps full removal keys independently of narrowed
     CHECK((**removed).record.fields[0].raw == 0);
     REQUIRE(history->pop(*view, work));
 }
+
+#if defined(QDCXX_TEST_FUNDED_CATALOG)
+TEST_CASE("native HISTORY catalog outlives the last desired RecordContext array" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    std::optional<c::LocalSchema> local(schema());
+    auto catalog = historyCatalog(*local);
+    c::detail::RecordByteBudget index(4 * 1024 * 1024), resident(4 * 1024 * 1024), payload(4 * 1024 * 1024);
+    const auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+    auto work = turn();
+    auto created = s::detail::HistoryReplaceAccess::createBytes(catalog, domains, {false, 100, 10000}, work);
+    REQUIRE(created);
+    std::optional<s::HistoryCollector> owner(std::move(*created));
+    auto first = owner->openView({true}, work);
+    REQUIRE(first);
+    REQUIRE(owner->closeView(*first, work));
+    catalogRetirement = {};
+    catalogRetirement.identity = c::detail::FundedSchemaFactory::weakIdentity(*local);
+    catalogRetirement.record = true;
+    auto replacement = owner->openView({true}, work);
+    catalogRetirement.record = false;
+    REQUIRE(replacement);
+    REQUIRE(catalogRetirement.last);
+    catalogRetirement.target = catalogRetirement.last;
+    catalog = {};
+    local.reset();
+    owner.reset();
+    catalogRetirement.target = nullptr;
+    CHECK(catalogRetirement.observed);
+    CHECK(catalogRetirement.catalogAlive);
+    CHECK(catalogRetirement.identity.expired());
+    catalogRetirement = {};
+}
+#endif

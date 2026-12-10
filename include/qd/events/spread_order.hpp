@@ -85,6 +85,8 @@ struct SpreadOrder {
 
 /** Immutable complete-field SpreadOrder mapper, independent of source schema and cursor lifetime. */
 class PreparedSpreadOrder {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
     std::int32_t sourceId_;
     /** @param mapping Independently owned complete shape and field selections.

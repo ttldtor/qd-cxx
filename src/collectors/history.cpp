@@ -1,6 +1,8 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/collectors/history.hpp"
+#include "../core/funded_record_array.hpp"
+#include "history_bytes.hpp"
 #include "history_replace.hpp"
 #include "history_replay.hpp"
 #include "qd/encoding/penta_symbol.hpp"
@@ -19,11 +21,20 @@ namespace org::ttldtor::qdcxx::collectors {
 
 /** Fixed detached identity; producer-safe final release cannot reach protocol state. */
 struct HistoryIdentity {
+    bool funded = false; ///< True only for the detached byte-funded marker.
     std::atomic<std::size_t> references{
         1}; ///< Collector plus detached tokens; no reference is reused after retirement.
 };
 
 namespace {
+struct FundedHistoryIdentity : HistoryIdentity {
+    core::detail::RecordByteReservation credit;
+
+    explicit FundedHistoryIdentity(core::detail::RecordByteReservation grant) noexcept : credit(std::move(grant)) {
+        funded = true;
+    }
+};
+
 constexpr auto NONE =
     std::numeric_limits<std::size_t>::max(); ///< Absent queue/cache index and epoch-token discriminator.
 constexpr std::int32_t HISTORY_DATA = 20;    ///< Whole admitted source family.
@@ -59,7 +70,13 @@ void retain(HistoryIdentity *identity) noexcept {
  */
 void release(HistoryIdentity *identity) noexcept {
     if (identity && identity->references.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        delete identity;
+        if (identity->funded) {
+            auto *funded = static_cast<FundedHistoryIdentity *>(identity);
+            auto credit = std::move(funded->credit);
+            delete funded;
+        } else {
+            delete identity;
+        }
     }
 }
 
@@ -243,18 +260,20 @@ struct HistoryCollector::Impl {
 
     /** One exact record/symbol and generic snapshot protocol state. */
     struct Partition {
-        bool used = false;                            ///< Slot is occupied, including empty retained gating state.
-        std::int32_t record = 0;                      ///< Local record ID, validated against immutable schema.
-        std::size_t symbolLength = 0;                 ///< Exact owned UTF16 length.
-        std::uint64_t activation = 0;                 ///< Never reused across forget/reset/recreation.
-        bool mode = false;                            ///< Source declared snapshot protocol.
-        bool began = false;                           ///< Fresh source BEGIN is currently recognized.
-        bool ended = false;                           ///< Source range reached total bound or SNIP.
-        bool explicitTx = false;                      ///< Source TX_PENDING transaction.
-        bool sweepTx = false;                         ///< Implicit snapshot update transaction.
-        std::int64_t frontier = HIGH;                 ///< Current descending snapshot frontier.
-        std::int64_t ever = HIGH;                     ///< Lowest retained known source frontier.
-        std::int64_t snip = LOW;                      ///< Explicit snip frontier; LOW means absent.
+        bool used = false;              ///< Slot is occupied, including empty retained gating state.
+        std::int32_t record = 0;        ///< Local record ID, validated against immutable schema.
+        std::size_t symbolOffset = 0;   ///< Native packed location in this bank's owned text.
+        std::size_t symbolLength = 0;   ///< Exact owned UTF16 length.
+        std::uint64_t activation = 0;   ///< Never reused across forget/reset/recreation.
+        bool mode = false;              ///< Source declared snapshot protocol.
+        bool countedForCommand = false; ///< Transient candidate-only deduplication for native cursor growth.
+        bool began = false;             ///< Fresh source BEGIN is currently recognized.
+        bool ended = false;             ///< Source range reached total bound or SNIP.
+        bool explicitTx = false;        ///< Source TX_PENDING transaction.
+        bool sweepTx = false;           ///< Implicit snapshot update transaction.
+        std::int64_t frontier = HIGH;   ///< Current descending snapshot frontier.
+        std::int64_t ever = HIGH;       ///< Lowest retained known source frontier.
+        std::int64_t snip = LOW;        ///< Explicit snip frontier; LOW means absent.
         std::optional<HistorySourceMetadata> trigger; ///< Last real partition control provenance.
     };
 
@@ -273,6 +292,7 @@ struct HistoryCollector::Impl {
         HistoryDeliveryKind kind = HistoryDeliveryKind::UPDATE; ///< Local projection origin.
         core::SubscriptionMembership membership;                ///< Exact admission activation.
         std::uint64_t revision = 0;                             ///< Desired revision when admitted.
+        std::size_t sourceOrdinal = NONE; ///< Original ordinal in the frame which owns this FIFO value.
     };
 
     /** Per-membership initial cursor, without an independent frame/payload owner. */
@@ -298,15 +318,36 @@ struct HistoryCollector::Impl {
         std::optional<HistoryViewFailure> failure; ///< Reserved detached failure evidence.
     };
 
-    /** Complete metadata candidate; no vector grows after construction. */
+    struct Range {
+        std::size_t begin = 0;
+        std::size_t count = 0;
+    };
+
+    struct ViewRanges {
+        Range cursors;
+        Range fifo;
+    };
+
+    /** Complete metadata candidate. Count profiles preallocate both banks; a byte-profile bank grows while unpublished.
+     */
     struct Bank {
-        std::vector<Partition> partitions; ///< Fixed partition slots.
-        std::vector<Point> points;         ///< Fixed indexed value slots.
-        std::vector<char16_t> symbols;     ///< Fixed per-partition exact symbol storage.
-        std::vector<ViewPart> parts;       ///< Fixed viewSlots*desiredEntries cursor slots.
-        std::vector<Pending> pending;      ///< Fixed viewSlots*pendingItems FIFO slots.
-        std::vector<ViewMeta> views;       ///< Fixed view lifecycle metadata.
-        std::uint64_t nextPartition = 0;   ///< Next partition activation source, never wrapped.
+        detail::HistorySlots<ViewRanges> ranges;    ///< Native packed cursor and FIFO slices by actual client.
+        detail::HistorySlots<Partition> partitions; ///< Fixed partition slots.
+        detail::HistorySlots<Point> points;         ///< Fixed indexed value slots.
+        detail::HistorySlots<char16_t> symbols;     ///< Fixed per-partition exact symbol storage.
+        detail::HistorySlots<ViewPart> parts;       ///< Fixed viewSlots*desiredEntries cursor slots.
+        detail::HistorySlots<Pending> pending;      ///< Fixed viewSlots*pendingItems FIFO slots.
+        detail::HistorySlots<ViewMeta> views;       ///< Fixed view lifecycle metadata.
+        std::uint64_t nextPartition = 0;            ///< Next partition activation source, never wrapped.
+
+        explicit Bank(detail::HistoryArrayFunding *funding = nullptr) noexcept
+            : ranges(detail::HistoryAllocator<ViewRanges>(funding)),
+              partitions(detail::HistoryAllocator<Partition>(funding)),
+              points(detail::HistoryAllocator<Point>(funding)), symbols(detail::HistoryAllocator<char16_t>(funding)),
+              parts(detail::HistoryAllocator<ViewPart>(funding)),
+              pending(detail::HistoryAllocator<Pending>(funding, true)),
+              views(detail::HistoryAllocator<ViewMeta>(funding)) {
+        }
     };
 
     /** Exactly one serialized event owner, regardless of all bank aliases. */
@@ -336,7 +377,33 @@ struct HistoryCollector::Impl {
         std::optional<Selection> offer;                 ///< Current prepared offer.
     };
 
-    core::LocalSchema schema;                                   ///< Immutable local declarations and provenance.
+    /** Physical charges shared across generation metadata, with distinct catalog and first-epoch tokens. */
+    struct Native {
+        detail::HistoryArrayFunding funding;
+        core::detail::RecordByteReservation base;
+        detail::NativeFramePin catalog;
+        detail::NativeFramePin epoch;
+        bool prepared = false; ///< A queue-owned replacement is waiting for atomic publication.
+        detail::HistorySlots<detail::NativeFramePin> pins;
+        std::shared_ptr<const core::LocalSchema> *schemaOwner = nullptr; ///< Earlier Impl member, outlives Native.
+
+        Native(const detail::NativeCollectorDomains &domains, const void *generation, std::size_t fixed)
+            : funding{domains, generation, fixed}, pins(detail::HistoryAllocator<detail::NativeFramePin>(&funding)) {
+        }
+
+        /** All desired views and captured RecordContexts have already released their origin identities. */
+        ~Native() {
+            if (schemaOwner) {
+                catalog.releaseSchema(*schemaOwner);
+            }
+        }
+    };
+
+    std::optional<core::LocalSchema> ownedSchema;          ///< Legacy transferred declarations.
+    std::shared_ptr<const core::LocalSchema> pinnedSchema; ///< Immutable funded registry alias.
+    const core::LocalSchema &schema;
+    std::unique_ptr<Native> native; ///< Outlives each operational vector allocated against its accounting.
+
     HistoryLimits limits;                                       ///< Finite requested capacities.
     std::size_t retrievalQuantum;                               ///< Explicit global-snapshot/local-update balance.
     std::size_t partitionSnapshotQuantum;                       ///< Explicit per-partition snapshot rotation.
@@ -344,15 +411,15 @@ struct HistoryCollector::Impl {
     bool reclaimInactive;                                       ///< Reclaim empty inactive partitions at trim.
     bool storeEverything;                                       ///< Explicit retention policy.
     std::unique_ptr<const unsigned char[]> retransmitSnapshots; ///< Optional immutable flag per exact local ID.
-    HistoryIdentity *identity;                    ///< Fixed detached marker; no protocol owner reaches it.
-    Bank banks[2];                                ///< Published and scratch fixed metadata.
-    std::size_t published = 0;                    ///< Active bank.
-    bool scratchActive = false;                   ///< Cleanup begins only after full candidate work reservation.
-    std::vector<Frame> frames;                    ///< Fc+V*Fp+1 actual owner slots.
-    std::vector<View> views;                      ///< Fixed public/core view slots.
-    mutable std::vector<unsigned char> marks;     ///< Fixed unique-owner accounting scratch, including INCOMING.
-    std::vector<HistoryFieldValueView> fields;    ///< Fixed per-view offer field scratch.
-    std::size_t maxFields = 0;                    ///< Largest local record field count.
+    HistoryIdentity *identity;                          ///< Fixed detached marker; no protocol owner reaches it.
+    Bank banks[2];                                      ///< Published and scratch fixed metadata.
+    std::size_t published = 0;                          ///< Active bank.
+    bool scratchActive = false;                         ///< Cleanup begins only after full candidate work reservation.
+    detail::HistorySlots<Frame> frames;                 ///< Fc+V*Fp+1 actual owner slots.
+    detail::HistorySlots<View> views;                   ///< Fixed public/core view slots.
+    mutable detail::HistorySlots<unsigned char> marks;  ///< Fixed unique-owner accounting scratch, including INCOMING.
+    detail::HistorySlots<HistoryFieldValueView> fields; ///< Fixed per-view offer field scratch.
+    std::size_t maxFields = 0;                          ///< Largest local record field count.
     std::size_t fixed = 0;                        ///< Known fixed/schema backing, excluding desired/session scopes.
     std::size_t bytes = 0;                        ///< Current unique actual event bytes.
     std::size_t owners = 0;                       ///< Current unique owner count.
@@ -374,9 +441,35 @@ struct HistoryCollector::Impl {
      */
     Impl(core::LocalSchema &&sourceSchema, HistoryLimits configured, HistoryOptions selected,
          HistoryIdentity *marker) noexcept
-        : schema(std::move(sourceSchema)), limits(configured), retrievalQuantum(selected.retrievalQuantum),
-          partitionSnapshotQuantum(selected.partitionSnapshotQuantum), selectorPolicy(selected.selectorPolicy),
-          reclaimInactive(selected.reclaimInactive), storeEverything(selected.storeEverything), identity(marker) {
+        : ownedSchema(std::move(sourceSchema)), schema(*ownedSchema), limits(configured),
+          retrievalQuantum(selected.retrievalQuantum), partitionSnapshotQuantum(selected.partitionSnapshotQuantum),
+          selectorPolicy(selected.selectorPolicy), reclaimInactive(selected.reclaimInactive),
+          storeEverything(selected.storeEverything), identity(marker) {
+    }
+
+    Impl(const detail::NativeFamilyCatalog &sourceCatalog, std::unique_ptr<Native> sourceFunding,
+         HistoryOptions selected, HistoryIdentity *marker) noexcept
+        : pinnedSchema(sourceCatalog.origin.schema), schema(*pinnedSchema), native(std::move(sourceFunding)), limits{},
+          retrievalQuantum(selected.retrievalQuantum), partitionSnapshotQuantum(selected.partitionSnapshotQuantum),
+          selectorPolicy(selected.selectorPolicy), reclaimInactive(selected.reclaimInactive),
+          storeEverything(selected.storeEverything), identity(marker),
+          banks{Bank(&native->funding), Bank(&native->funding)},
+          frames(detail::HistoryAllocator<Frame>(&native->funding)),
+          views(detail::HistoryAllocator<View>(&native->funding)),
+          marks(detail::HistoryAllocator<unsigned char>(&native->funding)),
+          fields(detail::HistoryAllocator<HistoryFieldValueView>(&native->funding)) {
+        native->schemaOwner = &pinnedSchema;
+    }
+
+    static void operator delete(Impl *object, std::destroying_delete_t) noexcept {
+        core::detail::RecordByteReservation credit;
+
+        if (object->native) {
+            credit = std::move(object->native->base);
+        }
+
+        object->~Impl();
+        ::operator delete(object);
     }
 
     /** Clear all borrowed references before serialized source-owner fallback release. */
@@ -385,11 +478,24 @@ struct HistoryCollector::Impl {
         clear(banks[0]);
         clear(banks[1]);
 
-        for (auto &frame : frames) {
-            frame.owner.reset();
+        for (std::size_t f = 0; f < frames.size(); ++f) {
+            if (native) {
+                native->pins[f].release(&frames[f].owner);
+            } else {
+                frames[f].owner.reset();
+            }
         }
 
-        source = {};
+        if (native) {
+            native->epoch.releaseIdentity(source);
+        } else {
+            source = {};
+        }
+
+        if (native) {
+            native->catalog.adoptGeneration(nullptr);
+        }
+
         release(identity);
     }
 
@@ -415,8 +521,126 @@ struct HistoryCollector::Impl {
     std::u16string_view symbol(const Bank &b, std::size_t k) const noexcept {
         const auto n = b.partitions[k].symbolLength;
 
-        return n ? std::u16string_view(b.symbols.data() + k * limits.symbolUnitsPerPartition, n)
-                 : std::u16string_view(u"", 0);
+        const auto offset = native ? b.partitions[k].symbolOffset : k * limits.symbolUnitsPerPartition;
+
+        return n ? std::u16string_view(b.symbols.data() + offset, n) : std::u16string_view(u"", 0);
+    }
+
+    HistoryViewToken token(std::size_t v) const noexcept {
+        return HistoryViewToken(identity, v, views[v].activation);
+    }
+
+    void reportPressure(HistoryError error, core::detail::RecordBlockError *out) const noexcept {
+        if (out && error == HistoryError::RESOURCE_LIMIT && native && native->funding.pressure) {
+            *out = *native->funding.pressure;
+        }
+    }
+
+    void available() const {
+        if (native && native->prepared) {
+            throw HistoryError::INVALID_STATE;
+        }
+    }
+
+    detail::HistoryArrayTurn turn(HistoryWork &work) const {
+        available();
+
+        if (native && !native->funding.work) {
+            const auto existing = current().pending.capacity() * sizeof(Pending);
+            native->funding.drainableFifo = existing > NONE / 2 ? NONE : existing * 2;
+        }
+
+        return detail::HistoryArrayTurn(native ? &native->funding : nullptr, work);
+    }
+
+    Range cursors(const Bank &b, std::size_t v) const noexcept {
+        return native ? b.ranges[v].cursors
+                      : Range{v * limits.viewSubscriptions.entries, limits.viewSubscriptions.entries};
+    }
+
+    Range fifo(const Bank &b, std::size_t v) const noexcept {
+        return native ? b.ranges[v].fifo : Range{v * limits.pendingItems, limits.pendingItems};
+    }
+
+    /** Expand only this view's contiguous scratch slice. Each replacement has its own old and new array grants. */
+    template <class T>
+    void growRange(Bank &b, std::size_t v, std::size_t count, Range ViewRanges::*which,
+                   detail::HistorySlots<T> &storage) {
+        auto &range = b.ranges[v].*which;
+
+        if (count <= range.count) {
+            return;
+        }
+
+        const auto added = count - range.count;
+        const auto next = sum(storage.size(), added, HistoryError::RESOURCE_LIMIT);
+
+        if (next > storage.max_size()) {
+            native->funding.refused(core::detail::RecordBlockError::SIZE_OVERFLOW);
+        }
+
+        const auto position = range.begin + range.count;
+        spend(*native->funding.work, 0, sum(b.ranges.size(), storage.size()));
+        storage.reserve(next);
+        storage.insert(storage.begin() + static_cast<std::ptrdiff_t>(position), added, T{});
+        range.count = count;
+
+        for (std::size_t i = v + 1; i < b.ranges.size(); ++i) {
+            (b.ranges[i].*which).begin += added;
+        }
+    }
+
+    /** Release a closed view's packed entries. No remaining cursor or offer borrows the erased slots. */
+    template <class T>
+    void eraseRange(Bank &b, std::size_t v, Range ViewRanges::*which, detail::HistorySlots<T> &storage) noexcept {
+        const auto range = b.ranges[v].*which;
+        const auto start = storage.begin() + static_cast<std::ptrdiff_t>(range.begin);
+        storage.erase(start, start + static_cast<std::ptrdiff_t>(range.count));
+        (b.ranges[v].*which).count = 0;
+
+        for (std::size_t i = v + 1; i < b.ranges.size(); ++i) {
+            (b.ranges[i].*which).begin -= range.count;
+        }
+    }
+
+    /** All fallible preflight precedes close. Releasing one view never needs a new bank. */
+    void closeNativeView(std::size_t v) noexcept {
+        auto &b = current();
+        invalidate();
+        const bool wasActive = b.views[v].state == HistoryViewState::ACTIVE;
+        b.views[v] = ViewMeta{};
+
+        if (wasActive) {
+            trim(b, v);
+        }
+
+        eraseRange(b, v, &ViewRanges::cursors, b.parts);
+        eraseRange(b, v, &ViewRanges::fifo, b.pending);
+        views[v].desired.reset();
+        ++serial;
+        sweepFrames();
+        releaseEmptyFifo();
+
+        if (!cachedPoints) {
+            detail::HistorySlots<Point>(b.points.get_allocator()).swap(b.points);
+        }
+
+        if (!cachedPartitions) {
+            detail::HistorySlots<Partition>(b.partitions.get_allocator()).swap(b.partitions);
+            detail::HistorySlots<char16_t>(b.symbols.get_allocator()).swap(b.symbols);
+        }
+
+        if (std::ranges::none_of(views, [](const auto &view) {
+                return view.desired.has_value();
+            })) {
+            detail::HistorySlots<View>(views.get_allocator()).swap(views);
+            detail::HistorySlots<HistoryFieldValueView>(fields.get_allocator()).swap(fields);
+            detail::HistorySlots<ViewMeta>(b.views.get_allocator()).swap(b.views);
+            detail::HistorySlots<ViewRanges>(b.ranges.get_allocator()).swap(b.ranges);
+            detail::HistorySlots<ViewPart>(b.parts.get_allocator()).swap(b.parts);
+        }
+
+        describeGeometry();
     }
 
     /** Locate a public view without accepting foreign/stale selections.
@@ -470,6 +694,16 @@ struct HistoryCollector::Impl {
      * @param b Inactive bank; fixed vectors retain capacity.
      */
     void clear(Bank &b) noexcept {
+        if (native) {
+            b = Bank(&native->funding);
+
+            if (&b == &banks[1 - published]) {
+                scratchActive = false;
+            }
+
+            return;
+        }
+
         std::fill(b.partitions.begin(), b.partitions.end(), Partition{});
         std::fill(b.points.begin(), b.points.end(), Point{});
         std::fill(b.parts.begin(), b.parts.end(), ViewPart{});
@@ -485,7 +719,7 @@ struct HistoryCollector::Impl {
      * Preflight rejection before candidate creation must remain a constant-time failure path.
      */
     void abandon() noexcept {
-        if (scratchActive) {
+        if (scratchActive && !(native && native->prepared)) {
             clear(banks[1 - published]);
         }
     }
@@ -497,6 +731,36 @@ struct HistoryCollector::Impl {
         auto &b = banks[1 - published];
         scratchActive = true;
         const auto &a = current();
+
+        if (native) {
+            b.ranges = a.ranges;
+            b.partitions = a.partitions;
+            b.points = a.points;
+            b.parts = a.parts;
+            b.pending = a.pending;
+            b.views = a.views;
+            b.nextPartition = a.nextPartition;
+            std::size_t text = 0;
+
+            for (const auto &partition : a.partitions) {
+                if (partition.used) {
+                    text = sum(text, partition.symbolLength, HistoryError::RESOURCE_LIMIT);
+                }
+            }
+
+            b.symbols.reserve(text);
+
+            for (std::size_t i = 0; i < a.partitions.size(); ++i) {
+                if (a.partitions[i].used) {
+                    b.partitions[i].symbolOffset = b.symbols.size();
+                    const auto source = symbol(a, i);
+                    b.symbols.insert(b.symbols.end(), source.begin(), source.end());
+                }
+            }
+
+            return b;
+        }
+
         std::copy(a.partitions.begin(), a.partitions.end(), b.partitions.begin());
         std::copy(a.points.begin(), a.points.end(), b.points.begin());
         std::copy(a.symbols.begin(), a.symbols.end(), b.symbols.begin());
@@ -541,9 +805,13 @@ struct HistoryCollector::Impl {
         spend(work, 0, fixedVisits(), texts);
         auto disposal = input ? input->releaseBytes() : 0;
 
-        for (const auto &f : frames) {
-            if (f.owner) {
-                disposal = sum(disposal, f.owner->releaseBytes());
+        for (std::size_t f = 0; f < frames.size(); ++f) {
+            if (frames[f].owner) {
+                disposal = sum(disposal, frames[f].owner->releaseBytes());
+
+                if (native) {
+                    spend(work, 0, native->pins[f].edges());
+                }
             }
         }
 
@@ -593,12 +861,18 @@ struct HistoryCollector::Impl {
             return k;
         }
 
-        if (text.size() > limits.symbolUnitsPerPartition) {
+        if (!native && text.size() > limits.symbolUnitsPerPartition) {
             throw HistoryError::RESOURCE_LIMIT;
         }
 
         if (b.nextPartition == std::numeric_limits<std::uint64_t>::max()) {
             throw HistoryError::IDENTITY_EXHAUSTED;
+        }
+
+        if (native && std::ranges::all_of(b.partitions, [](const auto &part) {
+                return part.used;
+            })) {
+            b.partitions.emplace_back();
         }
 
         for (k = 0; k < b.partitions.size(); ++k) {
@@ -610,7 +884,10 @@ struct HistoryCollector::Impl {
                 p.symbolLength = text.size();
                 p.activation = ++b.nextPartition;
 
-                if (!text.empty()) {
+                if (native) {
+                    p.symbolOffset = b.symbols.size();
+                    b.symbols.insert(b.symbols.end(), text.begin(), text.end());
+                } else if (!text.empty()) {
                     std::copy(text.begin(), text.end(), b.symbols.data() + k * limits.symbolUnitsPerPartition);
                 }
 
@@ -628,9 +905,9 @@ struct HistoryCollector::Impl {
      * @return Cursor slot or NONE.
      */
     std::size_t part(const Bank &b, std::size_t v, std::size_t k) const noexcept {
-        const auto first = v * limits.viewSubscriptions.entries;
+        const auto first = cursors(b, v).begin;
 
-        for (std::size_t i = first; i < first + limits.viewSubscriptions.entries; ++i) {
+        for (std::size_t i = first; i < first + cursors(b, v).count; ++i) {
             if (b.parts[i].used && b.parts[i].partition == k) {
                 return i;
             }
@@ -809,7 +1086,7 @@ struct HistoryCollector::Impl {
      */
     void dropPending(Bank &b, std::size_t v, std::size_t k) noexcept {
         auto &size = b.views[v].size;
-        const auto base = v * limits.pendingItems;
+        const auto base = fifo(b, v).begin;
         std::size_t kept = 0;
 
         for (std::size_t n = 0; n < size; ++n) {
@@ -836,7 +1113,7 @@ struct HistoryCollector::Impl {
      * @return Physical pending slot or NONE.
      */
     std::size_t lastPending(const Bank &b, std::size_t v, std::size_t k) const noexcept {
-        const auto base = v * limits.pendingItems;
+        const auto base = fifo(b, v).begin;
 
         for (auto n = b.views[v].size; n != 0; --n) {
             if (b.pending[base + n - 1].partition == k) {
@@ -854,7 +1131,7 @@ struct HistoryCollector::Impl {
      */
     void dirty(Bank &b, std::size_t v, std::size_t i) noexcept {
         b.parts[i].dirty = true;
-        const auto base = v * limits.pendingItems;
+        const auto base = fifo(b, v).begin;
 
         for (std::size_t n = 0; n < b.views[v].size; ++n) {
             if (b.pending[base + n].partition == b.parts[i].partition) {
@@ -879,7 +1156,7 @@ struct HistoryCollector::Impl {
                 }
             }
         } else {
-            const auto base = v * limits.pendingItems;
+            const auto base = fifo(b, v).begin;
 
             for (std::size_t n = 0; n < b.views[v].size; ++n) {
                 const auto f = b.pending[base + n].value.frame;
@@ -910,6 +1187,24 @@ struct HistoryCollector::Impl {
      * @return True exactly when its referenced set includes INCOMING.
      */
     bool incoming(const Bank &b, std::size_t v, std::size_t incomingBytes) const {
+        if (native) {
+            if (v == NONE) {
+                return std::ranges::any_of(b.points, [&](const auto &point) {
+                    return point.used && point.value.frame == frames.size();
+                });
+            }
+
+            const auto start = fifo(b, v).begin;
+
+            for (std::size_t n = 0; n < b.views[v].size; ++n) {
+                if (b.pending[start + n].value.frame == frames.size()) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         (void)footprint(b, v, incomingBytes);
 
         return marks[frames.size()] != 0;
@@ -922,6 +1217,10 @@ struct HistoryCollector::Impl {
      * @return Fits independent peak owner/byte reservation.
      */
     bool peak(const Bank &b, std::size_t v, std::size_t incomingBytes) const {
+        if (native) {
+            return true; // The complete deduplicated graph is admitted once after the unpublished transaction.
+        }
+
         const auto [oldCount, oldBytes] = footprint(current(), v, incomingBytes);
         const bool added = incoming(b, v, incomingBytes);
         const auto n = sum(oldCount, added ? 1 : 0, HistoryError::RESOURCE_LIMIT);
@@ -941,9 +1240,9 @@ struct HistoryCollector::Impl {
 
         if (!m.failure) {
             bool initial = false;
-            const auto begin = v * limits.viewSubscriptions.entries;
+            const auto begin = cursors(b, v).begin;
 
-            for (std::size_t i = begin; i < begin + limits.viewSubscriptions.entries; ++i) {
+            for (std::size_t i = begin; i < begin + cursors(b, v).count; ++i) {
                 initial |= b.parts[i].queued;
             }
 
@@ -977,19 +1276,33 @@ struct HistoryCollector::Impl {
             flags = 0;
         }
 
-        Pending item{m.partition, std::move(value), flags, kind, m.membership, views[v].desired->revision()};
+        Pending item{m.partition, std::move(value), flags, kind, m.membership, views[v].desired->revision(), ordinal};
 
         if (last != NONE && b.pending[last].value.time == item.value.time) {
             b.pending[last] = std::move(item);
             ++result.localConflations;
         } else {
-            if (vm.size == limits.pendingItems) {
+            if (native && vm.size == fifo(b, v).count) {
+                try {
+                    growRange(b, v, sum(vm.size, 1, HistoryError::RESOURCE_LIMIT), &ViewRanges::fifo, b.pending);
+                } catch (HistoryError error) {
+                    if (error != HistoryError::RESOURCE_LIMIT ||
+                        native->funding.pressure != core::detail::RecordBlockError::CAPACITY_EXCEEDED) {
+                        throw;
+                    }
+
+                    native->funding.pressure.reset();
+                    failView(b, v, ordinal);
+
+                    return;
+                }
+            } else if (!native && vm.size == limits.pendingItems) {
                 failView(b, v, ordinal);
 
                 return;
             }
 
-            b.pending[v * limits.pendingItems + vm.size++] = std::move(item);
+            b.pending[fifo(b, v).begin + vm.size++] = std::move(item);
         }
 
         if (!peak(b, v, inputBytes)) {
@@ -1103,7 +1416,7 @@ struct HistoryCollector::Impl {
 
         for (std::size_t view = 0; view < views.size(); ++view) {
             for (std::size_t i = 0; i < b.views[view].size; ++i) {
-                if (b.pending[view * limits.pendingItems + i].partition == partitionId)
+                if (b.pending[fifo(b, view).begin + i].partition == partitionId)
                     return true;
             }
         }
@@ -1114,7 +1427,7 @@ struct HistoryCollector::Impl {
     /** Trim cache after the stable final failed-view set or a desired mutation.
      * @param b Candidate bank.
      */
-    void trim(Bank &b) noexcept {
+    void trim(Bank &b, std::optional<std::size_t> closed = {}) noexcept {
         if (storeEverything) {
             return;
         }
@@ -1129,9 +1442,16 @@ struct HistoryCollector::Impl {
             const auto minimumTime = minimum(b, k);
             const bool active = interested(b, k);
             const auto &old = current();
-            const bool same = old.partitions[k].used && old.partitions[k].activation == p.activation;
+            const bool same =
+                k < old.partitions.size() && old.partitions[k].used && old.partitions[k].activation == p.activation;
 
-            if (same && minimumTime == minimum(old, k) && active == interested(old, k)) {
+            if (closed) {
+                const auto cursor = part(b, *closed, k);
+
+                if (cursor == NONE || (active && minimumTime <= b.parts[cursor].bound)) {
+                    continue;
+                }
+            } else if (same && minimumTime == minimum(old, k) && active == interested(old, k)) {
                 continue;
             }
 
@@ -1180,16 +1500,18 @@ struct HistoryCollector::Impl {
             cachedPoints += p.used ? 1 : 0;
 
             if (p.used && p.value.frame != NONE) {
-                marks[p.value.frame] = 1;
+                marks[p.value.frame] = 2;
             }
         }
 
         for (std::size_t v = 0; v < views.size(); ++v) {
             for (std::size_t n = 0; n < b.views[v].size; ++n) {
-                const auto f = b.pending[v * limits.pendingItems + n].value.frame;
+                const auto f = b.pending[fifo(b, v).begin + n].value.frame;
 
                 if (f != NONE) {
-                    marks[f] = 1;
+                    if (!marks[f]) {
+                        marks[f] = 1;
+                    }
                 }
             }
         }
@@ -1199,24 +1521,154 @@ struct HistoryCollector::Impl {
 
         for (std::size_t f = 0; f < frames.size(); ++f) {
             if (!marks[f]) {
-                frames[f].owner.reset();
+                if (native) {
+                    native->pins[f].release(&frames[f].owner);
+                } else {
+                    frames[f].owner.reset();
+                }
+
                 frames[f].bytes = 0;
             }
 
             if (frames[f].owner) {
+                if (native) {
+                    native->pins[f].adoptGeneration(marks[f] == 2 ? identity : nullptr);
+                }
+
                 bytes += frames[f].bytes;
                 ++owners;
             }
         }
     }
 
+    /** Rebuild the current native epoch from already present memberships. Preflight identity exhaustion
+     * before discarding anything. A reset must remain possible while old payload occupies its entire grant.
+     */
+    void resetNativeBank(Bank &b) {
+        std::size_t keep = 0;
+
+        for (std::size_t k = 0; k < b.partitions.size(); ++k) {
+            keep += b.partitions[k].used && interested(b, k);
+        }
+
+        if (keep > std::numeric_limits<std::uint64_t>::max() - b.nextPartition) {
+            throw HistoryError::IDENTITY_EXHAUSTED;
+        }
+
+        invalidate();
+
+        for (std::size_t k = 0; k < b.partitions.size(); ++k) {
+            auto &part = b.partitions[k];
+
+            if (!part.used || !interested(b, k)) {
+                part = {};
+                continue;
+            }
+
+            Partition fresh;
+            fresh.used = true;
+            fresh.record = part.record;
+            fresh.symbolOffset = part.symbolOffset;
+            fresh.symbolLength = part.symbolLength;
+            fresh.activation = ++b.nextPartition;
+            part = fresh;
+        }
+
+        for (std::size_t v = 0; v < b.views.size(); ++v) {
+            auto &view = b.views[v];
+            view.size = 0;
+            view.balance = 0;
+            view.nextOrder = 0;
+            const auto range = cursors(b, v);
+
+            for (std::size_t i = range.begin; i < range.begin + range.count; ++i) {
+                auto &cursor = b.parts[i];
+                ViewPart fresh;
+
+                if (view.state == HistoryViewState::ACTIVE && cursor.used) {
+                    fresh.used = true;
+                    fresh.partition = cursor.partition;
+                    fresh.membership = cursor.membership;
+                    fresh.bound = cursor.bound;
+                    fresh.revision = views[v].desired->revision();
+                }
+
+                cursor = std::move(fresh);
+            }
+        }
+
+        detail::HistorySlots<Point>(b.points.get_allocator()).swap(b.points);
+
+        if (!keep) {
+            detail::HistorySlots<Partition>(b.partitions.get_allocator()).swap(b.partitions);
+            detail::HistorySlots<char16_t>(b.symbols.get_allocator()).swap(b.symbols);
+        }
+
+        ++serial;
+        sweepFrames();
+        releaseEmptyFifo();
+        describeGeometry();
+    }
+
+    /** Return unused storage without an allocation, allowing an acknowledgement to clear ordinary pressure. */
+    void releaseEmptyFifo() noexcept {
+        if (!native) {
+            return;
+        }
+
+        auto &b = current();
+
+        if (std::ranges::none_of(b.views, [](const auto &view) {
+                return view.size != 0;
+            })) {
+            detail::HistorySlots<Pending>(b.pending.get_allocator()).swap(b.pending);
+
+            for (auto &range : b.ranges) {
+                range.fifo = {};
+            }
+        }
+
+        if (!owners) {
+            detail::HistorySlots<Frame>(frames.get_allocator()).swap(frames);
+            detail::HistorySlots<detail::NativeFramePin>(native->pins.get_allocator()).swap(native->pins);
+            detail::HistorySlots<unsigned char>(marks.get_allocator()).swap(marks);
+        }
+    }
+
+    /** Describe the actual published array extents for the legacy work formulas. Native storage ignores count limits.
+     */
+    void describeGeometry() noexcept {
+        if (native) {
+            const auto &b = current();
+            limits.partitions = b.partitions.size();
+            limits.points = b.points.size();
+            limits.symbolUnitsPerPartition = b.symbols.size();
+            limits.viewSlots = views.size();
+            limits.pendingItems = b.pending.size();
+            limits.viewSubscriptions.entries = b.parts.size();
+            limits.viewSubscriptions.totalSymbolUnits = b.symbols.size();
+        }
+    }
+
+    /** Prepay traversal of one row, including a descending sweep that can materialize local tombstones. */
+    void nativeRowWork(const Bank &b, const protocol::LiveRecordView &row, HistoryWork &work) const {
+        const auto points = sum(b.points.size(), 1);
+        const auto records = sum(b.partitions.size(), 1);
+        const auto projected = sum(b.pending.size(), product(sum(points, 1), views.size()));
+        const auto local = sum(sum(b.parts.size(), projected), sum(sum(frames.size(), points), 4));
+        const auto visits = sum(sum(records, product(points, points)),
+                                sum(product(sum(points, 1), product(views.size(), local)), sum(maxFields, 8)));
+        spend(work, 0, product(64, visits), product(8, product(records, sum(row.symbol.size(), b.symbols.size()))));
+    }
+
     /** Publish already-validated fixed metadata; optional input is still caller-owned until here.
      * @param input Actual new event, or null for a desired/pop/reset metadata transaction.
      */
-    void commit(protocol::LiveEvent *input = nullptr) noexcept {
+    void commit(protocol::LiveEvent *input = nullptr, std::size_t sourceIndex = NONE,
+                detail::NativeFramePin *pin = nullptr) noexcept {
         invalidate();
         auto &b = banks[1 - published];
-        const auto incomingIndex = frames.size();
+        const auto incomingIndex = sourceIndex == NONE ? frames.size() : sourceIndex;
         bool retainInput = false;
 
         for (const auto &p : b.points) {
@@ -1225,7 +1677,7 @@ struct HistoryCollector::Impl {
 
         for (std::size_t v = 0; v < views.size(); ++v) {
             for (std::size_t n = 0; n < b.views[v].size; ++n) {
-                retainInput |= b.pending[v * limits.pendingItems + n].value.frame == incomingIndex;
+                retainInput |= b.pending[fifo(b, v).begin + n].value.frame == incomingIndex;
             }
         }
 
@@ -1240,7 +1692,11 @@ struct HistoryCollector::Impl {
                 std::terminate();
             }
 
-            frames[slot].bytes = input->residentBytes();
+            if (pin) {
+                native->pins[slot] = std::move(*pin);
+            }
+
+            frames[slot].bytes = native ? 0 : input->residentBytes();
             frames[slot].owner.emplace(std::move(*input));
 
             for (auto &p : b.points) {
@@ -1260,6 +1716,8 @@ struct HistoryCollector::Impl {
         ++serial;
         clear(banks[1 - published]);
         sweepFrames();
+        releaseEmptyFifo();
+        describeGeometry();
 
         if (input && !retainInput) {
             protocol::LiveEvent consumed(std::move(*input));
@@ -1439,7 +1897,11 @@ struct HistoryCollector::Impl {
                         }
 
                         if (n == b.points.size()) {
-                            throw HistoryError::RESOURCE_LIMIT;
+                            if (!native) {
+                                throw HistoryError::RESOURCE_LIMIT;
+                            }
+
+                            b.points.emplace_back();
                         }
                     }
 
@@ -1496,9 +1958,9 @@ struct HistoryCollector::Impl {
      */
     std::optional<Selection> select(const Bank &b, std::size_t v) const {
         auto first = NONE;
-        const auto base = v * limits.viewSubscriptions.entries;
+        const auto base = cursors(b, v).begin;
 
-        for (std::size_t i = base; i < base + limits.viewSubscriptions.entries; ++i) {
+        for (std::size_t i = base; i < base + cursors(b, v).count; ++i) {
             if (b.parts[i].used && b.parts[i].queued && available(b, v, i) &&
                 (first == NONE || b.parts[i].queueOrder < b.parts[first].queueOrder)) {
                 first = i;
@@ -1521,7 +1983,7 @@ struct HistoryCollector::Impl {
         s.serial = serial;
 
         if (local && (first == NONE || balance >= retrievalQuantum)) {
-            const auto &p = b.pending[v * limits.pendingItems];
+            const auto &p = b.pending[fifo(b, v).begin];
             s.local = true;
             s.part = part(b, v, p.partition);
             s.value = p.value;
@@ -1647,9 +2109,9 @@ struct HistoryCollector::Impl {
      */
     void reconcile(Bank &b, std::size_t v, std::span<const core::SubscriptionEntry> entries, std::uint64_t revision,
                    const auto &isCurrent) {
-        const auto base = v * limits.viewSubscriptions.entries;
+        const auto base = cursors(b, v).begin;
 
-        for (std::size_t i = base; i < base + limits.viewSubscriptions.entries; ++i) {
+        for (std::size_t i = base; i < base + cursors(b, v).count; ++i) {
             if (b.parts[i].used && !isCurrent(b.parts[i].membership)) {
                 dropPending(b, v, b.parts[i].partition);
                 b.parts[i] = ViewPart{};
@@ -1661,10 +2123,10 @@ struct HistoryCollector::Impl {
             auto i = part(b, v, k);
 
             if (i == NONE) {
-                for (i = base; i < base + limits.viewSubscriptions.entries && b.parts[i].used; ++i) {
+                for (i = base; i < base + cursors(b, v).count && b.parts[i].used; ++i) {
                 }
 
-                if (i == base + limits.viewSubscriptions.entries) {
+                if (i == base + cursors(b, v).count) {
                     std::terminate();
                 }
 
@@ -1689,7 +2151,8 @@ struct HistoryCollector::Impl {
 
     /** Charge maintenance and copy prospective partition keys into the inactive metadata bank. */
     Bank &prepareChange(std::size_t v, std::span<const core::SubscriptionRequest> requests,
-                        std::span<const core::SubscriptionKey> keys, HistoryWork &work, bool restartInitial) {
+                        std::span<const core::SubscriptionKey> keys, HistoryWork &work, bool restartInitial,
+                        Command command) {
         maintenance(work);
 
         if (restartInitial)
@@ -1711,7 +2174,18 @@ struct HistoryCollector::Impl {
 
         spend(work, 0, 0, product(8, product(sum(sum(inputs, limits.partitions), 1), text)));
         auto &b = candidate();
-        const auto orderAllowance = product(2, sum(limits.viewSubscriptions.entries, 1));
+        std::size_t required = command == Command::ADD ? views[v].desired->entries().size() : 0;
+
+        if (native) {
+            spend(work, 0, b.partitions.size());
+
+            for (auto &p : b.partitions) {
+                p.countedForCommand = false;
+            }
+        }
+
+        const auto orderAllowance =
+            product(2, sum(native ? sum(required, inputs) : limits.viewSubscriptions.entries, 1));
 
         if (orderAllowance > std::numeric_limits<std::uint64_t>::max() - b.views[v].nextOrder) {
             throw HistoryError::IDENTITY_EXHAUSTED;
@@ -1719,7 +2193,8 @@ struct HistoryCollector::Impl {
 
         // Copy every valid prospective symbol before core can retire an aliased old arena.
         for (const auto &request : requests) {
-            if (!request.key.symbol.data() || request.key.symbol.size() > limits.viewSubscriptions.symbolUnits ||
+            if (!request.key.symbol.data() ||
+                (!native && request.key.symbol.size() > limits.viewSubscriptions.symbolUnits) ||
                 !request.historyBound) {
                 continue;
             }
@@ -1737,7 +2212,19 @@ struct HistoryCollector::Impl {
                 continue;
             }
 
-            (void)partition(b, r, request.key.symbol);
+            const auto slot = partition(b, r, request.key.symbol);
+
+            if (native && !b.partitions[slot].countedForCommand) {
+                b.partitions[slot].countedForCommand = true;
+
+                if (command != Command::ADD || part(b, v, slot) == NONE) {
+                    required = sum(required, 1, HistoryError::RESOURCE_LIMIT);
+                }
+            }
+        }
+
+        if (native) {
+            growRange(b, v, required, &ViewRanges::cursors, b.parts);
         }
 
         return b;
@@ -1745,14 +2232,14 @@ struct HistoryCollector::Impl {
 
     /** Discard admitted view deliveries and recreate initial cursors from desired state. */
     void restartView(Bank &b, std::size_t v) noexcept {
-        const auto base = v * limits.viewSubscriptions.entries;
+        const auto base = cursors(b, v).begin;
 
-        for (std::size_t index = 0; index < limits.viewSubscriptions.entries; ++index)
+        for (std::size_t index = 0; index < cursors(b, v).count; ++index)
             b.parts[base + index] = ViewPart{};
 
-        const auto pending = v * limits.pendingItems;
+        const auto pending = fifo(b, v).begin;
 
-        for (std::size_t index = 0; index < limits.pendingItems; ++index)
+        for (std::size_t index = 0; index < fifo(b, v).count; ++index)
             b.pending[pending + index] = Pending{};
 
         b.views[v].size = 0;
@@ -1775,7 +2262,8 @@ struct HistoryCollector::Impl {
                                                                    core::SubscriptionWork &coreWork, HistoryWork &work,
                                                                    bool restartInitial = false) {
         const auto v = view(token);
-        auto &b = prepareChange(v, requests, keys, work, restartInitial);
+        auto call = turn(work);
+        auto &b = prepareChange(v, requests, keys, work, restartInitial, command);
         auto result = [&]() {
             switch (command) {
             case Command::ADD:
@@ -1855,45 +2343,113 @@ HistoryCollector &HistoryCollector::operator=(HistoryCollector &&other) noexcept
     return *this;
 }
 
+namespace {
+void validateHistoryOptions(const core::LocalSchema &schema, const HistoryOptions &options, HistoryWork &work) {
+    if (options.selectorPolicy != core::SubscriptionSelectorPolicy::EXACT_ONLY &&
+        options.selectorPolicy != core::SubscriptionSelectorPolicy::CANONICAL_EXACT_V1) {
+        throw HistoryError::UNSUPPORTED_SELECTOR;
+    }
+
+    if (!schema.sharesIdentityWith(schema) || !options.retrievalQuantum || !options.partitionSnapshotQuantum ||
+        (options.storeEverything && options.reclaimInactive)) {
+        throw HistoryError::INVALID_CONFIGURATION;
+    }
+
+    const auto ids = options.retransmitSnapshotRecords;
+
+    if (ids.size() > schema.records().size()) {
+        throw HistoryError::INVALID_CONFIGURATION;
+    }
+
+    spend(work, 0,
+          sum(ids.size(), product(ids.size(), ids.size(), HistoryError::INVALID_CONFIGURATION),
+              HistoryError::INVALID_CONFIGURATION));
+
+    for (std::size_t n = 0; n < ids.size(); ++n) {
+        const auto id = ids[n];
+        auto prefix = ids.first(n);
+
+        if (id < 0 || static_cast<std::size_t>(id) >= schema.records().size() ||
+            !schema.records()[static_cast<std::size_t>(id)].indexedTimeLayout ||
+            std::ranges::find(prefix, id) != prefix.end()) {
+            throw HistoryError::INVALID_CONFIGURATION;
+        }
+    }
+}
+} // namespace
+
+std::expected<HistoryCollector, HistoryFailure>
+detail::HistoryReplaceAccess::createBytes(const NativeFamilyCatalog &catalog, const NativeCollectorDomains &domains,
+                                          HistoryOptions options, HistoryWork &work,
+                                          core::detail::RecordBlockError *pressure) {
+    using Impl = HistoryCollector::Impl;
+    try {
+        if (!catalog.origin.schema || !catalog.input || !validNativeCollectorDomains(domains)) {
+            throw HistoryError::INVALID_CONFIGURATION;
+        }
+
+        const auto &schema = *catalog.origin.schema;
+        spend(work, 1, schema.records().size());
+        validateHistoryOptions(schema, options, work);
+        const auto flags = options.retransmitSnapshotRecords.empty() ? 0 : schema.records().size();
+        const auto array = core::detail::recordArrayBytes<unsigned char>(flags);
+        const auto fixed =
+            core::detail::recordByteSum(sizeof(Impl) + sizeof(Impl::Native) + sizeof(FundedHistoryIdentity), array);
+        spend(work, 0, flags, 0, fixed);
+        core::detail::RecordByteReservation base;
+        detail::NativeFramePin source;
+        source = pinNativeCatalog(domains, &source, catalog, fixed, base, work.visits, work.bytes);
+        std::unique_ptr<HistoryIdentity, decltype(&release)> marker(
+            new FundedHistoryIdentity(std::move(*base.split(sizeof(FundedHistoryIdentity)))), &release);
+        auto settings = std::make_unique<Impl::Native>(domains, marker.get(), fixed);
+        auto retransmit = core::detail::prepaidRecordArray<unsigned char>(flags, array);
+
+        if (flags) {
+            std::fill_n(retransmit.get(), flags, static_cast<unsigned char>(0));
+
+            for (auto id : options.retransmitSnapshotRecords) {
+                retransmit[static_cast<std::size_t>(id)] = 1;
+            }
+        }
+
+        void *storage = ::operator new(sizeof(Impl));
+        auto owned =
+            std::unique_ptr<Impl>(::new (storage) Impl(catalog, std::move(settings), options, marker.release()));
+        owned->native->base = std::move(base);
+        source.adoptGeneration(owned->identity);
+        owned->native->catalog = std::move(source);
+        owned->fixed = fixed;
+        owned->retransmitSnapshots = std::move(retransmit);
+
+        for (const auto &record : schema.records()) {
+            owned->maxFields = std::max(owned->maxFields, record.fields.size());
+        }
+
+        return HistoryCollector(std::move(owned));
+    } catch (core::detail::RecordBlockError error) {
+        if (pressure) {
+            *pressure = error;
+        }
+
+        return std::unexpected(failure(HistoryError::RESOURCE_LIMIT));
+    } catch (const detail::NativeFrameWorkLimit &) {
+        return std::unexpected(failure(HistoryError::WORK_LIMIT));
+    } catch (const std::bad_alloc &) {
+        return std::unexpected(failure(HistoryError::ALLOCATION_FAILURE));
+    } catch (HistoryError error) {
+        return std::unexpected(failure(error));
+    }
+}
+
 std::expected<HistoryCollector, HistoryFailure>
 HistoryCollector::create(core::LocalSchema &&schema, HistoryLimits limits, HistoryOptions options, HistoryWork &work) {
     try {
         spend(work, 1, schema.records().size());
 
-        if (options.selectorPolicy != core::SubscriptionSelectorPolicy::EXACT_ONLY &&
-            options.selectorPolicy != core::SubscriptionSelectorPolicy::CANONICAL_EXACT_V1) {
-            throw HistoryError::UNSUPPORTED_SELECTOR;
-        }
-
-        if (!schema.sharesIdentityWith(schema) || !options.retrievalQuantum || !options.partitionSnapshotQuantum ||
-            (options.storeEverything && options.reclaimInactive)) {
-            throw HistoryError::INVALID_CONFIGURATION;
-        }
-
+        validateHistoryOptions(schema, options, work);
         const auto error = HistoryError::INVALID_CONFIGURATION;
         const auto retransmitIds = options.retransmitSnapshotRecords;
-
-        if (retransmitIds.size() > schema.records().size()) {
-            throw error;
-        }
-
         const auto retransmitSlots = retransmitIds.empty() ? 0 : schema.records().size();
-
-        if (retransmitSlots) {
-            spend(work, 0,
-                  sum(retransmitIds.size(), product(retransmitIds.size(), retransmitIds.size(), error), error));
-
-            for (std::size_t n = 0; n < retransmitIds.size(); ++n) {
-                const auto id = retransmitIds[n];
-                const auto earlier = retransmitIds.first(n);
-
-                if (id < 0 || static_cast<std::size_t>(id) >= schema.records().size() ||
-                    !schema.records()[static_cast<std::size_t>(id)].indexedTimeLayout ||
-                    std::ranges::find(earlier, id) != earlier.end()) {
-                    throw error;
-                }
-            }
-        }
 
         const auto slots =
             sum(sum(limits.cacheFrames, product(limits.viewSlots, limits.pendingFrames, error), error), 1, error);
@@ -1959,10 +2515,10 @@ HistoryCollector::create(core::LocalSchema &&schema, HistoryLimits limits, Histo
             b.views.resize(limits.viewSlots);
         }
 
-        std::vector<Impl::Frame> frames(slots);
-        std::vector<Impl::View> views(limits.viewSlots);
-        std::vector<unsigned char> marks(sum(slots, 1, error));
-        std::vector<HistoryFieldValueView> fields(scratch);
+        detail::HistorySlots<Impl::Frame> frames(slots);
+        detail::HistorySlots<Impl::View> views(limits.viewSlots);
+        detail::HistorySlots<unsigned char> marks(sum(slots, 1, error));
+        detail::HistorySlots<HistoryFieldValueView> fields(scratch);
         std::size_t fixed = sum(sizeof(Impl), sizeof(HistoryIdentity), error);
         fixed = sum(fixed, schema.storageBytes() - sizeof(core::LocalSchema), error);
 
@@ -2010,6 +2566,19 @@ HistoryCollector::create(core::LocalSchema &&schema, HistoryLimits limits, Histo
 
 std::expected<HistoryViewToken, HistoryFailure> HistoryCollector::openView(HistoryViewOptions options,
                                                                            HistoryWork &work) {
+    return detail::HistoryReplaceAccess::open(*this, options, work);
+}
+
+std::expected<HistoryViewToken, HistoryFailure>
+detail::HistoryReplaceAccess::open(HistoryCollector &owner, HistoryViewOptions options, HistoryWork &work,
+                                   core::detail::RecordBlockError *pressure, bool *retryIndexOccupancy) {
+    using Impl = HistoryCollector::Impl;
+    auto &impl_ = owner.impl_;
+
+    if (retryIndexOccupancy) {
+        *retryIndexOccupancy = false;
+    }
+
     try {
         spend(work, 1);
 
@@ -2018,6 +2587,7 @@ std::expected<HistoryViewToken, HistoryFailure> HistoryCollector::openView(Histo
         }
 
         auto &s = *impl_;
+        auto call = s.turn(work);
         s.maintenance(work);
         s.nextPublication();
 
@@ -2031,18 +2601,51 @@ std::expected<HistoryViewToken, HistoryFailure> HistoryCollector::openView(Histo
             ++v;
         }
 
-        if (v == s.views.size()) {
+        if (v == s.views.size() && !s.native) {
             throw HistoryError::RESOURCE_LIMIT;
         }
 
-        auto desired = core::SubscriptionState::create(s.schema, core::SubscriptionFamily::HISTORY,
-                                                       s.limits.viewSubscriptions, s.selectorPolicy);
+        auto &b = s.candidate();
+        const bool grows = v == s.views.size();
+        detail::HistorySlots<Impl::View> added(s.views.get_allocator());
+        detail::HistorySlots<HistoryFieldValueView> fields(s.fields.get_allocator());
+
+        if (grows) {
+            const auto count = sum(v, 1, HistoryError::RESOURCE_LIMIT);
+            added.resize(count);
+            fields.resize(product(count, s.maxFields, HistoryError::RESOURCE_LIMIT));
+            b.views.resize(count);
+            b.ranges.push_back({{b.parts.size(), 0}, {b.pending.size(), 0}});
+        }
+
+        auto indexPressure = core::detail::RecordBlockError::INVALID_RANGE;
+        auto desired = s.native ? core::detail::SubscriptionStateAccess::createFunded(
+                                      s.schema, core::SubscriptionFamily::HISTORY, s.selectorPolicy,
+                                      s.native->funding.domains.index, &indexPressure)
+                                : core::SubscriptionState::create(s.schema, core::SubscriptionFamily::HISTORY,
+                                                                  s.limits.viewSubscriptions, s.selectorPolicy);
 
         if (!desired) {
+            if (pressure && s.native) {
+                *pressure = indexPressure;
+            }
+
+            if (retryIndexOccupancy) {
+                *retryIndexOccupancy = indexPressure == core::detail::RecordBlockError::WOULD_BLOCK;
+            }
+
+            s.abandon();
+
             return std::unexpected(HistoryFailure{HistoryError::CORE_REJECTED, desired.error()});
         }
 
-        auto &b = s.candidate();
+        if (grows) {
+            static_assert(std::is_nothrow_move_assignable_v<Impl::View>);
+            std::move(s.views.begin(), s.views.end(), added.begin());
+            s.views.swap(added);
+            s.fields.swap(fields);
+        }
+
         b.views[v] = Impl::ViewMeta{};
         b.views[v].state = HistoryViewState::ACTIVE;
         s.views[v].options = options;
@@ -2050,9 +2653,10 @@ std::expected<HistoryViewToken, HistoryFailure> HistoryCollector::openView(Histo
         s.views[v].desired.emplace(std::move(*desired));
         s.commit();
 
-        return HistoryViewToken(s.identity, v, s.views[v].activation);
+        return s.token(v);
     } catch (HistoryError e) {
         if (impl_) {
+            impl_->reportPressure(e, pressure);
             impl_->abandon();
         }
 
@@ -2071,20 +2675,28 @@ std::expected<void, HistoryFailure> HistoryCollector::closeView(const HistoryVie
         }
 
         auto &s = *impl_;
+        auto call = s.turn(work);
         const auto v = s.view(token, true);
         s.maintenance(work);
         s.nextPublication();
+
+        if (s.native) {
+            s.closeNativeView(v);
+
+            return {};
+        }
+
         auto &b = s.candidate();
         b.views[v] = Impl::ViewMeta{};
-        const auto base = v * s.limits.viewSubscriptions.entries;
+        const auto base = s.cursors(b, v).begin;
 
-        for (std::size_t i = base; i < base + s.limits.viewSubscriptions.entries; ++i) {
+        for (std::size_t i = base; i < base + s.cursors(b, v).count; ++i) {
             b.parts[i] = Impl::ViewPart{};
         }
 
-        const auto pending = v * s.limits.pendingItems;
+        const auto pending = s.fifo(b, v).begin;
 
-        for (std::size_t n = 0; n < s.limits.pendingItems; ++n) {
+        for (std::size_t n = 0; n < s.fifo(b, v).count; ++n) {
             b.pending[pending + n] = Impl::Pending{};
         }
 
@@ -2212,14 +2824,20 @@ detail::HistoryReplaceAccess::Candidate::Candidate(Candidate &&other) noexcept
 }
 
 detail::HistoryReplaceAccess::Candidate::~Candidate() {
-    if (owner_)
+    if (owner_) {
+        if (owner_->impl_->native) {
+            owner_->impl_->native->prepared = false;
+        }
+
         owner_->impl_->abandon();
+    }
 }
 
 std::expected<detail::HistoryReplaceAccess::Candidate, HistoryFailure>
 detail::HistoryReplaceAccess::prepare(HistoryCollector &owner, const HistoryViewToken &view,
                                       std::span<const core::SubscriptionRequest> requests,
-                                      core::SubscriptionWork &coreWork, HistoryWork &work, bool restartInitial) {
+                                      core::SubscriptionWork &coreWork, HistoryWork &work, bool restartInitial,
+                                      core::detail::RecordBlockError *pressure, std::size_t intrinsicSiblingBytes) {
     auto *s = owner.impl_.get();
 
     if (!s || s->scratchActive)
@@ -2229,9 +2847,10 @@ detail::HistoryReplaceAccess::prepare(HistoryCollector &owner, const HistoryView
     try {
         spend(work, 1);
         const auto v = s->view(view);
-        auto &bank = s->prepareChange(v, requests, {}, work, restartInitial);
+        auto call = s->turn(work);
+        auto &bank = s->prepareChange(v, requests, {}, work, restartInitial, HistoryCollector::Impl::Command::REPLACE);
         auto &state = *s->views[v].desired;
-        auto desired = Desired::prepareReplace(state, requests, coreWork);
+        auto desired = Desired::prepareReplace(state, requests, coreWork, pressure, intrinsicSiblingBytes);
 
         if (!desired) {
             s->abandon();
@@ -2256,8 +2875,13 @@ detail::HistoryReplaceAccess::prepare(HistoryCollector &owner, const HistoryView
             s->trim(bank);
         }
 
+        if (s->native) {
+            s->native->prepared = true;
+        }
+
         return Candidate(owner, view, std::move(*desired), publishBank);
     } catch (HistoryError error) {
+        s->reportPressure(error, pressure);
         s->abandon();
 
         return std::unexpected(failure(error));
@@ -2277,6 +2901,10 @@ core::SubscriptionChange detail::HistoryReplaceAccess::commit(HistoryCollector &
         std::terminate();
 
     candidate.owner_ = nullptr;
+
+    if (s.native) {
+        s.native->prepared = false;
+    }
 
     if (candidate.publishBank_)
         s.commit();
@@ -2315,6 +2943,7 @@ std::expected<HistoryStage, HistoryFailure> HistoryCollector::stage(protocol::Li
         }
 
         auto &s = *impl_;
+        auto call = s.turn(work);
         s.fresh();
 
         if (event.kind() != protocol::LiveEventKind::DATA || event.messageType() != HISTORY_DATA ||
@@ -2357,7 +2986,10 @@ std::expected<HistoryStage, HistoryFailure> HistoryCollector::stage(protocol::Li
                     sum(product(sum(h, 1), product(l.viewSlots, sum(sum(l.viewSubscriptions.entries, l.pendingItems),
                                                                     sum(sum(s.frames.size(), h), 4)))),
                         sum(s.maxFields, 8))));
-        spend(work, 0, product(event.records().size(), rowCost));
+
+        if (!s.native) {
+            spend(work, 0, product(event.records().size(), rowCost));
+        }
 
         if (s.retransmitSnapshots) {
             spend(work, 0, event.records().size());
@@ -2366,7 +2998,11 @@ std::expected<HistoryStage, HistoryFailure> HistoryCollector::stage(protocol::Li
         std::size_t text = 0;
 
         for (const auto &r : event.records()) {
-            text = sum(text, product(sum(l.partitions, 1), sum(r.symbol.size(), l.symbolUnitsPerPartition)));
+            if (s.native) {
+                spend(work, 0, 1);
+            } else {
+                text = sum(text, product(sum(l.partitions, 1), sum(r.symbol.size(), l.symbolUnitsPerPartition)));
+            }
 
             if (r.localId < 0 || !s.schema.recordContext(r.localId).matches(r.context)) {
                 throw HistoryError::INVALID_CONTEXT;
@@ -2379,6 +3015,10 @@ std::expected<HistoryStage, HistoryFailure> HistoryCollector::stage(protocol::Li
         result.admittedRecords = event.records().size();
 
         for (std::size_t n = 0; n < event.records().size(); ++n) {
+            if (s.native) {
+                s.nativeRowWork(b, event.records()[n], work);
+            }
+
             s.process(b, event.records()[n], identity.generation(), n, event.residentBytes(), work, result);
         }
 
@@ -2390,8 +3030,40 @@ std::expected<HistoryStage, HistoryFailure> HistoryCollector::stage(protocol::Li
 
         const auto peakBytes = sum(s.bytes, retainedInput ? event.residentBytes() : 0, HistoryError::RESOURCE_LIMIT);
 
-        if (peakBytes > l.residentBytes - std::min(s.fixed, l.residentBytes)) {
+        if (!s.native && peakBytes > l.residentBytes - std::min(s.fixed, l.residentBytes)) {
             throw HistoryError::RESOURCE_LIMIT;
+        }
+
+        // A FIFO-only source that cannot fit even in the empty payload domain is intrinsically local.
+        // Older pending frames may still drain; their occupancy can only cause a retry.
+        if (s.native && retainedInput && !s.incoming(b, NONE, 0)) {
+            std::size_t intrinsic;
+            try {
+                intrinsic = detail::nativeFramePayloadBytes(event, work.visits);
+            } catch (const detail::NativeFrameWorkLimit &) {
+                throw HistoryError::WORK_LIMIT;
+            } catch (core::detail::RecordBlockError error) {
+                s.native->funding.refused(error);
+            }
+
+            if (intrinsic > s.native->funding.domains.payload->capacity) {
+                for (std::size_t v = 0; v < s.views.size(); ++v) {
+                    const auto begin = s.fifo(b, v).begin;
+                    std::size_t first = NONE;
+
+                    for (std::size_t i = 0; i < b.views[v].size; ++i) {
+                        const auto &entry = b.pending[begin + i];
+
+                        if (entry.value.frame == s.frames.size()) {
+                            first = std::min(first, entry.sourceOrdinal);
+                        }
+                    }
+
+                    if (first != NONE) {
+                        s.failView(b, v, first);
+                    }
+                }
+            }
         }
 
         // Shared admission did not assume that a failed local view would release any old root.
@@ -2399,15 +3071,15 @@ std::expected<HistoryStage, HistoryFailure> HistoryCollector::stage(protocol::Li
             if (b.views[v].state == HistoryViewState::ACTIVE && b.views[v].failure) {
                 b.views[v].state = HistoryViewState::FAILED;
                 b.views[v].size = 0;
-                const auto first = v * l.viewSubscriptions.entries;
+                const auto first = s.cursors(b, v).begin;
 
-                for (std::size_t i = first; i < first + l.viewSubscriptions.entries; ++i) {
+                for (std::size_t i = first; i < first + s.cursors(b, v).count; ++i) {
                     b.parts[i] = Impl::ViewPart{};
                 }
 
-                const auto pending = v * l.pendingItems;
+                const auto pending = s.fifo(b, v).begin;
 
-                for (std::size_t n = 0; n < l.pendingItems; ++n) {
+                for (std::size_t n = 0; n < s.fifo(b, v).count; ++n) {
                     b.pending[pending + n] = Impl::Pending{};
                 }
 
@@ -2419,19 +3091,80 @@ std::expected<HistoryStage, HistoryFailure> HistoryCollector::stage(protocol::Li
             s.trim(b);
         }
 
+        const auto sourceIndex = s.frames.size();
+        detail::NativeSourcePins pinned;
+
+        if (s.native) {
+            bool retains = s.incoming(b, NONE, 0);
+
+            for (std::size_t v = 0; v < s.views.size() && !retains; ++v) {
+                retains = s.incoming(b, v, 0);
+            }
+
+            const bool first = !s.source.matches(s.source);
+            const bool grows = retains && s.owners == sourceIndex;
+
+            if (grows && std::ranges::find(s.marks, 1) != s.marks.end()) {
+                s.native->funding.avoidableGrowth = s.native->funding.arrays;
+            }
+
+            detail::HistorySlots<Impl::Frame> frames(s.frames.get_allocator());
+            detail::HistorySlots<detail::NativeFramePin> pins(s.native->pins.get_allocator());
+            detail::HistorySlots<unsigned char> marks(s.marks.get_allocator());
+
+            if (grows) {
+                const auto slots = sum(sourceIndex, 1, HistoryError::RESOURCE_LIMIT);
+                frames.resize(slots);
+                pins.resize(slots);
+                marks.resize(slots);
+            }
+
+            if (retains || first) {
+                core::detail::RecordByteReservation extra;
+                try {
+                    auto &budget = s.native->funding;
+                    pinned = detail::pinNativeSource(budget.domains, s.identity, budget.fixedMinimum(), 0, extra,
+                                                     retains ? &event : nullptr, first ? &identity : nullptr,
+                                                     work.visits, work.bytes);
+                } catch (core::detail::RecordBlockError error) {
+                    s.native->funding.refused(error);
+                } catch (const detail::NativeFrameWorkLimit &) {
+                    throw HistoryError::WORK_LIMIT;
+                } catch (const std::bad_alloc &) {
+                    throw HistoryError::ALLOCATION_FAILURE;
+                }
+            }
+
+            if (grows) {
+                static_assert(std::is_nothrow_move_assignable_v<Impl::Frame>);
+                std::move(s.frames.begin(), s.frames.end(), frames.begin());
+                std::move(s.native->pins.begin(), s.native->pins.end(), pins.begin());
+                s.frames.swap(frames);
+                s.native->pins.swap(pins);
+                s.marks.swap(marks);
+            }
+
+            if (first) {
+                s.native->epoch = std::move(pinned.epoch);
+            }
+        }
+
         if (!s.source.matches(s.source)) {
             s.source = std::move(identity);
         }
 
         s.freshness = HistoryState::CURRENT;
-        s.commit(&event);
+        s.commit(&event, sourceIndex, s.native ? &pinned.frame : nullptr);
 
         return result;
     } catch (HistoryError e) {
         if (impl_) {
             impl_->abandon();
 
-            if (e == HistoryError::RESOURCE_LIMIT || e == HistoryError::INVALID_INDEX) {
+            const bool occupied =
+                impl_->native && impl_->native->funding.pressure == core::detail::RecordBlockError::WOULD_BLOCK;
+
+            if ((e == HistoryError::RESOURCE_LIMIT && !occupied) || e == HistoryError::INVALID_INDEX) {
                 impl_->invalidate();
                 impl_->freshness = HistoryState::STALE;
                 ++impl_->serial;
@@ -2440,6 +3173,19 @@ std::expected<HistoryStage, HistoryFailure> HistoryCollector::stage(protocol::Li
 
         return std::unexpected(failure(e));
     }
+}
+
+std::expected<HistoryStage, HistoryFailure>
+detail::HistoryReplaceAccess::stage(HistoryCollector &owner, protocol::LiveEvent &&event, HistoryWork &work,
+                                    core::detail::RecordBlockError *pressure) {
+    auto result = owner.stage(std::move(event), work);
+
+    if (!result && result.error().error == HistoryError::RESOURCE_LIMIT && owner.impl_ && owner.impl_->native &&
+        owner.impl_->native->funding.pressure && pressure) {
+        *pressure = *owner.impl_->native->funding.pressure;
+    }
+
+    return result;
 }
 
 std::expected<std::optional<HistoryDelivery>, HistoryFailure> HistoryCollector::front(const HistoryViewToken &token,
@@ -2452,6 +3198,7 @@ std::expected<std::optional<HistoryDelivery>, HistoryFailure> HistoryCollector::
         }
 
         auto &s = *impl_;
+        s.available();
         s.fresh();
         const auto v = s.view(token);
         // All read-only planning and materialization work precedes the first prior-scratch write.
@@ -2472,7 +3219,7 @@ std::expected<std::optional<HistoryDelivery>, HistoryFailure> HistoryCollector::
         auto revision = m.revision;
 
         if (selected->local) {
-            const auto &queued = s.current().pending[v * s.limits.pendingItems];
+            const auto &queued = s.current().pending[s.fifo(s.current(), v).begin];
             membership = queued.membership;
             revision = queued.revision;
         }
@@ -2501,6 +3248,7 @@ std::expected<void, HistoryFailure> HistoryCollector::pop(const HistoryViewToken
         }
 
         auto &s = *impl_;
+        auto call = s.turn(work);
         s.fresh();
         const auto v = s.view(token);
 
@@ -2511,12 +3259,15 @@ std::expected<void, HistoryFailure> HistoryCollector::pop(const HistoryViewToken
         s.maintenance(work);
         s.nextPublication();
         const auto selected = *s.views[v].offer;
-        auto &b = s.candidate();
+        // Ordinary ACK needs no replacement backing. At numeric order exhaustion preserve the old atomic fallback.
+        const auto next = s.current().views[v].nextOrder;
+        const bool inPlace = s.native && (selected.local || next < std::numeric_limits<std::uint64_t>::max() - 1);
+        auto &b = inPlace ? s.current() : s.candidate();
         auto &m = b.parts[selected.part];
         auto &vm = b.views[v];
 
         if (selected.local) {
-            const auto base = v * s.limits.pendingItems;
+            const auto base = s.fifo(b, v).begin;
 
             for (std::size_t n = 1; n < vm.size; ++n) {
                 b.pending[base + n - 1] = std::move(b.pending[base + n]);
@@ -2569,7 +3320,15 @@ std::expected<void, HistoryFailure> HistoryCollector::pop(const HistoryViewToken
             }
         }
 
-        s.commit();
+        if (inPlace) {
+            s.invalidate();
+            ++s.serial;
+            s.sweepFrames();
+            s.releaseEmptyFifo();
+            s.describeGeometry();
+        } else {
+            s.commit();
+        }
 
         return {};
     } catch (HistoryError e) {
@@ -2669,14 +3428,41 @@ std::expected<HistoryRangeStatus, HistoryFailure> HistoryCollector::rangeStatus(
 
 std::expected<HistoryRetainedRange, HistoryFailure> HistoryCollector::retainedRange(const HistoryRetainedQuery &query,
                                                                                     HistoryWork &work) const {
+    HistoryRetainedRange result;
+    const auto state = detail::HistoryReplaceAccess::retained(
+        *this, query, work, &result,
+        [](void *ctx, std::size_t count) -> std::expected<void, HistoryFailure> {
+            static_cast<HistoryRetainedRange *>(ctx)->rows.reserve(count);
+
+            return {};
+        },
+        [](void *ctx, const HistoryRetainedRecord &row) {
+            static_cast<HistoryRetainedRange *>(ctx)->rows.push_back(row);
+        });
+
+    if (!state) {
+        return std::unexpected(state.error());
+    }
+
+    result.state = *state;
+
+    return result;
+}
+
+std::expected<HistoryRetainedState, HistoryFailure>
+detail::HistoryReplaceAccess::retained(const HistoryCollector &owner, const HistoryRetainedQuery &query,
+                                       HistoryWork &work, void *target,
+                                       std::expected<void, HistoryFailure> (*reserve)(void *, std::size_t),
+                                       void (*append)(void *, const HistoryRetainedRecord &)) {
+    using Impl = HistoryCollector::Impl;
     try {
         spend(work, 1);
 
-        if (!impl_ || query.from > query.to || !query.maximumResults)
+        if (!owner.impl_ || !reserve || !append || query.from > query.to || !query.maximumResults)
             throw HistoryError::INVALID_STATE;
 
-        const auto &s = *impl_;
-        HistoryRetainedRange result;
+        const auto &s = *owner.impl_;
+        auto result = HistoryRetainedState::INCOMPLETE;
 
         if (s.freshness != HistoryState::CURRENT)
             return result;
@@ -2695,9 +3481,9 @@ std::expected<HistoryRetainedRange, HistoryFailure> HistoryCollector::retainedRa
             return result;
 
         if (partition.ended && partition.snip != LOW && partition.snip > query.from) {
-            result.state = HistoryRetainedState::TRUNCATED;
+            result = HistoryRetainedState::TRUNCATED;
         } else if (partition.frontier <= query.from) {
-            result.state = HistoryRetainedState::COMPLETE;
+            result = HistoryRetainedState::COMPLETE;
         } else {
             return result;
         }
@@ -2713,12 +3499,15 @@ std::expected<HistoryRetainedRange, HistoryFailure> HistoryCollector::retainedRa
             throw HistoryError::RESOURCE_LIMIT;
 
         spend(work, 0, 0, 0, product(count, sizeof(HistoryRetainedRecord)));
-        result.rows.reserve(count);
+
+        if (auto prepared = reserve(target, count); !prepared) {
+            return std::unexpected(prepared.error());
+        }
 
         for (const auto &point : bank.points) {
             if (matches(point)) {
                 const auto &value = point.value;
-                result.rows.push_back({*value.raw, value.time, value.trigger ? value.trigger->bindingGeneration : 0});
+                append(target, {*value.raw, value.time, value.trigger ? value.trigger->bindingGeneration : 0});
             }
         }
 
@@ -2741,6 +3530,7 @@ std::expected<HistoryRetentionReport, HistoryFailure> HistoryCollector::forgetUn
         }
 
         auto &s = *impl_;
+        auto call = s.turn(work);
         s.fresh();
         s.maintenance(work);
         s.nextPublication();
@@ -2790,14 +3580,19 @@ std::expected<HistoryResetNotice, HistoryFailure> HistoryCollector::reset(Histor
         }
 
         auto &s = *impl_;
+        auto call = s.turn(work);
         s.maintenance(work);
         s.nextPublication();
+
+        if (s.native) {
+            spend(work, 0, s.native->epoch.edges(), 0, s.source.releaseBytes());
+        }
 
         if (s.epoch == std::numeric_limits<std::uint64_t>::max()) {
             throw HistoryError::IDENTITY_EXHAUSTED;
         }
 
-        auto &b = s.candidate();
+        auto &b = s.native ? s.current() : s.candidate();
         std::size_t points = 0;
         std::size_t pending = 0;
 
@@ -2809,24 +3604,28 @@ std::expected<HistoryResetNotice, HistoryFailure> HistoryCollector::reset(Histor
             pending = sum(pending, v.size);
         }
 
-        const auto partitionGeneration = b.nextPartition;
-        // Preserve view lifecycle/core desired ownership while retiring every source/payload cursor.
-        std::fill(b.partitions.begin(), b.partitions.end(), Impl::Partition{});
-        std::fill(b.points.begin(), b.points.end(), Impl::Point{});
-        std::fill(b.parts.begin(), b.parts.end(), Impl::ViewPart{});
-        std::fill(b.pending.begin(), b.pending.end(), Impl::Pending{});
-        b.nextPartition = partitionGeneration;
+        if (s.native) {
+            s.resetNativeBank(b);
+        } else {
+            const auto partitionGeneration = b.nextPartition;
+            // Preserve view lifecycle/core desired ownership while retiring every source/payload cursor.
+            std::fill(b.partitions.begin(), b.partitions.end(), Impl::Partition{});
+            std::fill(b.points.begin(), b.points.end(), Impl::Point{});
+            std::fill(b.parts.begin(), b.parts.end(), Impl::ViewPart{});
+            std::fill(b.pending.begin(), b.pending.end(), Impl::Pending{});
+            b.nextPartition = partitionGeneration;
 
-        for (std::size_t v = 0; v < s.views.size(); ++v) {
-            b.views[v].size = 0;
-            b.views[v].balance = 0;
-            b.views[v].nextOrder = 0;
+            for (std::size_t v = 0; v < s.views.size(); ++v) {
+                b.views[v].size = 0;
+                b.views[v].balance = 0;
+                b.views[v].nextOrder = 0;
 
-            if (b.views[v].state == HistoryViewState::ACTIVE) {
-                const auto &desired = *s.views[v].desired;
-                s.reconcile(b, v, desired.entries(), desired.revision(), [&](const auto &membership) {
-                    return desired.isCurrent(membership);
-                });
+                if (b.views[v].state == HistoryViewState::ACTIVE) {
+                    const auto &desired = *s.views[v].desired;
+                    s.reconcile(b, v, desired.entries(), desired.revision(), [&](const auto &membership) {
+                        return desired.isCurrent(membership);
+                    });
+                }
             }
         }
 
@@ -2851,10 +3650,19 @@ std::expected<HistoryResetNotice, HistoryFailure> HistoryCollector::reset(Histor
         }
 
         ++s.epoch;
-        s.source = {};
+
+        if (s.native) {
+            s.native->epoch.releaseIdentity(s.source);
+        } else {
+            s.source = {};
+        }
+
         s.freshness = HistoryState::RESET_PENDING;
         s.notice = notice;
-        s.commit();
+
+        if (!s.native) {
+            s.commit();
+        }
 
         return notice;
     } catch (HistoryError e) {
@@ -2871,7 +3679,8 @@ std::expected<void, HistoryFailure> HistoryCollector::acknowledgeReset(std::uint
         return std::unexpected(failure(HistoryError::INVALID_STATE));
     }
 
-    if (!impl_->notice || impl_->notice->sequence != sequence || impl_->freshness != HistoryState::RESET_PENDING) {
+    if ((impl_->native && impl_->native->prepared) || !impl_->notice || impl_->notice->sequence != sequence ||
+        impl_->freshness != HistoryState::RESET_PENDING) {
         return std::unexpected(failure(HistoryError::INVALID_STATE));
     }
 
@@ -2956,11 +3765,15 @@ std::size_t HistoryCollector::frameCount() const noexcept {
 }
 
 std::size_t HistoryCollector::eventBytes() const noexcept {
-    return impl_ ? impl_->bytes : 0;
+    return impl_ && impl_->native ? impl_->native->funding.domains.payload->used.load(std::memory_order_relaxed)
+           : impl_                ? impl_->bytes
+                                  : 0;
 }
 
 std::size_t HistoryCollector::residentBytes() const noexcept {
-    return impl_ ? impl_->fixed + impl_->bytes : 0;
+    return impl_ && impl_->native ? impl_->native->funding.domains.resident->used.load(std::memory_order_relaxed)
+           : impl_                ? impl_->fixed + impl_->bytes
+                                  : 0;
 }
 
 std::optional<HistoryResetNotice> HistoryCollector::resetNotice() const noexcept {

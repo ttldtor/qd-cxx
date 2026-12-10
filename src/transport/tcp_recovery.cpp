@@ -5,10 +5,13 @@
 #include "recovery_copy_profile.hpp"
 #include "recovery_core.hpp"
 #include "recovery_core_support.hpp"
+#include "source_replay.hpp"
 #include "tcp_recovery_factory.hpp"
 #include "tcp_runtime_factory.hpp"
 
+#include <bit>
 #include <exception>
+#include <limits>
 #include <new>
 #include <utility>
 
@@ -21,6 +24,26 @@ class PlainRecoveryBackend final : public detail::RecoveryBackend {
     std::optional<TcpRuntime> runtime_; ///< At most one prepared/active/retiring attempt.
     TcpDiagnostic last_{};              ///< Actual latest direct failure, without native formatted text.
 
+    std::size_t fixedOutput_{};
+
+    static TcpOptions tcpOptions(const detail::RecoveryConfiguration &configuration) noexcept {
+        const auto &settings = configuration.endpoint.settings();
+        const auto &dns = configuration.options.dns;
+        const auto &limits = settings.budgets.tcp;
+
+        return TcpOptions{settings.host,
+                          settings.port,
+                          {dns.servers.data(), dns.serverCount},
+                          dns.port,
+                          settings.timeouts.dns,
+                          settings.timeouts.connect,
+                          settings.timeouts.read,
+                          settings.timeouts.write,
+                          settings.timeouts.poll,
+                          {limits.inputBytes, limits.writeBytes, limits.addresses, limits.cnameDepth,
+                           limits.contextBytes, limits.handlerBytes, limits.residentBytes}};
+    }
+
     /** Preserve actual direct method evidence.
      * @param value Actual synchronous result.
      * @return Same admission or common typed diagnostic.
@@ -32,6 +55,27 @@ class PlainRecoveryBackend final : public detail::RecoveryBackend {
             return std::unexpected(detail::recoveryTransportDiagnostic(value.error()));
 
         return {};
+    }
+
+    template <class Compose> std::expected<void, RecoveryDiagnostic> output(Compose compose) {
+        if (!fixedOutput_)
+            return result(compose());
+
+        auto *quota = detail::TcpRuntimeFactory::sourceOutput(*runtime_);
+
+        if (!quota)
+            return result(compose());
+
+        auto pressure = core::detail::RecordBlockError::INVALID_RANGE;
+        auto composed = quota->observe(pressure, compose);
+
+        if (!composed && pressure == core::detail::RecordBlockError::WOULD_BLOCK) {
+            last_ = {TcpError::RESOURCE_LIMIT, "source-output-occupied"};
+
+            return std::unexpected(detail::recoveryTransportDiagnostic(last_));
+        }
+
+        return result(std::move(composed));
     }
 
     public:
@@ -62,19 +106,7 @@ class PlainRecoveryBackend final : public detail::RecoveryBackend {
                 RecoveryDiagnostic{RecoveryError::UNSUPPORTED_PROFILE, "recovery-attempt-copy-profile"});
         }
 
-        const auto &dns = configuration.options.dns;
-        const auto &limits = settings.budgets.tcp;
-        const TcpOptions options{settings.host,
-                                 settings.port,
-                                 {dns.servers.data(), dns.serverCount},
-                                 dns.port,
-                                 settings.timeouts.dns,
-                                 settings.timeouts.connect,
-                                 settings.timeouts.read,
-                                 settings.timeouts.write,
-                                 settings.timeouts.poll,
-                                 {limits.inputBytes, limits.writeBytes, limits.addresses, limits.cnameDepth,
-                                  limits.contextBytes, limits.handlerBytes, limits.residentBytes}};
+        const auto options = tcpOptions(configuration);
         auto prepared = detail::TcpRuntimeFactory::create(bootstrap_, std::move(*schema), std::move(writer),
                                                           settings.budgets.session, options, work.session);
 
@@ -85,6 +117,113 @@ class PlainRecoveryBackend final : public detail::RecoveryBackend {
         }
 
         runtime_.emplace(std::move(*prepared));
+        last_ = {};
+
+        return {};
+    }
+
+    void sourceReplayBytes(std::size_t bytes) noexcept override {
+        if (runtime_) {
+            if (auto *quota = detail::TcpRuntimeFactory::sourceOutput(*runtime_))
+                quota->fixed = fixedOutput_ + bytes;
+        }
+    }
+
+    std::size_t sourceFixedInputBytes() const noexcept override {
+        return runtime_ ? detail::TcpRuntimeFactory::sourceFixedInputBytes(*runtime_) : 0;
+    }
+
+    std::expected<void, RecoveryDiagnostic> prepareSource(detail::RecoveryConfiguration &configuration,
+                                                          RecoveryTurnWork &work, void *context,
+                                                          bool (*tryEnter)(void *) noexcept,
+                                                          core::detail::RecordBlockError &pressure) override {
+        using namespace protocol::detail;
+        using Error = core::detail::RecordBlockError;
+        const auto &source = configuration.source->profile;
+        const auto &settings = configuration.endpoint.settings();
+        const auto &output = source.domains.output();
+        const auto replay = configuration.source->heldOutputBytes();
+        const auto other = core::detail::recordByteSum(source.permanentOutputBytes, replay);
+        const auto fixed = core::detail::recordByteSum(
+            *core::detail::qualifiedRecordControlBytes<core::detail::RecordByteState>(), other);
+        auto schema = core::detail::copyFundedSchema(source.origin.schema, settings.budgets.schema, output, fixed);
+
+        if (!schema) {
+            using S = core::detail::SchemaCopyError;
+
+            if (schema.error() == S::OCCUPIED)
+                pressure = Error::WOULD_BLOCK;
+            else if (schema.error() == S::OVERSIZED)
+                pressure = Error::CAPACITY_EXCEEDED;
+
+            const auto code = schema.error() == S::ALLOCATION_FAILURE    ? RecoveryError::ALLOCATION_FAILURE
+                              : schema.error() == S::UNSUPPORTED_PROFILE ? RecoveryError::UNSUPPORTED_PROFILE
+                              : schema.error() == S::INVALID_INPUT       ? RecoveryError::INVALID_CONFIGURATION
+                                                                         : RecoveryError::RESOURCE_LIMIT;
+
+            return std::unexpected(RecoveryDiagnostic{code, "source-epoch-schema"});
+        }
+
+        auto layouts =
+            SourceWriterLayouts::copy(configuration.descriptions(), output,
+                                      core::detail::recordByteSum(fixed, schema->backing.size()), work.writer);
+
+        if (!layouts) {
+            using S = SourceLayoutError;
+
+            if (layouts.error() == S::OCCUPIED)
+                pressure = Error::WOULD_BLOCK;
+            else if (layouts.error() == S::OVERSIZED)
+                pressure = Error::CAPACITY_EXCEEDED;
+
+            const auto code = layouts.error() == S::WORK_LIMIT            ? RecoveryError::WORK_LIMIT
+                              : layouts.error() == S::ALLOCATION_FAILURE  ? RecoveryError::ALLOCATION_FAILURE
+                              : layouts.error() == S::UNSUPPORTED_PROFILE ? RecoveryError::UNSUPPORTED_PROFILE
+                              : layouts.error() == S::INVALID_LAYOUT      ? RecoveryError::INVALID_CONFIGURATION
+                                                                          : RecoveryError::RESOURCE_LIMIT;
+
+            return std::unexpected(RecoveryDiagnostic{code, "source-epoch-layout"});
+        }
+
+        SourceWriterInputs inputs{source.origin,
+                                  std::move(schema->backing),
+                                  std::move(layouts->backing),
+                                  std::move(schema->schema),
+                                  std::move(layouts->records),
+                                  output};
+        auto writer = SourceWriter::create(inputs, settings.budgets.layout, settings.budgets.writer, work.writer,
+                                           configuration.options.selectors, other, &pressure);
+
+        if (!writer) {
+            const auto code = writer.error() == protocol::SubscriptionWriterError::WORK_LIMIT
+                                  ? RecoveryError::WORK_LIMIT
+                              : writer.error() == protocol::SubscriptionWriterError::ALLOCATION_FAILURE
+                                  ? RecoveryError::ALLOCATION_FAILURE
+                              : writer.error() == protocol::SubscriptionWriterError::RESOURCE_LIMIT
+                                  ? RecoveryError::RESOURCE_LIMIT
+                                  : RecoveryError::INVALID_CONFIGURATION;
+            RecoveryDiagnostic diagnostic{code, "source-epoch-writer"};
+            diagnostic.writer = writer.error();
+
+            return std::unexpected(diagnostic);
+        }
+
+        SourceSession session{
+            source.domains, *writer, source.decodedFrameBytes, source.outputFrameBytes, source.permanentInputBytes,
+            other};
+        auto prepared = detail::TcpRuntimeFactory::createForSource(bootstrap_, session, settings.budgets.session,
+                                                                   tcpOptions(configuration), work.session, &pressure,
+                                                                   context, tryEnter);
+
+        if (!prepared) {
+            last_ = prepared.error();
+
+            return std::unexpected(detail::recoveryTransportDiagnostic(last_));
+        }
+
+        runtime_.emplace(std::move(*prepared));
+        fixedOutput_ = detail::TcpRuntimeFactory::sourceOutput(*runtime_)->fixed - replay;
+        configuration.source->epochOutputFixed = fixedOutput_;
         last_ = {};
 
         return {};
@@ -107,22 +246,30 @@ class PlainRecoveryBackend final : public detail::RecoveryBackend {
 
     std::expected<void, RecoveryDiagnostic> protocol(protocol::LiveProtocolView descriptor,
                                                      protocol::LiveWork &work) override {
-        return result(runtime_->composeProtocol(descriptor, work));
+        return output([&] {
+            return runtime_->composeProtocol(descriptor, work);
+        });
     }
 
     std::expected<void, RecoveryDiagnostic> describe(std::span<const std::int32_t> ids,
                                                      protocol::LiveWork &work) override {
-        return result(runtime_->describe(ids, work));
+        return output([&] {
+            return runtime_->describe(ids, work);
+        });
     }
 
     std::expected<void, RecoveryDiagnostic> subscribe(protocol::SubscriptionMessage message,
                                                       std::span<const core::SubscriptionRequest> requests,
                                                       protocol::LiveWork &work) override {
-        return result(runtime_->subscribe(message, requests, work));
+        return output([&] {
+            return runtime_->subscribe(message, requests, work);
+        });
     }
 
     std::expected<void, RecoveryDiagnostic> heartbeat(protocol::LiveWork &work) override {
-        return result(runtime_->composeHeartbeat(protocol::LiveHeartbeat{false}, work));
+        return output([&] {
+            return runtime_->composeHeartbeat(protocol::LiveHeartbeat{false}, work);
+        });
     }
 
     void abort() noexcept override {
@@ -292,6 +439,124 @@ detail::TcpRecoveryFactory::create(RuntimeBootstrap::State *bootstrap, const cli
         return TcpRecovery(std::move(impl));
     } catch (const std::bad_alloc &) {
         return std::unexpected(RecoveryDiagnostic{RecoveryError::ALLOCATION_FAILURE, "recovery-owner-storage"});
+    }
+}
+
+std::weak_ptr<const void> detail::TcpRecoveryFactory::weakControl(const TcpRecovery &owner) noexcept {
+    return owner.impl_;
+}
+
+detail::SourceRecoveryWork detail::sourceRecoveryWork(const SourceRecoveryProfile &profile,
+                                                      const std::array<mux::QueueWork, 3> &lanes) noexcept {
+    const auto maximum = std::numeric_limits<std::size_t>::max();
+    const auto add = [maximum](std::size_t a, std::size_t b) {
+        return b > maximum - a ? maximum : a + b;
+    };
+    const auto times = [maximum](std::size_t a, std::size_t b) {
+        return b && a > maximum / b ? maximum : a * b;
+    };
+    const auto input = profile.domains.input()->capacity, output = profile.domains.output()->capacity;
+    const auto records = output / sizeof(core::SubscriptionRequest);
+    const auto levels = std::bit_width(records);
+    // Each merge level moves each key once and compares it at most once per consumed key.
+    // Each emitted key costs at most one binary search and one equality comparison.
+    // A turn may reconcile each of three lanes.
+    constexpr std::size_t families = 3;
+    const auto visits = add(16, times(families, times(add(records, 1), add(24, times(3, levels)))));
+    const auto text = times(families, times(output / sizeof(char16_t), add(4, times(2, levels))));
+    const auto bytes = add(input, times(families, times(output, 3)));
+    const auto &settings = profile.endpoint.settings().budgets;
+    auto session = settings.protocolTurn;
+
+    // Event release is charged to session work and can cover every owner sharing INPUT.
+    // Keep the ordinary protocol byte allowance available after that conservative debit.
+    session.bytes = add(input, session.bytes);
+
+    // A queue or collector may preflight several retained events from the same INPUT ledger.
+    // Each event also spends a metadata visit, so existing visits bound repeated domain debits.
+    // The queue additionally charges its LiveEvent facade; all ordinary work coordinates remain intact.
+    auto queues = lanes;
+    const auto queueRelease = add(input, sizeof(protocol::LiveEvent));
+
+    for (auto &queue : queues) {
+        queue.bytes = add(queue.bytes, times(queueRelease, queue.visits));
+        queue.stream.bytes = add(queue.stream.bytes, times(input, queue.stream.visits));
+        queue.ticker.bytes = add(queue.ticker.bytes, times(input, queue.ticker.visits));
+        queue.history.bytes = add(queue.history.bytes, times(input, queue.history.visits));
+    }
+
+    const auto &r = settings.runtimeTurn;
+    const TcpWork runtime{r.steps, r.handlers, r.socketBytes, r.dnsCalls, r.dnsPackets, r.dnsBytes, r.dnsUnits};
+
+    // Three lane inspections and four control visits. The owner and its retirement are each precharged.
+    return {{{2, 7, 0, times(input, 3)}, settings.writerPreparation, lanes},
+            {{4, visits, text, bytes}, settings.writerPreparation, runtime, session, queues}};
+}
+
+std::expected<TcpRecovery, RecoveryDiagnostic>
+detail::TcpRecoveryFactory::createForSource(const BootstrapLease &bootstrap, SourceRecoveryProfile profile,
+                                            RecoveryQueues &&queues, const RecoveryOptions &options,
+                                            RecoveryPreparationWork &work, core::detail::RecordBlockError *pressure) {
+    struct Owner final : SourceRecoveryState, TcpRecovery::Impl {
+        static RecoveryConfiguration &&bind(RecoveryConfiguration &configuration, SourceRecoveryState &state) noexcept {
+            configuration.source = &state;
+
+            return std::move(configuration);
+        }
+
+        Owner(SourceRecoveryProfile &&p, BootstrapLease &&lease, RecoveryConfiguration &&c,
+              RecoveryWork retirement) noexcept
+            : SourceRecoveryState{std::move(p)}, TcpRecovery::Impl(std::move(lease), bind(c, *this), retirement) {
+        }
+    };
+
+    constexpr auto bytes = core::detail::qualifiedRecordControlBytes<Owner>();
+
+    if (!bytes)
+        return std::unexpected(RecoveryDiagnostic{RecoveryError::UNSUPPORTED_PROFILE, "source-recovery-control"});
+
+    auto candidate = RecoveryConfiguration::prepareSource(profile, queues, options,
+                                                          client::EndpointSecurity::CREDENTIAL_FREE_PLAIN, work);
+
+    if (!candidate)
+        return std::unexpected(candidate.error());
+
+    auto retire = admitRecoveryOwner(*candidate, *bytes, work.recovery, profile.domains.input()->capacity);
+
+    if (!retire)
+        return std::unexpected(retire.error());
+
+    auto lease = BootstrapLease::acquire(bootstrap);
+
+    if (!lease)
+        return std::unexpected(recoveryTransportDiagnostic(lease.error()));
+
+    const auto &input = profile.domains.input();
+    auto admitted =
+        profile.permanentInputBytes > input->capacity || *bytes > input->capacity - profile.permanentInputBytes
+            ? std::expected<void, core::detail::RecordBlockError>(
+                  std::unexpected(core::detail::RecordBlockError::CAPACITY_EXCEEDED))
+            : input->tryReserve(*bytes);
+
+    if (!admitted) {
+        if (pressure)
+            *pressure = admitted.error();
+
+        return std::unexpected(RecoveryDiagnostic{RecoveryError::RESOURCE_LIMIT, "source-recovery-control"});
+    }
+
+    profile.permanentInputBytes += *bytes;
+    try {
+        auto alloc = core::detail::RecordBlockAllocator<Owner>{input, false, true};
+        auto owner =
+            std::allocate_shared<Owner>(alloc, std::move(profile), std::move(*lease), std::move(*candidate), *retire);
+
+        if (!owner->core.adopt({}, std::move(queues)))
+            std::terminate();
+
+        return TcpRecovery(std::move(owner));
+    } catch (const std::bad_alloc &) {
+        return std::unexpected(RecoveryDiagnostic{RecoveryError::ALLOCATION_FAILURE, "source-recovery-control"});
     }
 }
 

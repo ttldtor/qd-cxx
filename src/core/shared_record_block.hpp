@@ -93,6 +93,72 @@ class RecordByteReservation {
         return result;
     }
 
+    /** Borrow the pure domain identity only for the lifetime of this retained reservation. */
+    [[nodiscard]] const RecordByteState *stateIdentity() const noexcept {
+        return state_.get();
+    }
+
+    [[nodiscard]] bool belongsTo(const std::shared_ptr<RecordByteState> &state) const noexcept {
+        return state_ && state_ == state && !state_.owner_before(state) && !state.owner_before(state_);
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept {
+        return bytes_;
+    }
+
+    /** Grow this owner's prepaid region in place. Failed admission preserves the complete current region. */
+    [[nodiscard]] std::expected<void, RecordBlockError> tryGrowTo(std::size_t total) noexcept {
+        if (!state_ || total < bytes_)
+            return std::unexpected(RecordBlockError::INVALID_RANGE);
+
+        if (total > state_->capacity)
+            return std::unexpected(RecordBlockError::CAPACITY_EXCEEDED);
+
+        if (total == bytes_)
+            return {};
+
+        if (auto admitted = state_->tryReserve(total - bytes_); !admitted)
+            return admitted;
+
+        bytes_ = total;
+
+        return {};
+    }
+
+    /** Release only unused credit after the corresponding backing has been destroyed. */
+    [[nodiscard]] std::expected<void, RecordBlockError> trimTo(std::size_t total) noexcept {
+        if (total > bytes_)
+            return std::unexpected(RecordBlockError::INVALID_RANGE);
+
+        if (total != bytes_) {
+            state_->used.fetch_sub(bytes_ - total, std::memory_order_relaxed);
+            bytes_ = total;
+        }
+
+        return {};
+    }
+
+    /** Transfer already admitted bytes into an independent owner without changing the shared counter. */
+    [[nodiscard]] std::expected<RecordByteReservation, RecordBlockError> split(std::size_t bytes) noexcept {
+        if (bytes > bytes_)
+            return std::unexpected(RecordBlockError::INVALID_RANGE);
+
+        bytes_ -= bytes;
+
+        return adopt(state_, bytes);
+    }
+
+    /** Hand a prepaid control request to its actual allocator, which refunds on failure or final deallocation. */
+    [[nodiscard]] std::expected<std::shared_ptr<RecordByteState>, RecordBlockError>
+    transferToAllocator(std::size_t bytes) noexcept {
+        if (!state_ || bytes > bytes_)
+            return std::unexpected(RecordBlockError::INVALID_RANGE);
+
+        bytes_ -= bytes;
+
+        return state_;
+    }
+
     RecordByteReservation(const RecordByteReservation &) = delete;
     RecordByteReservation &operator=(const RecordByteReservation &) = delete;
 
@@ -372,6 +438,7 @@ struct BoundRecordBatch : SharedRecordPayload::Batch {
                      RecordBlockAccounting measured, std::size_t rows)
         : Batch(measured.backingAllocationBytes), backingReservation(std::move(reservation)),
           binding(std::move(snapshot)), accounting(measured), count(rows) {
+        storageKind = StorageKind::BOUND_RECORD;
         Batch::schema = &binding->schema;
         Batch::sourceGeneration = binding->source.generation;
         Batch::sourceOrigin = binding->source.origin;

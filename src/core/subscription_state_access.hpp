@@ -41,16 +41,39 @@ namespace detail {
 struct SubscriptionStateAccess {
     using PreparedReplace = SubscriptionState::Candidate; ///< Sole owning candidate; keep on the serialized thread.
 
+    /** Construct a desired index whose schema metadata, replacements and detached token controls share one byte domain.
+     * @param schema Immutable origin for validated record contexts.
+     * @param family Immutable selector family.
+     * @param policy Accepted selector domain.
+     * @param index Detached byte bank shared with the enclosing lane's remaining indexes.
+     * @param pressure Optional precise byte rejection on RESOURCE_LIMIT.
+     * @return Empty desired index or a typed error. Detached memberships keep only their own control charged.
+     */
+    [[nodiscard]] static std::expected<SubscriptionState, SubscriptionError>
+    createFunded(const LocalSchema &schema, SubscriptionFamily family, SubscriptionSelectorPolicy policy,
+                 const std::shared_ptr<RecordByteState> &index, RecordBlockError *pressure = nullptr);
+
+    /** Price the exact funded empty view on the qualified ABI, without acquiring any INDEX credit. */
+    [[nodiscard]] static std::expected<std::size_t, SubscriptionError>
+    emptyIndexBytes(const LocalSchema &schema) noexcept;
+
+    /** Read this owner's fixed, published and staged INDEX backing, excluding independently owned views. */
+    [[nodiscard]] static std::size_t ownedIndexBytes(const SubscriptionState &owner) noexcept;
+
     /** Stage a complete replacement without publishing entries, memberships or revisions.
      * @param owner Current desired-state owner, which may later move with its reservation.
      * @param requests Borrowed inputs, copied as needed before return.
      * @param work Remaining turn credits, including disposal work for either outcome.
+     * @param pressure Optional byte rejection for a funded index. Other failures leave the value untouched.
+     * @param intrinsicSiblingBytes Already retained backing of a sibling owner on the same INDEX that must
+     * survive this transaction. Exclude this owner's backing and independently releasable foreign occupancy.
      * @return One owning candidate, or typed rejection with the current state preserved. Mutations on the same
      * owner report INVALID_STATE while the candidate is outstanding. Reads remain available.
      */
     [[nodiscard]] static std::expected<PreparedReplace, SubscriptionError>
-    prepareReplace(SubscriptionState &owner, std::span<const SubscriptionRequest> requests, SubscriptionWork &work) {
-        return owner.prepare(SubscriptionState::Command::REPLACE, requests, {}, work);
+    prepareReplace(SubscriptionState &owner, std::span<const SubscriptionRequest> requests, SubscriptionWork &work,
+                   RecordBlockError *pressure = nullptr, std::size_t intrinsicSiblingBytes = 0) {
+        return owner.prepare(SubscriptionState::Command::REPLACE, requests, {}, work, pressure, intrinsicSiblingBytes);
     }
 
     /** Borrow staged entries for private collector planning until the next owner move or candidate consumption.
@@ -61,6 +84,14 @@ struct SubscriptionStateAccess {
      */
     [[nodiscard]] static std::span<const SubscriptionEntry> entries(const SubscriptionState &owner,
                                                                     const PreparedReplace &candidate) noexcept;
+
+    /** Find one exact physical key in published or prepared storage. Views follow the matching entries() lifetime.
+     * For a funded owner, callers may precharge bit_width(entryCount) key comparisons for a single search.
+     */
+    [[nodiscard]] static const SubscriptionEntry *find(const SubscriptionState &owner,
+                                                       const SubscriptionKey &key) noexcept;
+    [[nodiscard]] static const SubscriptionEntry *find(const SubscriptionState &owner, const PreparedReplace &candidate,
+                                                       const SubscriptionKey &key) noexcept;
 
     /** Inspect the revision that a valid replacement will publish.
      * @param owner The logical owner at the prepared revision.
@@ -86,6 +117,10 @@ struct SubscriptionStateAccess {
      */
     [[nodiscard]] static std::expected<SubscriptionChange, SubscriptionError>
     commitReplace(SubscriptionState &owner, PreparedReplace candidate) noexcept;
+
+    private:
+    static const SubscriptionEntry *findIn(const SubscriptionState &owner, std::span<const SubscriptionEntry> entries,
+                                           const SubscriptionKey &key) noexcept;
 };
 
 } // namespace detail

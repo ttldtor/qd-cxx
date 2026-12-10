@@ -4,11 +4,14 @@
 
 #include "qd/transport/tcp_runtime.hpp"
 
+#include "../protocol/source_session.hpp"
 #include "bootstrap_lease.hpp"
 #include "dns_resolver.hpp"
 #include "fixed_arena.hpp"
 #include "runtime_bootstrap.hpp"
 #include "runtime_session_slot.hpp"
+#include "source_raw_admission.hpp"
+#include "source_sdk_entry.hpp"
 
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
@@ -20,6 +23,7 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -100,6 +104,8 @@ class ByteEngine {
  * Fields and operations retain the caller-driven TCP contract. This owner is never moved after allocation.
  */
 struct RuntimeCore {
+    core::detail::RecordByteReservation adapterBacking; ///< Fixed native storage through final drain.
+    core::detail::RecordByteReservation dnsBacking;     ///< Active resolver channel until close.
     RuntimeBootstrap::State *bootstrap;                 ///< Borrowed explicit application owner.
     BootstrapLease bootstrapBorrow;                     ///< Independent borrow, released after all SDK state.
     std::thread::id owner = std::this_thread::get_id(); ///< Immutable serialized execution affinity.
@@ -127,7 +133,8 @@ struct RuntimeCore {
     TcpTerminal outcome;               ///< Reserved primary/cleanup/terminal metadata, independent of data saturation.
     ConnectionStatistics ioStatistics; ///< Owner-local actual I/O and source-lifetime totals.
     bool closeRequested = false;       ///< Immediate ordinary-admission cutoff.
-    bool pauseCancellation = false; ///< Only explicit plain pause may classify its later local read abort as expected.
+    bool pauseCancellation =
+        false; ///< Explicit plain-pause intent; applied owner close separately permits its own read cancellation.
     bool closeApplied = false;      ///< Owned descriptor retirement has been applied once.
     bool terminalPublished = false; ///< Completion is observable only after all handlers return.
     bool connecting = false;        ///< Native nonblocking connect awaits bounded readiness inspection.
@@ -157,10 +164,19 @@ struct RuntimeCore {
      * @param borrow Independent counted borrow, retained before fallible native members.
      * @param config Validated explicit settings.
      */
-    RuntimeCore(RuntimeBootstrap::State &process, BootstrapLease &&borrow, TcpOptions config);
+    RuntimeCore(RuntimeBootstrap::State &process, BootstrapLease &&borrow, TcpOptions config,
+                SourceSdkEntry entry = {});
 
     /** Release the bootstrap borrow after every owned descriptor/handler is retired. */
     ~RuntimeCore();
+    /** Refund native storage only after the enclosing allocation has been physically freed. */
+    static void operator delete(RuntimeCore *owner, std::destroying_delete_t) noexcept;
+
+    /** Release raw storage when native member construction fails. */
+    static void operator delete(void *raw) noexcept {
+        ::operator delete(raw);
+    }
+
     /** Retire owned native completions before taking a final detached statistics cut. */
     void retire() noexcept;
     /** Inspect actual counters on the serialized owner.
@@ -287,6 +303,18 @@ struct RuntimeCore {
     create(RuntimeBootstrap::State *bootstrap, core::LocalSchema &&schema, protocol::SubscriptionWriter &&composer,
            protocol::LiveLimits sessionLimits, TcpOptions options, protocol::LiveWork &work,
            std::unique_ptr<ByteEngine> engine = {});
+    /** Prepare a plain source using a pre-admitted shared bootstrap and endpoint input/output domains. */
+    [[nodiscard]] static std::expected<std::unique_ptr<RuntimeCore>, TcpDiagnostic>
+    createForSource(RuntimeBootstrap::State *bootstrap, protocol::detail::SourceSession &source,
+                    protocol::LiveLimits limits, TcpOptions options, protocol::LiveWork &work,
+                    core::detail::RecordBlockError *pressure = nullptr, SourceSdkEntry entry = {},
+                    std::unique_ptr<ByteEngine> engine = {});
+    [[nodiscard]] static std::expected<std::unique_ptr<RuntimeCore>, TcpDiagnostic>
+    createSession(RuntimeBootstrap::State *bootstrap, core::LocalSchema *schema, protocol::SubscriptionWriter *composer,
+                  protocol::LiveLimits limits, TcpOptions options, protocol::LiveWork &work,
+                  std::unique_ptr<ByteEngine> engine, protocol::detail::SourceSession *source,
+                  SourceSdkEntry entry = {});
+
     /** Prepare the same native spine with an explicit raw-state borrow and no QTP configuration.
      * @param bootstrap Stable process state retained by the enclosing outer lease.
      * @param raw Stable byte backing, retained beyond this core's destruction.
@@ -299,6 +327,29 @@ struct RuntimeCore {
     [[nodiscard]] static std::expected<std::unique_ptr<RuntimeCore>, TcpDiagnostic>
     createRaw(RuntimeBootstrap::State *bootstrap, RawByteState &raw, std::size_t externalBytes, TcpOptions options,
               protocol::LiveWork &work, std::unique_ptr<ByteEngine> engine = {});
+
+    private:
+    friend class RawByteOwner;
+
+    struct RawPreparation {
+        asio::ip::address address;
+        bool namedEndpoint;
+        std::size_t nativeBytes;
+        std::size_t resolverBytes;
+        std::size_t totalBytes;
+    };
+
+    /** Validate, size and debit the source's native preparation without materializing any native owner. */
+    static std::expected<RawPreparation, TcpDiagnostic> prepareRaw(RuntimeBootstrap::State *bootstrap,
+                                                                   std::size_t externalBytes, TcpOptions options,
+                                                                   protocol::LiveWork &work, bool funded,
+                                                                   core::detail::RecordBlockError *pressure = nullptr);
+    /** Construct from a validated plan, transferring each source loan to its actual owner. */
+    static std::expected<std::unique_ptr<RuntimeCore>, TcpDiagnostic>
+    createRawPrepared(RuntimeBootstrap::State *bootstrap, RawByteState &raw, const RawPreparation &plan,
+                      TcpOptions options, std::unique_ptr<ByteEngine> codec, SourceRawLoans *funding);
+
+    public:
     /** Inspect conservative DNS-only preparation credits without SDK/bootstrap access.
      * @param serverCount Explicit server cardinality in1..4.
      * @return Sufficient unchanged DNS preparation credits, or invalid configuration.

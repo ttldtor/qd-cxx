@@ -13,6 +13,13 @@ RawByteOwner::RawByteOwner(BootstrapLease &&bootstrap, RawByteLimits limits)
     : bootstrap_(std::move(bootstrap)), bytes_(limits) {
 }
 
+void RawByteOwner::operator delete(RawByteOwner *owner, std::destroying_delete_t) noexcept {
+    auto input = std::move(owner->inputBacking_);
+    auto output = std::move(owner->outputBacking_);
+    std::destroy_at(owner);
+    ::operator delete(owner);
+}
+
 RawByteOwner::~RawByteOwner() {
     if (owner_ != std::this_thread::get_id() || busy_) {
         std::terminate();
@@ -45,9 +52,50 @@ RawByteOwner::create(const BootstrapLease &bootstrap, TcpOptions options, RawByt
     return createImpl(nullptr, &bootstrap, options, limits, work, std::move(engine));
 }
 
+std::expected<void, TcpDiagnostic> RawByteOwner::preflightForSource(const BootstrapLease &bootstrap,
+                                                                    const SourceRawAdmission &source,
+                                                                    TcpOptions options, RawByteLimits limits,
+                                                                    protocol::LiveWork &work,
+                                                                    core::detail::RecordBlockError *pressure) {
+    if (!source.valid() || !limits.inputBytes || !limits.outputBytes)
+        return std::unexpected(TcpDiagnostic{TcpError::INVALID_CONFIGURATION, "raw-source-profile"});
+
+    if (auto shape = source.check({sizeof(RawByteOwner), limits.inputBytes}, limits.outputBytes, pressure); !shape)
+        return std::unexpected(shape.error());
+
+    constexpr auto MAXIMUM = std::numeric_limits<std::size_t>::max();
+    const auto input = sizeof(RawByteOwner) + limits.inputBytes;
+
+    if (limits.outputBytes > MAXIMUM - input)
+        return std::unexpected(TcpDiagnostic{TcpError::WORK_LIMIT, "raw-preparation-work"});
+
+    const auto priced =
+        RuntimeCore::prepareRaw(bootstrap.state(), input + limits.outputBytes, options, work, true, pressure);
+
+    if (!priced)
+        return std::unexpected(priced.error());
+
+    return source.check({input, priced->nativeBytes, priced->resolverBytes}, limits.outputBytes, pressure);
+}
+
+std::size_t RawByteOwner::fixedInputBytes() const noexcept {
+    return inputBacking_.size() + (core_ ? core_->adapterBacking.size() : 0);
+}
+
+std::expected<std::unique_ptr<RawByteOwner>, TcpDiagnostic>
+RawByteOwner::createForSource(const BootstrapLease &bootstrap, const SourceRawAdmission &source, TcpOptions options,
+                              RawByteLimits limits, protocol::LiveWork &work,
+                              core::detail::RecordBlockError *pressure) {
+    if (!source.valid())
+        return std::unexpected(TcpDiagnostic{TcpError::INVALID_CONFIGURATION, "raw-source-profile"});
+
+    return createImpl(nullptr, &bootstrap, options, limits, work, {}, &source, pressure);
+}
+
 std::expected<std::unique_ptr<RawByteOwner>, TcpDiagnostic>
 RawByteOwner::createImpl(RuntimeBootstrap *facade, const BootstrapLease *lease, TcpOptions options,
-                         RawByteLimits limits, protocol::LiveWork &work, std::unique_ptr<ByteEngine> engine) {
+                         RawByteLimits limits, protocol::LiveWork &work, std::unique_ptr<ByteEngine> engine,
+                         const SourceRawAdmission *source, core::detail::RecordBlockError *pressure) {
     if (work.operations == 0) {
         return std::unexpected(TcpDiagnostic{TcpError::WORK_LIMIT, "raw-create-attempt"});
     }
@@ -61,19 +109,20 @@ RawByteOwner::createImpl(RuntimeBootstrap *facade, const BootstrapLease *lease, 
     constexpr auto MAXIMUM = std::numeric_limits<std::size_t>::max();
     std::size_t ownBytes = sizeof(RawByteOwner);
 
-    if (limits.inputBytes > MAXIMUM - ownBytes) {
+    if (limits.inputBytes > MAXIMUM - ownBytes || limits.outputBytes > MAXIMUM - ownBytes - limits.inputBytes) {
+        if (source) {
+            if (auto shape = source->check({ownBytes, limits.inputBytes}, limits.outputBytes, pressure); !shape)
+                return std::unexpected(shape.error());
+
+            return std::unexpected(TcpDiagnostic{TcpError::WORK_LIMIT, "raw-preparation-work"});
+        }
+
         return std::unexpected(TcpDiagnostic{TcpError::RESOURCE_LIMIT, "raw-reservation"});
     }
 
-    ownBytes += limits.inputBytes;
+    ownBytes += limits.inputBytes + limits.outputBytes;
 
-    if (limits.outputBytes > MAXIMUM - ownBytes) {
-        return std::unexpected(TcpDiagnostic{TcpError::RESOURCE_LIMIT, "raw-reservation"});
-    }
-
-    ownBytes += limits.outputBytes;
-
-    if (ownBytes > options.limits.residentBytes) {
+    if (!source && ownBytes > options.limits.residentBytes) {
         return std::unexpected(TcpDiagnostic{TcpError::RESOURCE_LIMIT, "raw-reservation"});
     }
 
@@ -91,9 +140,32 @@ RawByteOwner::createImpl(RuntimeBootstrap *facade, const BootstrapLease *lease, 
     }
 
     try {
-        auto result = std::unique_ptr<RawByteOwner>(new RawByteOwner(std::move(*outer), limits));
-        auto core = RuntimeCore::createRaw(result->bootstrap_.state(), result->bytes_, ownBytes, options, work,
-                                           std::move(engine));
+        std::optional<RuntimeCore::RawPreparation> plan;
+        SourceRawLoans loans;
+
+        if (source) {
+            auto priced = RuntimeCore::prepareRaw(outer->state(), ownBytes, options, work, true, pressure);
+
+            if (!priced)
+                return std::unexpected(priced.error());
+
+            plan = *priced;
+            auto funded = source->acquire(ownBytes - limits.outputBytes, limits.outputBytes, plan->nativeBytes,
+                                          plan->resolverBytes, pressure);
+
+            if (!funded)
+                return std::unexpected(funded.error());
+
+            loans = std::move(*funded);
+        }
+
+        auto result = std::unique_ptr<RawByteOwner>(::new RawByteOwner(std::move(*outer), limits));
+        result->inputBacking_ = std::move(loans.ownerInput);
+        result->outputBacking_ = std::move(loans.ownerOutput);
+        auto core = plan ? RuntimeCore::createRawPrepared(result->bootstrap_.state(), result->bytes_, *plan, options,
+                                                          {}, &loans)
+                         : RuntimeCore::createRaw(result->bootstrap_.state(), result->bytes_, ownBytes, options, work,
+                                                  std::move(engine));
 
         if (!core) {
             return std::unexpected(core.error());

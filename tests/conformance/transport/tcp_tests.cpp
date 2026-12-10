@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: BSL-1.0
 // Internal CTest runner: uses only finite owned loopback peers and reviewed synthetic fixtures.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "../../../src/protocol/shared_record_access.hpp"
+#include "../../../src/protocol/source_session.hpp"
 #include "qd/transport/tcp_runtime.hpp"
 
+#include "../source_allocation_fault.hpp"
 #include "deadline.hpp"
 #include "dns_resolver.hpp"
 #include "runtime_bootstrap.hpp"
@@ -287,27 +290,57 @@ struct DnsPeer {
     explicit DnsPeer(DnsMode selected) : mode(selected) {
         try {
             constexpr std::size_t PAIR_ATTEMPTS = 64;
+            constexpr std::size_t REPORTED_CANDIDATES = 8;
+
+            struct RejectedBindings {
+                std::vector<NativeSocket> sockets;
+
+                ~RejectedBindings() {
+                    for (const auto socket : sockets)
+                        closeSocket(socket);
+                }
+            } rejected;
+
+            rejected.sockets.reserve(PAIR_ATTEMPTS);
+
+            std::array<std::uint16_t, REPORTED_CANDIDATES> firstCandidates{};
+            std::array<char, REPORTED_CANDIDATES> firstProtocols{};
+            firstProtocols.fill('-');
+            std::size_t reported = 0;
             int lastError = 0;
+            const char *lastStage = "none";
 
             for (std::size_t attempt = 0; attempt < PAIR_ATTEMPTS; ++attempt) {
                 tcp = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
                 udp = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
                 REQUIRE(tcp != NO_SOCKET);
                 REQUIRE(udp != NO_SOCKET);
+
                 sockaddr_in address{};
                 address.sin_family = AF_INET;
                 address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                const bool tcpFirst = attempt % 2 != 0;
+                const auto primary = tcpFirst ? tcp : udp;
+                const auto secondary = tcpFirst ? udp : tcp;
+                lastStage = tcpFirst ? "tcp-auto-bind" : "udp-auto-bind";
+                const bool primaryBound = bind(primary, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0;
 
-                // Reserve TCP first: a UDP ephemeral port need not be bindable in the separate TCP namespace.
-                if (bind(tcp, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0) {
+                if (primaryBound) {
 #ifdef _WIN32
                     int length = sizeof(address);
 #else
                     socklen_t length = sizeof(address);
 #endif
-                    REQUIRE(getsockname(tcp, reinterpret_cast<sockaddr *>(&address), &length) == 0);
+                    REQUIRE(getsockname(primary, reinterpret_cast<sockaddr *>(&address), &length) == 0);
 
-                    if (bind(udp, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0) {
+                    if (reported < REPORTED_CANDIDATES) {
+                        firstCandidates[reported] = ntohs(address.sin_port);
+                        firstProtocols[reported++] = tcpFirst ? 'T' : 'U';
+                    }
+
+                    lastStage = tcpFirst ? "udp-paired-bind" : "tcp-paired-bind";
+
+                    if (bind(secondary, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0) {
                         port = ntohs(address.sin_port);
                         break;
                     }
@@ -318,12 +351,27 @@ struct DnsPeer {
 #else
                 lastError = errno;
 #endif
+
+                if (primaryBound) {
+                    // Keep the rejected primary occupied so port0 must make progress in that protocol's namespace.
+                    rejected.sockets.push_back(primary);
+
+                    if (tcpFirst)
+                        tcp = NO_SOCKET;
+                    else
+                        udp = NO_SOCKET;
+                }
+
                 closeSocket(tcp);
                 closeSocket(udp);
                 tcp = udp = NO_SOCKET;
             }
 
-            INFO("dns-pair-bind-native=", lastError);
+            INFO("dns-pair-bind-native=", lastError, " stage=", lastStage, " first candidates=", firstProtocols[0], ':',
+                 firstCandidates[0], ' ', firstProtocols[1], ':', firstCandidates[1], ' ', firstProtocols[2], ':',
+                 firstCandidates[2], ' ', firstProtocols[3], ':', firstCandidates[3], ' ', firstProtocols[4], ':',
+                 firstCandidates[4], ' ', firstProtocols[5], ':', firstCandidates[5], ' ', firstProtocols[6], ':',
+                 firstCandidates[6], ' ', firstProtocols[7], ':', firstCandidates[7]);
             REQUIRE(port != 0);
             nonblocking(tcp);
             nonblocking(udp);
@@ -702,9 +750,9 @@ std::vector<std::byte> quoteScript() {
  * @param done Test-only observation predicate, called after each result.
  * @param events Optional finite event collection used by ownership tests.
  */
-template <class Predicate>
-void pump(t::TcpRuntime &run, Peer *peer, Predicate done, std::vector<p::LiveEvent> *events = nullptr,
-          DnsPeer *dnsPeer = nullptr) {
+template <class Run, class Predicate>
+void pump(Run &run, Peer *peer, Predicate done, std::vector<p::LiveEvent> *events = nullptr, DnsPeer *dnsPeer = nullptr,
+          p::LiveWork turnLimit = liveTurn()) {
     const auto deadline = Clock::now() + 5s;
 
     while (!done() && Clock::now() < deadline) {
@@ -722,7 +770,7 @@ void pump(t::TcpRuntime &run, Peer *peer, Predicate done, std::vector<p::LiveEve
         work.dnsPackets = (std::max)(work.dnsPackets, dns.dnsPackets);
         work.dnsBytes = (std::max)(work.dnsBytes, dns.dnsBytes);
         work.dnsUnits = (std::max)(work.dnsUnits, dns.dnsUnits);
-        auto protocolWork = liveTurn();
+        auto protocolWork = turnLimit;
 
         for (unsigned step = 0; step < 32 && !done(); ++step) {
             auto result = run.poll(work, protocolWork);
@@ -1091,15 +1139,7 @@ TEST_CASE("pending input cancellation drains every handler and each fresh run st
         CHECK_FALSE(run.terminal());
         retire(run);
         INFO("primary-stage=", run.terminal()->primary.stage, " native=", run.terminal()->primary.nativeCode);
-#ifdef _WIN32
-        // Owned close can complete a pending read with ambiguous ERROR_CONNECTION_ABORTED instead of 995.
-        const auto failure = run.terminal()->primary;
-        CHECK((failure.error == t::TcpError::NONE ||
-               (failure.error == t::TcpError::READ_FAILURE && failure.nativeCode == ERROR_CONNECTION_ABORTED &&
-                failure.stage == "socket-read")));
-#else
         CHECK(run.terminal()->primary.error == t::TcpError::NONE);
-#endif
         CHECK(run.terminal()->aborted);
         auto work = liveTurn();
         auto rejected = run.composeHeartbeat({}, work);
@@ -1819,11 +1859,11 @@ void completePauseProbe(td::RuntimeCore &core, bool reading, asio::error_code er
 }
 } // namespace
 
-TEST_CASE("actual plain pause orders owned cancellation after cutoff without erasing other evidence") {
+TEST_CASE("actual plain pause and close order owned cancellation after cutoff without erasing other evidence") {
     auto bootstrap = t::RuntimeBootstrap::create();
     REQUIRE(bootstrap);
 
-    for (unsigned scenario = 0; scenario != 8; ++scenario) {
+    for (unsigned scenario = 0; scenario != 12; ++scenario) {
         CAPTURE(scenario);
         auto lease = td::BootstrapLease::acquire(*bootstrap);
         REQUIRE(lease);
@@ -1866,9 +1906,14 @@ TEST_CASE("actual plain pause orders owned cancellation after cutoff without era
         } else if (scenario == 3) {
             REQUIRE(core.requestClose());
             CHECK_FALSE(core.pauseCancellation);
+            CHECK(core.closeApplied);
             completePauseProbe(core, true, cancelled);
+#ifdef _WIN32
+            CHECK(core.outcome.primary.error == t::TcpError::NONE);
+#else
             CHECK(core.outcome.primary.error == t::TcpError::READ_FAILURE);
             CHECK(core.outcome.primary.nativeCode == cancelled.value());
+#endif
         } else if (scenario == 4) {
             REQUIRE(core.requestPause());
             completePauseProbe(core, true, reset);
@@ -1884,7 +1929,7 @@ TEST_CASE("actual plain pause orders owned cancellation after cutoff without era
             // WSAECONNABORTED is distinct from the owned ERROR_CONNECTION_ABORTED system result.
             completePauseProbe(core, true, asio::error::connection_aborted);
             CHECK(core.outcome.primary.error == t::TcpError::READ_FAILURE);
-        } else {
+        } else if (scenario == 7) {
             std::optional<t::TcpDiagnostic> rejection;
             std::thread wrong([&] {
                 const auto result = core.requestPause();
@@ -1897,6 +1942,408 @@ TEST_CASE("actual plain pause orders owned cancellation after cutoff without era
             CHECK(rejection->error == t::TcpError::WRONG_THREAD);
             CHECK_FALSE(core.pauseCancellation);
             CHECK_FALSE(core.closeRequested);
+        } else if (scenario == 8) {
+            completePauseProbe(core, true, cancelled);
+            REQUIRE(core.requestClose());
+            CHECK(core.outcome.primary.error == t::TcpError::READ_FAILURE);
+            CHECK(core.outcome.primary.nativeCode == cancelled.value());
+        } else if (scenario == 9) {
+            REQUIRE(core.requestClose());
+            completePauseProbe(core, true, reset);
+            CHECK(core.outcome.primary.error == t::TcpError::READ_FAILURE);
+            CHECK(core.outcome.primary.nativeCode == reset.value());
+        } else if (scenario == 10) {
+            REQUIRE(core.requestClose());
+            completePauseProbe(core, false, cancelled);
+            CHECK(core.outcome.primary.error == t::TcpError::WRITE_FAILURE);
+            CHECK(core.outcome.primary.nativeCode == cancelled.value());
+        } else {
+            core.closeRequested = true;
+            CHECK_FALSE(core.closeApplied);
+            completePauseProbe(core, true, cancelled);
+            CHECK(core.outcome.primary.error == t::TcpError::READ_FAILURE);
+            CHECK(core.outcome.primary.nativeCode == cancelled.value());
         }
     }
+}
+
+TEST_CASE("funded native TCP delivers one large fragmented Quote frame and drains without source ownership") {
+    auto bootstrap = t::RuntimeBootstrap::create();
+    REQUIRE(bootstrap);
+    auto witness = td::BootstrapLease::acquire(*bootstrap);
+    REQUIRE(witness);
+    Peer peer;
+    const auto capture = quoteScript();
+    p::FrameReader parser(liveLimits().frame);
+    std::size_t offset = 0;
+    constexpr std::size_t largeBodyThreshold = 65536;
+    std::size_t expectedRows = 0;
+
+    while (offset < capture.size()) {
+        auto result = parser.feed(std::span(capture).subspan(offset));
+        REQUIRE(result.frame);
+
+        if (result.frame->type == 15) {
+            std::vector<std::byte> body;
+            number(body, 15);
+            REQUIRE_FALSE(result.frame->payload.empty());
+            expectedRows = largeBodyThreshold / result.frame->payload.size() + 1;
+
+            for (std::size_t i = 0; i != expectedRows; ++i)
+                body.insert(body.end(), result.frame->payload.begin(), result.frame->payload.end());
+
+            REQUIRE(body.size() > largeBodyThreshold);
+            number(peer.script, static_cast<std::int64_t>(body.size()));
+            peer.script.insert(peer.script.end(), body.begin(), body.end());
+        } else {
+            auto original = std::span(capture).subspan(offset, result.accepted);
+            peer.script.insert(peer.script.end(), original.begin(), original.end());
+        }
+
+        offset += result.accepted;
+    }
+
+    peer.chunk = 1024;
+    peer.endInput = true;
+
+    auto cfg = configuration();
+    auto origin = std::make_shared<const c::LocalSchema>(std::move(cfg.schema));
+    auto limits = liveLimits();
+    limits.frame = {2 * largeBodyThreshold, 2 * largeBodyThreshold + 9};
+    REQUIRE(limits.data.emittedRecords < expectedRows);
+    const auto fee = *c::detail::qualifiedRecordControlBytes<c::detail::RecordByteState>();
+    auto domains = c::detail::SourceByteDomains::create(192 * 1024 * 1024, 1024 * 1024);
+    REQUIRE(domains);
+    using Credit = c::detail::RecordByteReservation;
+    using Pressure = c::detail::RecordBlockError;
+    auto prepareWriter = [&](const c::detail::SourceByteDomains &banks) {
+        auto copy = c::detail::copyFundedSchema(origin, limits.context.schema, banks.output(), fee);
+        REQUIRE(copy);
+        p::detail::SourceWriterInputs inputs{
+            {origin}, std::move(copy->backing), Credit(banks.output(), 0), std::move(copy->schema), {}, banks.output()};
+        p::SubscriptionWriterWork writerWork{100000, 1000000, 1000000, 1000000};
+
+        return p::detail::SourceWriter::create(inputs, {limits.context.schema, 0, 0, 0, 0},
+                                               {8192, 8201, 512, 1024, {8192, 1024}, 65536, 65536, 128}, writerWork,
+                                               c::SubscriptionSelectorPolicy::EXACT_ONLY);
+    };
+
+    struct EntryProbe {
+        std::size_t calls{};
+        bool allow = true;
+        const c::detail::SourceByteDomains *banks{};
+        std::size_t inputAtEntry{};
+        std::size_t outputAtEntry{};
+
+        td::SourceSdkEntry gate() noexcept {
+            return {this, [](void *context) noexcept {
+                        auto &probe = *static_cast<EntryProbe *>(context);
+                        ++probe.calls;
+
+                        if (probe.banks) {
+                            probe.inputAtEntry = probe.banks->input()->used.load();
+                            probe.outputAtEntry = probe.banks->output()->used.load();
+                        }
+
+                        return probe.allow;
+                    }};
+        }
+    };
+
+    auto preparation = liveTurn();
+    auto native = options(peer.port);
+    native.limits.inputBytes = 4096;
+    using Prepared = std::expected<std::unique_ptr<td::RuntimeCore>, t::TcpDiagnostic>;
+    Prepared core = std::unexpected(t::TcpDiagnostic{});
+    const auto inputBaseline = domains->input()->used.load();
+    const auto outputBaseline = domains->output()->used.load();
+    std::size_t creationOrdinals = 0;
+    std::size_t beforeEntry = 0;
+    std::size_t afterEntry = 0;
+
+    for (; creationOrdinals < 512 && !core; ++creationOrdinals) {
+        preparation = liveTurn();
+        EntryProbe probe;
+        auto pressure = Pressure::WRONG_CONTEXT;
+        {
+            auto writer = prepareWriter(*domains);
+            REQUIRE(writer);
+            p::detail::SourceSession funded{*domains, *writer, 128 * 1024 * 1024, 8192, fee};
+            source_allocation_test::Fault inject(creationOrdinals);
+            core = td::RuntimeCore::createForSource(witness->state(), funded, limits, native, preparation, &pressure,
+                                                    probe.gate());
+        }
+        CHECK(pressure == Pressure::WRONG_CONTEXT);
+        REQUIRE(probe.calls <= 1);
+
+        if (core)
+            CHECK(probe.calls == 1);
+        else if (probe.calls)
+            ++afterEntry;
+        else
+            ++beforeEntry;
+
+        if (!core) {
+            CHECK(core.error().error == t::TcpError::ALLOCATION_FAILURE);
+            CHECK(domains->input()->used == inputBaseline);
+            CHECK(domains->output()->used == outputBaseline);
+        }
+    }
+
+    REQUIRE(core);
+    REQUIRE(beforeEntry > 0);
+    REQUIRE(afterEntry > 0);
+    MESSAGE("native TCP allocation failures before SDK=", beforeEntry, " after SDK=", afterEntry);
+    const auto inputPeak = domains->input()->peak.load();
+    const auto outputPeak = domains->output()->peak.load();
+    MESSAGE("native source startup INPUT=", inputPeak, " OUTPUT=", outputPeak);
+    auto boundary = [&](bool output, bool occupy, std::size_t missing) {
+        auto banks = c::detail::SourceByteDomains::create(inputPeak - (output ? 0 : missing),
+                                                          outputPeak - (output ? missing : 0));
+        REQUIRE(banks);
+        auto candidate = prepareWriter(*banks);
+        REQUIRE(candidate);
+        p::detail::SourceSession epoch{*banks, *candidate, 128 * 1024 * 1024, 8192, fee};
+        auto budget = liveTurn();
+        Credit held(output ? banks->output() : banks->input(), occupy ? 1 : 0);
+        auto pressure = Pressure::WRONG_CONTEXT;
+        EntryProbe probe;
+        auto result =
+            td::RuntimeCore::createForSource(witness->state(), epoch, limits, native, budget, &pressure, probe.gate());
+
+        if (occupy || missing) {
+            REQUIRE_FALSE(result);
+            CHECK(probe.calls == 0);
+            CHECK(result.error().error == t::TcpError::RESOURCE_LIMIT);
+            CHECK(pressure == (occupy ? Pressure::WOULD_BLOCK : Pressure::CAPACITY_EXCEEDED));
+
+            if (output)
+                CHECK(result.error().stage == "source-output");
+        }
+
+        if (occupy) {
+            held = {};
+            budget = liveTurn();
+            pressure = Pressure::WRONG_CONTEXT;
+            result = td::RuntimeCore::createForSource(witness->state(), epoch, limits, native, budget, &pressure,
+                                                      probe.gate());
+        }
+
+        if (!missing) {
+            REQUIRE(result);
+            CHECK(probe.calls == 1);
+            CHECK(pressure == Pressure::WRONG_CONTEXT);
+        }
+    };
+
+    for (const bool output : {false, true}) {
+        for (const std::size_t missing : {1U, 0U}) {
+            auto banks = c::detail::SourceByteDomains::create(inputPeak - (output ? 0 : missing),
+                                                              outputPeak - (output ? missing : 0));
+            REQUIRE(banks);
+            auto candidate = prepareWriter(*banks);
+            REQUIRE(candidate);
+            p::detail::SourceSession epoch{*banks, *candidate, 128 * 1024 * 1024, 8192, fee};
+            const auto opposite = output ? banks->input() : banks->output();
+            Credit foreign(opposite, opposite->capacity - opposite->used);
+            auto budget = liveTurn();
+            auto pressure = Pressure::WRONG_CONTEXT;
+            EntryProbe probe;
+            bool noAllocation = false;
+            auto denied = [&] {
+                source_allocation_test::Fault fault(0);
+                auto value = td::RuntimeCore::createForSource(witness->state(), epoch, limits, native, budget,
+                                                              &pressure, probe.gate());
+                noAllocation = source_allocation_test::remaining.has_value();
+
+                return value;
+            }();
+            REQUIRE_FALSE(denied);
+            CHECK(noAllocation);
+            CHECK(denied.error().error == t::TcpError::RESOURCE_LIMIT);
+            CHECK(pressure == (missing ? Pressure::CAPACITY_EXCEEDED : Pressure::WOULD_BLOCK));
+            CHECK(probe.calls == 0);
+
+            if (!missing) {
+                foreign = {};
+                pressure = Pressure::WRONG_CONTEXT;
+                budget = liveTurn();
+                auto retry = td::RuntimeCore::createForSource(witness->state(), epoch, limits, native, budget,
+                                                              &pressure, probe.gate());
+                REQUIRE(retry);
+                CHECK(pressure == Pressure::WRONG_CONTEXT);
+                CHECK(probe.calls == 1);
+            }
+        }
+    }
+
+    {
+        auto banks = c::detail::SourceByteDomains::create(inputPeak, outputPeak);
+        REQUIRE(banks);
+        auto candidate = prepareWriter(*banks);
+        REQUIRE(candidate);
+        p::detail::SourceSession epoch{*banks, *candidate, 128 * 1024 * 1024, 8192, fee};
+        auto budget = liveTurn();
+        auto pressure = Pressure::WRONG_CONTEXT;
+        EntryProbe probe{0, false, &*banks};
+        auto noWork = p::LiveWork{};
+        auto denied =
+            td::RuntimeCore::createForSource(witness->state(), epoch, limits, native, noWork, &pressure, probe.gate());
+        REQUIRE_FALSE(denied);
+        CHECK(probe.calls == 0);
+        CHECK(pressure == Pressure::WRONG_CONTEXT);
+        denied =
+            td::RuntimeCore::createForSource(witness->state(), epoch, limits, native, budget, &pressure, probe.gate());
+        REQUIRE_FALSE(denied);
+        CHECK(probe.calls == 1);
+        CHECK(denied.error().error == t::TcpError::WORK_LIMIT);
+        CHECK(denied.error().stage == "source-entry-deferred");
+        CHECK(probe.inputAtEntry >
+              fee + native.limits.inputBytes + native.limits.contextBytes + native.limits.handlerBytes);
+        CHECK(probe.outputAtEntry == outputPeak);
+        CHECK(pressure == Pressure::WRONG_CONTEXT);
+        CHECK(banks->input()->used == fee);
+        CHECK(banks->output()->used == fee);
+    }
+    {
+        auto banks = c::detail::SourceByteDomains::create(inputPeak, outputPeak);
+        REQUIRE(banks);
+        auto candidate = prepareWriter(*banks);
+        REQUIRE(candidate);
+        p::detail::SourceSession epoch{*banks, *candidate, 128 * 1024 * 1024, 8192, fee};
+        auto budget = liveTurn();
+        auto pressure = Pressure::WRONG_CONTEXT;
+        auto undersizedArena = native;
+        undersizedArena.limits.contextBytes = 1;
+        EntryProbe probe;
+        auto denied = td::RuntimeCore::createForSource(witness->state(), epoch, limits, undersizedArena, budget,
+                                                       &pressure, probe.gate());
+        REQUIRE_FALSE(denied);
+        CHECK(probe.calls == 1);
+        CHECK(denied.error().error == t::TcpError::ALLOCATION_FAILURE);
+        CHECK(pressure == Pressure::WRONG_CONTEXT);
+        CHECK(banks->input()->used == fee);
+        CHECK(banks->output()->used == fee);
+    }
+    {
+        const auto allowance = td::DnsResolver::ENVELOPE_BYTES;
+        auto banks = c::detail::SourceByteDomains::create(inputPeak + allowance, outputPeak);
+        REQUIRE(banks);
+        DnsPeer dns(DnsMode::ADDRESS);
+        auto named = native;
+        named.endpoint = "feed.invalid";
+        named.dnsServers = std::span(&dns.server, 1);
+        named.dnsPort = dns.port;
+        auto candidate = prepareWriter(*banks);
+        REQUIRE(candidate);
+        p::detail::SourceSession epoch{*banks, *candidate, 128 * 1024 * 1024, 8192, fee};
+        auto budget = liveTurn();
+        const auto dnsWork = t::TcpRuntime::dnsPreparationWorkRequirement(named.dnsServers.size());
+        REQUIRE(dnsWork);
+        budget.bytes += dnsWork->bytes;
+        budget.visits += dnsWork->visits;
+        const auto fullWork = budget;
+        auto pressure = Pressure::WRONG_CONTEXT;
+        EntryProbe probe{0, true, &*banks};
+        Credit foreign(banks->input(), 1);
+        auto first =
+            td::RuntimeCore::createForSource(witness->state(), epoch, limits, named, budget, &pressure, probe.gate());
+        REQUIRE_FALSE(first);
+        CHECK(pressure == Pressure::WOULD_BLOCK);
+        CHECK(probe.calls == 0);
+        foreign = {};
+        pressure = Pressure::WRONG_CONTEXT;
+        budget = fullWork;
+        auto retry =
+            td::RuntimeCore::createForSource(witness->state(), epoch, limits, named, budget, &pressure, probe.gate());
+        REQUIRE(retry);
+        CHECK(probe.calls == 1);
+        CHECK(probe.inputAtEntry >= allowance + fee);
+        CHECK(probe.outputAtEntry == outputPeak);
+        CHECK(pressure == Pressure::WRONG_CONTEXT);
+        CHECK((*retry)->resources().dnsEnvelopeBytes == allowance);
+        retry->reset();
+        CHECK(banks->input()->used == fee);
+        CHECK(banks->output()->used == fee);
+    }
+
+    for (const bool named : {false, true}) {
+        auto candidate = prepareWriter(*domains);
+        REQUIRE(candidate);
+        p::detail::SourceSession epoch{*domains, *candidate, 128 * 1024 * 1024, 8192, fee};
+        auto oversized = native;
+        oversized.limits.contextBytes = std::numeric_limits<std::size_t>::max();
+        const t::DnsServer server{{127, 0, 0, 1}};
+
+        if (named) {
+            oversized.endpoint = "feed.invalid";
+            oversized.dnsServers = std::span(&server, 1);
+            oversized.dnsPort = 53;
+            oversized.limits.contextBytes -=
+                sizeof(td::RuntimeCore) + native.limits.inputBytes + native.limits.handlerBytes;
+        }
+
+        auto budget = liveTurn();
+        auto pressure = Pressure::WRONG_CONTEXT;
+        EntryProbe probe;
+        bool noAllocation = false;
+        auto denied = [&] {
+            source_allocation_test::Fault fault(0);
+            auto result = td::RuntimeCore::createForSource(witness->state(), epoch, limits, oversized, budget,
+                                                           &pressure, probe.gate());
+            noAllocation = source_allocation_test::remaining.has_value();
+
+            return result;
+        }();
+        REQUIRE_FALSE(denied);
+        CHECK(denied.error().error == t::TcpError::RESOURCE_LIMIT);
+        CHECK(pressure == Pressure::CAPACITY_EXCEEDED);
+        CHECK(probe.calls == 0);
+        CHECK(noAllocation);
+    }
+
+    boundary(false, false, 0);
+
+    for (bool output : {false, true}) {
+        boundary(output, false, 1);
+        boundary(output, true, 0);
+    }
+
+    REQUIRE((*core)->start());
+    std::vector<p::LiveEvent> events;
+    auto progress = liveTurn();
+    progress.textUnits = 20000000;
+    pump(
+        **core, &peer,
+        [&] {
+            return (*core)->terminal().has_value();
+        },
+        &events, nullptr, progress);
+    const auto diagnostic = (*core)->session->diagnostic();
+    INFO("rows=", expectedRows, " bytes=", peer.script.size(), " stage=", diagnostic.stage,
+         " error=", static_cast<int>(diagnostic.error), " consumed=", diagnostic.consumed,
+         " detail=", diagnostic.detail);
+    REQUIRE((*core)->terminal()->primary.error == t::TcpError::NONE);
+    const auto stats = (*core)->ioStatistics;
+    CHECK(stats.readBytes.value == peer.script.size());
+    bool sawLarge = false;
+
+    for (auto &event : events) {
+        if (event.kind() == p::LiveEventKind::DATA) {
+            REQUIRE(event.records().size() == expectedRows);
+            CHECK(p::detail::SharedRecordAccess::physicalState(event) == domains->input());
+            sawLarge = true;
+        }
+    }
+
+    REQUIRE(sawLarge);
+    core->reset();
+    MESSAGE("source INPUT peak=", domains->input()->peak.load(),
+            " retained after runtime=", domains->input()->used.load(), " rows=", expectedRows,
+            " core field descriptor bytes=", expectedRows * 8 * sizeof(c::FieldValueView),
+            " live field descriptor bytes=", expectedRows * 8 * sizeof(p::LiveFieldValueView),
+            " live row descriptor bytes=", expectedRows * sizeof(p::LiveRecordView));
+    CHECK(domains->input()->used > fee);
+    events.clear();
+    CHECK(domains->input()->used == fee);
 }

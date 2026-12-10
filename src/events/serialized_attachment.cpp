@@ -1,6 +1,7 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/serialized_attachment.hpp"
+#include "owned_event_fields.hpp"
 
 #include <atomic>
 #include <limits>
@@ -120,9 +121,7 @@ SerializedAttachment::create(core::SerialFieldType kind, std::optional<std::span
         SerializedAttachment result;
         result.kind_ = kind;
 
-        if (bytes) {
-            result.bytes_.emplace(bytes->begin(), bytes->end());
-        }
+        result.bytes_ = detail::owned_fields::ownBytes(bytes);
 
         return result;
     } catch (const std::bad_alloc &) {

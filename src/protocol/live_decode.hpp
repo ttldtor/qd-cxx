@@ -229,7 +229,8 @@ struct PmrStreamDataResult : StreamDataResult {
  * @return Complete prefix and ordinary diagnostics; custom resource exceptions propagate.
  */
 [[nodiscard]] PmrDescriptionResult parsePmrDescriptions(std::span<const std::byte> payload, DescriptionLimits limits,
-                                                        std::pmr::memory_resource &resource);
+                                                        std::pmr::memory_resource &resource,
+                                                        class SessionBudget *budget = nullptr);
 /** Bind through the ordinary shared exact-type planning algorithm using explicit allocation.
  * @param description Complete borrowed description.
  * @param schema Immutable local schema.
@@ -254,5 +255,16 @@ bindPmrRecord(const PmrWireRecordDescription &description, const core::LocalSche
                                                       const PmrStreamDataContext &context, StreamDataLimits limits,
                                                       DataEventPolicy policy, std::pmr::memory_resource &resource,
                                                       bool growRecords);
+
+/** Resolve indexed time and virtual prefixes for an ordinary binary DATA binding. */
+std::expected<PmrStreamRecordPlan, BindingError> preparePmrPlan(const PmrWireRecordDescription &description,
+                                                                const core::LocalSchema &schema, BindingLimits limits,
+                                                                FieldTimePolicy policy,
+                                                                std::pmr::memory_resource &resource);
+
+/** Decode a fixed-schema tape binding directly into the supplied event arena. */
+[[nodiscard]] PmrStreamDataResult decodePmrStreamData(std::span<const std::byte> payload,
+                                                      const StreamDataContext &context, StreamDataLimits limits,
+                                                      DataEventPolicy policy, std::pmr::memory_resource &resource);
 
 } // namespace org::ttldtor::qdcxx::protocol::detail

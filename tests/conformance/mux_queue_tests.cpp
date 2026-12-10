@@ -1,16 +1,23 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
+#include "mux_native_family_fixture.hpp"
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #ifdef ORG_TTLDTOR_QDCXX_MUX_QUEUE_HAS_FEED
+#    include "../../src/api/callback_execution.hpp"
+#    include "../../src/api/feed_internal.hpp"
 #    include "../../src/api/publisher_delivery.hpp"
+#    include "../../src/api/subscription_observer.hpp"
 #endif
 #include "../../src/core/delivery_statistics.hpp"
 #include "../../src/core/shared_record_block.hpp"
 #include "../../src/events/derived_order_sources.hpp"
+#include "../../src/mux/publisher_stream_batch.hpp"
 #include "../../src/mux/queue_replace.hpp"
 #include "../../src/mux/queue_schedule.hpp"
 #include "../../src/protocol/local_event_owner.hpp"
 #include "../../src/protocol/shared_record_access.hpp"
+#include "../../src/protocol/stripe_event_access.hpp"
+#include "mux_retained_escrow_fixture.hpp"
 #include "qd/encoding/compact.hpp"
 #include "qd/encoding/utf_char.hpp"
 #include "qd/encoding/utf_string.hpp"
@@ -35,6 +42,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -379,17 +387,18 @@ struct Fixture {
 /** Create an actual complete graph.
  * @param family Immutable contract.
  * @param bounds Aggregate queue maxima.
+ * @param sourceBounds Independent STREAM collector storage and resource policy.
  * @return Real source/actual collector/queue composition.
  */
-Fixture fixture(c::SubscriptionFamily family, m::QueueLimits bounds = queueLimits()) {
+Fixture fixture(c::SubscriptionFamily family, m::QueueLimits bounds = queueLimits(),
+                s::StreamLimits sourceBounds = {8, 256, 4 * 1024 * 1024, 8 * 1024 * 1024}) {
     auto local = schema();
     auto live = session(local);
     auto work = turn();
     std::expected<m::MuxQueue, m::QueueFailure> q = std::unexpected(m::QueueFailure{m::QueueError::INVALID_STATE, {}});
 
     if (family == c::SubscriptionFamily::STREAM)
-        q = m::MuxQueue::createStream(local, muxLimits(), desiredLimits(), {8, 256, 4 * 1024 * 1024, 8 * 1024 * 1024},
-                                      bounds, work);
+        q = m::MuxQueue::createStream(local, muxLimits(), desiredLimits(), sourceBounds, bounds, work);
     else if (family == c::SubscriptionFamily::TICKER)
         q = m::MuxQueue::createTicker(local, muxLimits(),
                                       {4, 32, 64, 4 * 1024 * 1024, 16 * 1024 * 1024, desiredLimits()}, {false, 100},
@@ -411,7 +420,8 @@ Fixture fixture(c::SubscriptionFamily family, m::QueueLimits bounds = queueLimit
  * @param limits Per-client maxima.
  * @return Public producer-safe handle.
  */
-m::MuxHandle open(Fixture &f, const std::shared_ptr<Recorder> &consumer, m::ClientLimits limits = clientLimits()) {
+m::MuxHandle open(Fixture &f, const std::shared_ptr<m::MuxConsumer> &consumer,
+                  m::ClientLimits limits = clientLimits()) {
     auto work = turn();
     auto result = f.queue.open(limits, consumer, work);
     REQUIRE(result);
@@ -504,7 +514,7 @@ void send(Fixture &f, std::initializer_list<Input> records, bool deferCallbacks 
 
 /** Build a real private flat source batch with the fixture's three compact fields. */
 p::LiveEvent flatEvent(const c::LocalSchema &schema, p::detail::LocalEventOwner &source, std::int64_t value = 10,
-                       bool separateBatches = false) {
+                       bool separateBatches = false, std::int64_t increment = 0) {
     const std::array fields{c::FieldValueView{c::SerialFieldType::COMPACT_INT, 0, {}, {}},
                             c::FieldValueView{c::SerialFieldType::COMPACT_INT, 1, {}, {}},
                             c::FieldValueView{c::SerialFieldType::COMPACT_INT, value, {}, {}}};
@@ -514,7 +524,9 @@ p::LiveEvent flatEvent(const c::LocalSchema &schema, p::detail::LocalEventOwner 
         std::span<const c::FieldValueView> fields;
     };
 
-    const std::array input{Row{u"ALPHA", fields}, Row{u"ALPHA", fields}};
+    auto secondFields = fields;
+    secondFields[2].raw += increment;
+    const std::array input{Row{u"ALPHA", fields}, Row{u"ALPHA", secondFields}};
     const auto batch = c::detail::SharedRecordPayload::copyBatch(std::span<const Row>(input));
     auto liveWork = liveTurn();
     std::array<p::detail::LocalStreamRow, 2> rows;
@@ -649,14 +661,27 @@ TEST_CASE("grouped replacement leaves all queue revisions and mappings intact on
 TEST_CASE("publisher delivery revokes held and unstarted TICKER and STREAM frames deterministically") {
     namespace a = org::ttldtor::qdcxx::api;
 
-    const std::pair<c::SubscriptionFamily, bool> paths[]{{c::SubscriptionFamily::TICKER, false},
-                                                         {c::SubscriptionFamily::STREAM, false},
-                                                         {c::SubscriptionFamily::STREAM, true}};
+    const std::tuple<c::SubscriptionFamily, bool, bool> paths[]{{c::SubscriptionFamily::TICKER, false, false},
+                                                                {c::SubscriptionFamily::STREAM, false, false},
+                                                                {c::SubscriptionFamily::STREAM, true, false},
+                                                                {c::SubscriptionFamily::STREAM, false, true}};
 
-    for (const auto &[family, ranges] : paths) {
-        SUBCASE(family == c::SubscriptionFamily::TICKER ? "TICKER" : ranges ? "STREAM ranges" : "STREAM rows") {
+    for (const auto &[family, ranges, paidMask] : paths) {
+        SUBCASE(family == c::SubscriptionFamily::TICKER ? "TICKER"
+                : paidMask                              ? "STREAM paid mask"
+                : ranges                                ? "STREAM ranges"
+                                                        : "STREAM rows") {
             auto f = fixture(family);
+            constexpr auto PAID_ROWS = a::detail::MAX_STREAM_WINDOW_ROWS + 1;
+            c::detail::RecordByteBudget physical(a::detail::Delivery::allocationBytes(PAID_ROWS));
             auto delivery = std::make_shared<a::detail::Delivery>();
+
+            if (paidMask) {
+                auto allocated = a::detail::Delivery::create(PAID_ROWS, physical.state());
+                REQUIRE(allocated);
+                delivery = std::move(*allocated);
+            }
+
             auto work = turn();
             auto limits = clientLimits();
             limits.compactRecordArena = family == c::SubscriptionFamily::STREAM;
@@ -760,6 +785,7 @@ TEST_CASE("publisher delivery revokes held and unstarted TICKER and STREAM frame
             bool prefixWritten = false;
             bool partialWritten = false;
             bool preservePrefix = false;
+            bool broaderPolicy = false;
             SUBCASE("held tail after a fully written allowed prefix") {
                 prefixWritten = true;
             }
@@ -771,6 +797,9 @@ TEST_CASE("publisher delivery revokes held and unstarted TICKER and STREAM frame
             SUBCASE("composed byte-bounded STREAM frame has not started writing") {
                 if (family == c::SubscriptionFamily::STREAM)
                     streamBytes = a::PublisherStreamByteLimits{};
+            }
+            SUBCASE("restrictive then broader nonnull policy preserves committed revocations") {
+                broaderPolicy = true;
             }
             SUBCASE("partially written revoked frame requires retirement") {
                 partialWritten = true;
@@ -818,7 +847,8 @@ TEST_CASE("publisher delivery revokes held and unstarted TICKER and STREAM frame
                 REQUIRE(outputCount == (preservePrefix ? 1 : 3));
             }
 
-            a::detail::DeliveryMask revoked;
+            auto &revoked = delivery->candidateRevocations;
+            revoked.reset();
             a::detail::collectDeliveryRevocations(*delivery, replacementPolicy, f.schema, revoked);
             REQUIRE(revoked.count() == 1);
             REQUIRE(revoked[1]);
@@ -841,6 +871,42 @@ TEST_CASE("publisher delivery revokes held and unstarted TICKER and STREAM frame
             REQUIRE(m::detail::QueueReplaceAccess::replace(std::span(&replacement, 1), 2, 1));
             a::detail::applyDeliveryRevocation(*delivery, handle, output, outputFamily, revoked);
             CHECK(delivery->suppressed[1]);
+
+            if (broaderPolicy) {
+                REQUIRE_FALSE(pending);         // The first replacement discarded the affected unstarted frame.
+                REQUIRE(delivery->cursor == 0); // Its allowed prefix and revoked tail are still held together.
+                const std::optional<a::FeedFilter> broader =
+                    a::FeedFilter::Builder(*registry)
+                        .withCategory(u"permitted", u":Oracle#ONE&(ALPHA,BETA,GAMMA)")
+                        .build();
+                revoked.reset(); // Only candidate preparation clears revocations, as in the policy worker.
+                a::detail::collectDeliveryRevocations(*delivery, broader, f.schema, revoked);
+                CHECK_FALSE(revoked.any());
+
+                constexpr unsigned MAX_REPLACEMENT_TURNS = 100;
+                std::expected<void, m::QueueFailure> replaced =
+                    std::unexpected(m::QueueFailure{m::QueueError::BUSY, {}});
+
+                for (unsigned attempt = 0; attempt < MAX_REPLACEMENT_TURNS && !replaced; ++attempt) {
+                    work = turn();
+                    const m::detail::QueueReplacement widened{&f.queue, &handle, requests, &work};
+                    replaced = m::detail::QueueReplaceAccess::replace(std::span(&widened, 1), 3, 2);
+
+                    if (!replaced) {
+                        REQUIRE(replaced.error().error == m::QueueError::BUSY);
+                        work = turn();
+                        REQUIRE(f.queue.progressWithoutCallbacks(work));
+                    }
+                }
+
+                REQUIRE(replaced);
+                a::detail::applyDeliveryRevocation(*delivery, handle, output, outputFamily, revoked);
+                CHECK(delivery->suppressed[1]);
+                // The ordinary output path accumulates current-policy revocations into this committed mask.
+                a::detail::collectDeliveryRevocations(*delivery, broader, f.schema, delivery->suppressed);
+                CHECK(delivery->suppressed[1]);
+                CHECK(delivery->suppressed.count() == 1);
+            }
 
             if (preservePrefix) {
                 REQUIRE(pending);
@@ -1286,6 +1352,13 @@ TEST_CASE("typed receive ranges share with eligible clients and copy for smaller
 }
 
 TEST_CASE("two eligible receive clients retain exact text and opaque aliases after source destruction") {
+    bool byteProfile = false;
+    SUBCASE("legacy count route") {
+    }
+    SUBCASE("byte route independent client cursors") {
+        byteProfile = true;
+    }
+
     struct PayloadConsumer : m::MuxConsumer {
         std::vector<m::OwnedMuxBatch> retained;
 
@@ -1353,12 +1426,29 @@ TEST_CASE("two eligible receive clients retain exact text and opaque aliases aft
         textAddress = original->fields()[1].units->data();
         byteAddress = original->fields()[2].bytes->data();
         auto work = turn();
-        auto queue = m::MuxQueue::createStream(*local, muxLimits(), desiredLimits(),
-                                               {8, 256, 4 * 1024 * 1024, 8 * 1024 * 1024}, queueLimits(), work);
+        auto queueBounds = queueLimits();
+        auto sourceBounds = s::StreamLimits{8, 256, 4 * 1024 * 1024, 8 * 1024 * 1024};
+
+        if (byteProfile) {
+            queueBounds.sourceRecords = queueBounds.routeRecords = queueBounds.batchRecords =
+                queueBounds.cleanupRecords = queueBounds.dataItems = queueBounds.batchOwners = 0;
+            queueBounds.resourcePolicy = m::QueueByteResourcePolicy{65536, 512};
+            sourceBounds.frames = sourceBounds.records = 0;
+            sourceBounds.resourcePolicy = s::StreamByteResourcePolicy{};
+        }
+
+        auto queue = m::MuxQueue::createStream(*local, muxLimits(), desiredLimits(), sourceBounds, queueBounds, work);
         REQUIRE(queue);
         Fixture f{std::move(*local), std::move(*source), std::move(*queue), c::SubscriptionFamily::STREAM};
         auto bounds = clientLimits();
         bounds.compactRecordArena = true;
+
+        if (byteProfile) {
+            bounds.dataItems = bounds.batchOwners = bounds.batchRecords = 0;
+            bounds.metadataBytes = 256 * 1024;
+            bounds.batchRecordBytes = bounds.recordBytes;
+        }
+
         work = turn();
         auto a = f.queue.open(bounds, first, work);
         REQUIRE(a);
@@ -1508,16 +1598,29 @@ TEST_CASE("compact legacy receive frames preserve values in split and heterogene
     liveBounds.events = p::DataEventPolicy::ZERO_FLAGS;
     auto live = session(*local, liveBounds);
     auto bounds = queueLimits();
+    bool byteProfile = false;
 
     SUBCASE("whole route") {
     }
     SUBCASE("split route") {
         bounds.routeRecords = 1;
     }
+    SUBCASE("byte continuation retains the whole-frame legacy copied fallback") {
+        byteProfile = true;
+        bounds.sourceRecords = bounds.routeRecords = bounds.batchRecords = bounds.cleanupRecords = 0;
+        bounds.dataItems = bounds.batchOwners = 0;
+        bounds.resourcePolicy = m::QueueByteResourcePolicy{65536, 512};
+    }
 
     auto work = turn();
-    auto queue = m::MuxQueue::createStream(*local, muxLimits(), desiredLimits(),
-                                           {8, 256, 4 * 1024 * 1024, 8 * 1024 * 1024}, bounds, work);
+    auto sourceLimits = s::StreamLimits{8, 256, 4 * 1024 * 1024, 8 * 1024 * 1024};
+
+    if (byteProfile) {
+        sourceLimits.frames = sourceLimits.records = 0;
+        sourceLimits.resourcePolicy = s::StreamByteResourcePolicy{};
+    }
+
+    auto queue = m::MuxQueue::createStream(*local, muxLimits(), desiredLimits(), sourceLimits, bounds, work);
     REQUIRE(queue);
     Fixture f{std::move(*local), std::move(live), std::move(*queue), c::SubscriptionFamily::STREAM};
 
@@ -1540,7 +1643,16 @@ TEST_CASE("compact legacy receive frames preserve values in split and heterogene
 
     auto receiver = std::make_shared<LegacyConsumer>();
     work = turn();
-    auto handle = f.queue.open(clientLimits(), receiver, work);
+    auto registration = clientLimits();
+
+    if (byteProfile) {
+        registration.dataItems = registration.batchOwners = registration.batchRecords = 0;
+        registration.compactRecordArena = true;
+        registration.batchRecordBytes = 1;
+        registration.metadataBytes = 256 * 1024;
+    }
+
+    auto handle = f.queue.open(registration, receiver, work);
     REQUIRE(handle);
     add(f, *handle);
     const Input rows[]{{0, u"ALPHA", 1, 10, 0}, {1, u"UNSELECTED", 2, 99, 0}, {0, u"ALPHA", 3, 11, 0}};
@@ -1558,6 +1670,7 @@ TEST_CASE("compact legacy receive frames preserve values in split and heterogene
 TEST_CASE("flat local STREAM batch shares backing across split route groups and clients") {
     bool separateBinding = false;
     bool boundRanges = false;
+    bool byteProfile = false;
     SUBCASE("whole retained binding") {
     }
     SUBCASE("binding reserved once by detached context") {
@@ -1575,13 +1688,35 @@ TEST_CASE("flat local STREAM batch shares backing across split route groups and 
     SUBCASE("one private run split into independent callback ranges") {
         bounds.routeRecords = 2;
     }
-    auto f = fixture(c::SubscriptionFamily::STREAM, bounds);
+    SUBCASE("byte resource policy resolves deferred rows across split acknowledgements") {
+        separateBinding = true;
+        boundRanges = true;
+        byteProfile = true;
+        bounds.sourceRecords = bounds.routeRecords = bounds.batchRecords = bounds.cleanupRecords = 0;
+        bounds.dataItems = bounds.batchOwners = 0;
+        bounds.resourcePolicy = m::QueueByteResourcePolicy{1, 512};
+    }
+
+    auto sourceBounds = s::StreamLimits{8, 256, 4 * 1024 * 1024, 8 * 1024 * 1024};
+
+    if (byteProfile) {
+        sourceBounds.frames = sourceBounds.records = 0;
+        sourceBounds.resourcePolicy = s::StreamByteResourcePolicy{};
+    }
+
+    auto f = fixture(c::SubscriptionFamily::STREAM, bounds, sourceBounds);
     auto first = std::make_shared<Recorder>();
     auto second = std::make_shared<Recorder>();
     first->retain = second->retain = true;
     auto limits = clientLimits();
     limits.compactRecordArena = true;
     limits.batchRecords = 1;
+
+    if (byteProfile) {
+        limits.dataItems = limits.batchOwners = limits.batchRecords = 0;
+        limits.metadataBytes = 256 * 1024;
+        limits.batchRecordBytes = 1;
+    }
 
     struct Row {
         std::u16string_view symbol;
@@ -1649,13 +1784,37 @@ TEST_CASE("flat local STREAM batch shares backing across split route groups and 
         auto event = boundRanges ? source->boundStream(ranges, p::LiveDataMessage::STREAM_DATA, work)
                                  : source->stream(rows, work, true);
         REQUIRE(event);
+
+        if (byteProfile) {
+            const auto deferred = p::detail::SharedRecordAccess::rows(*event);
+
+            REQUIRE(deferred.schema);
+            CHECK_FALSE(deferred.records.front().context.valid());
+        }
+
         auto queueWork = turn();
         REQUIRE(f.queue.admit(std::move(*event), queueWork));
     }
     batch.reset();
+
+    if (byteProfile) {
+        until(f, [&] {
+            return m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 1;
+        });
+        CHECK(m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 1);
+    }
+
     until(f, [&] {
         return first->retained.size() == 2 && second->retained.size() == 2;
     });
+
+    if (byteProfile) {
+        until(f, [&] {
+            return m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 0;
+        });
+        CHECK(first->values == std::vector<std::int64_t>{40, 41});
+        CHECK(second->values == std::vector<std::int64_t>{40, 41});
+    }
 
     for (std::size_t i = 0; i < original.size(); ++i) {
         CHECK(first->retained[i].records().front().context.matches(f.schema.recordContext(0)));
@@ -4021,10 +4180,18 @@ TEST_CASE(
 }
 
 namespace {
-thread_local bool allocationFault = false;          ///< Narrow current-thread C++ allocation interception only.
-thread_local std::size_t allocationAllowance = 0;   ///< Successful requests before injected failure.
-thread_local std::size_t allocationRequests = 0;    ///< Observed requests inside the explicitly armed operation.
-thread_local std::size_t rejectAllocationBytes = 0; ///< Exact ordinary request rejected inside a callback turn.
+thread_local bool allocationFault = false;                 ///< Narrow current-thread C++ allocation interception only.
+thread_local std::size_t allocationAllowance = 0;          ///< Successful requests before injected failure.
+thread_local std::size_t allocationRequests = 0;           ///< Observed requests inside the explicitly armed operation.
+thread_local std::size_t rejectAllocationBytes = 0;        ///< Exact ordinary request rejected inside a callback turn.
+thread_local const m::QueueWork *allocationWork = nullptr; ///< Test-only work snapshot at the first failed request.
+thread_local std::size_t allocationVisits = 0;
+thread_local std::size_t allocationVisitRequest = 1;
+thread_local std::size_t releaseOnRequest = 0;
+thread_local void *releaseOnDelete = nullptr; ///< One prepared node's failure cleanup reentrancy witness.
+thread_local std::size_t handlerRequest = 0, handlerRequests = 0; ///< Inject one recoverable request failure.
+thread_local std::vector<m::OwnedMuxBatch> *handlerBatches = nullptr;
+thread_local bool handlerReleased = false;
 thread_local const m::MuxQueue *recordQuotaProbe = nullptr;
 thread_local std::size_t observedRecordPeak = 0;
 std::atomic<void *> heldDeletePointer{
@@ -4040,11 +4207,21 @@ void *operator new(std::size_t size) {
     if (rejectAllocationBytes && size == rejectAllocationBytes)
         throw std::bad_alloc();
 
+    if (handlerRequest && ++handlerRequests == handlerRequest) {
+        if (const auto handler = std::get_new_handler())
+            handler();
+        else
+            throw std::bad_alloc();
+    }
+
     if (recordQuotaProbe)
         observedRecordPeak = std::max(observedRecordPeak, recordQuotaProbe->resources().recordBytes);
 
     if (allocationFault) {
         ++allocationRequests;
+
+        if (allocationWork && allocationRequests == allocationVisitRequest)
+            allocationVisits = allocationWork->visits;
 
         if (!allocationAllowance)
             throw std::bad_alloc();
@@ -4052,8 +4229,12 @@ void *operator new(std::size_t size) {
         --allocationAllowance;
     }
 
-    if (auto *p = std::malloc(size ? size : 1))
+    if (auto *p = std::malloc(size ? size : 1)) {
+        if (releaseOnRequest && allocationRequests == releaseOnRequest)
+            releaseOnDelete = p;
+
         return p;
+    }
 
     throw std::bad_alloc();
 }
@@ -4066,10 +4247,37 @@ void *operator new[](std::size_t size) {
     return ::operator new(size);
 }
 
+/** Route nothrow requests through the same fault ordinal and malloc/free family. */
+void *operator new(std::size_t bytes, const std::nothrow_t &) noexcept {
+    try {
+        return ::operator new(bytes);
+    } catch (const std::bad_alloc &) {
+        return nullptr;
+    }
+}
+
+void *operator new[](std::size_t bytes, const std::nothrow_t &value) noexcept {
+    return ::operator new(bytes, value);
+}
+
+void operator delete(void *value, const std::nothrow_t &) noexcept {
+    ::operator delete(value);
+}
+
+void operator delete[](void *value, const std::nothrow_t &) noexcept {
+    ::operator delete[](value);
+}
+
 /** Release test ordinary backing.
  * @param value Original allocation, or null.
  */
 void operator delete(void *value) noexcept {
+    if (value && value == releaseOnDelete) {
+        releaseOnDelete = nullptr;
+        handlerReleased = true;
+        handlerBatches->clear();
+    }
+
     if (value && value == heldDeletePointer.load()) {
         deleteEntered = true;
 
@@ -6150,3 +6358,3618 @@ TEST_CASE("payload-only residency rejects missing and different fixed binding be
     CHECK(rejected.error().error == m::QueueError::INVALID_CONFIGURATION);
     CHECK(m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 0);
 }
+
+namespace {
+/** Explicit byte fixture; all source owners and decoded frames use the normal live receive path. */
+Fixture byteStream(std::size_t quantum = 65536, std::size_t stagedBytes = 4 * 1024 * 1024,
+                   std::size_t registrations = 4) {
+    auto local = schema();
+    auto live = session(local);
+    auto bounds = queueLimits();
+    bounds.clients = registrations;
+    bounds.sourceRecords = bounds.routeRecords = bounds.batchRecords = bounds.cleanupRecords = 0;
+    bounds.dataItems = bounds.batchOwners = 0;
+    bounds.resourcePolicy = m::QueueByteResourcePolicy{quantum, 512};
+    auto work = turn();
+    auto queue = m::MuxQueue::createStream(
+        local, muxLimits(), desiredLimits(),
+        {0, 0, stagedBytes, stagedBytes + 4 * 1024 * 1024, s::StreamByteResourcePolicy{}}, bounds, work);
+    REQUIRE(queue);
+
+    return {std::move(local), std::move(live), std::move(*queue), c::SubscriptionFamily::STREAM};
+}
+
+/** Derive a physical ring size from this build's complete paid metadata geometry.
+ * @param slots Exact number of physical positions to reserve.
+ * @param compactRecordArena Select compact range or ordinary link metadata geometry.
+ * @return Complete client limits with exactly the requested metadata-backed positions.
+ */
+m::ClientLimits byteClient(std::size_t slots, bool compactRecordArena = true) {
+    auto f = byteStream();
+    auto limits = clientLimits();
+    limits.dataItems = limits.batchOwners = limits.batchRecords = 0;
+    limits.compactRecordArena = compactRecordArena;
+    limits.batchRecordBytes = 1;
+    limits.metadataBytes = 256 * 1024;
+    auto recorder = std::make_shared<Recorder>();
+    auto handle = open(f, recorder, limits);
+    const auto capacity = f.queue.resources(handle);
+    REQUIRE(capacity);
+    REQUIRE(capacity->queueSlots > slots);
+    REQUIRE(capacity->dataMetadataBackingBytes % capacity->queueSlots == 0);
+    const auto slotBytes = capacity->dataMetadataBackingBytes / capacity->queueSlots;
+    limits.metadataBytes = capacity->fixedControlBytes + slots * slotBytes;
+
+    return limits;
+}
+
+void addByteKeys(Fixture &f, m::MuxHandle &handle) {
+    const std::array desired{c::SubscriptionRequest{{f.schema.recordContext(0), u"ALPHA"}, {}},
+                             c::SubscriptionRequest{{f.schema.recordContext(0), u"BETA"}, {}}};
+    auto work = submitTurn();
+    auto ticket = handle.add(desired, work);
+    REQUIRE(ticket);
+    until(f, [&] {
+        return ticket->result().has_value();
+    });
+    REQUIRE(ticket->result()->status == m::CommandStatus::APPLIED);
+    until(f, [&] {
+        return handle.state() == m::QueueClientState::ACTIVE;
+    });
+}
+} // namespace
+
+// The source quantum changes while hard capacities and callback behavior stay fixed.
+TEST_CASE("byte STREAM route quantum preserves fitting copied consumers") {
+    const auto make = [](std::size_t quantum) {
+        auto local = schema();
+        auto live = session(local);
+        auto bounds = queueLimits();
+        bounds.sourceRecords = bounds.routeRecords = bounds.batchRecords = bounds.cleanupRecords = 0;
+        bounds.dataItems = bounds.batchOwners = 0;
+        bounds.resourcePolicy = m::QueueByteResourcePolicy{quantum, 512};
+        auto work = turn();
+        auto queue = m::MuxQueue::createStream(local, muxLimits(), desiredLimits(),
+                                               {0, 0, 4 * 1024 * 1024, 8 * 1024 * 1024, s::StreamByteResourcePolicy{}},
+                                               bounds, work);
+        REQUIRE(queue);
+
+        return Fixture{std::move(local), std::move(live), std::move(*queue), c::SubscriptionFamily::STREAM};
+    };
+    auto limits = clientLimits();
+    limits.dataItems = limits.batchOwners = limits.batchRecords = 0;
+    limits.compactRecordArena = true;
+    limits.batchRecordBytes = 1; // A whole first row is allowed, and the CONTINUE consumer releases it immediately.
+    limits.metadataBytes = 256 * 1024;
+    std::size_t fixedControl = 0, slot = 0;
+    {
+        auto probe = make(1);
+        auto recorder = std::make_shared<Recorder>();
+        auto handle = open(probe, recorder, limits);
+        const auto capacity = probe.queue.resources(handle);
+        REQUIRE(capacity);
+        REQUIRE(capacity->queueSlots > 2);
+        fixedControl = capacity->fixedControlBytes;
+        REQUIRE(capacity->dataMetadataBackingBytes % capacity->queueSlots == 0);
+        slot = capacity->dataMetadataBackingBytes / capacity->queueSlots;
+    }
+
+    for (const auto quantum : {std::size_t{1}, std::size_t{65536}}) {
+        INFO("quantum=", quantum, " fixed=", fixedControl, " slot=", slot);
+        auto f = make(quantum);
+        auto tight = std::make_shared<Recorder>();
+        auto healthy = std::make_shared<Recorder>();
+        limits.metadataBytes = fixedControl + slot;
+        auto first = open(f, tight, limits);
+        limits.metadataBytes = fixedControl + 2 * slot;
+        auto second = open(f, healthy, limits);
+
+        for (auto *handle : {&first, &second}) {
+            const std::array desired{c::SubscriptionRequest{{f.schema.recordContext(0), u"ALPHA"}, {}},
+                                     c::SubscriptionRequest{{f.schema.recordContext(0), u"BETA"}, {}}};
+            auto work = submitTurn();
+            auto ticket = handle->add(desired, work);
+            REQUIRE(ticket);
+            until(f, [&] {
+                return ticket->result().has_value();
+            });
+            REQUIRE(ticket->result()->status == m::CommandStatus::APPLIED);
+            until(f, [&] {
+                return handle->state() == m::QueueClientState::ACTIVE;
+            });
+        }
+
+        send(f, {{0, u"ALPHA", 1, 10, 0}, {0, u"BETA", 2, 20, 0}});
+        until(f, [&] {
+            return tight->values.size() == 2 || first.terminal().has_value();
+        });
+        until(f, [&] {
+            return healthy->values.size() == 2 || second.terminal().has_value();
+        });
+        CHECK(healthy->values == std::vector<std::int64_t>{10, 20});
+        CHECK(tight->values == std::vector<std::int64_t>{10, 20});
+        CHECK_FALSE(first.terminal());
+
+        if (const auto terminal = first.terminal()) {
+            REQUIRE(terminal->primary);
+            INFO("terminal resource=", terminal->primary->setting ? static_cast<int>(*terminal->primary->setting) : -1);
+            CHECK_FALSE(terminal->hadGap);
+        }
+    }
+}
+
+TEST_CASE("byte STREAM continuation preserves independent prefixes across work and allocation failure") {
+    auto f = byteStream();
+    auto first = std::make_shared<Recorder>();
+    auto second = std::make_shared<Recorder>();
+    auto a = open(f, first, byteClient(1));
+    auto b = open(f, second, byteClient(2));
+    addByteKeys(f, a);
+    addByteKeys(f, b);
+    send(f, {{0, u"ALPHA", 1, 10, 0}, {0, u"BETA", 2, 20, 0}});
+
+    // Stop after one client's independently committed prefix, before either callback.
+    for (unsigned i = 0; i < 1000; ++i) {
+        auto work = turn();
+        REQUIRE(f.queue.progressWithoutCallbacks(work));
+        const auto state = m::detail::QueueScheduleAccess::client(f.queue, a);
+        REQUIRE(state);
+
+        if (state->queuedRecords)
+            break;
+    }
+
+    const auto committed = m::detail::QueueScheduleAccess::client(f.queue, a);
+    REQUIRE(committed);
+    REQUIRE(committed->queuedRecords == 1);
+    REQUIRE(first->values.empty());
+    REQUIRE(second->values.empty());
+
+    bool rejected = false;
+    SUBCASE("work fails before the second client's allocation") {
+        for (unsigned i = 0; i < 1000 && !rejected; ++i) {
+            auto work = turn();
+            work.interest.visits = 0;
+            auto result = f.queue.progressWithoutCallbacks(work);
+            rejected = !result && result.error().error == m::QueueError::WORK_LIMIT;
+            REQUIRE((result || rejected));
+        }
+    }
+    SUBCASE("candidate allocation fails without rolling back the first client's prefix") {
+        for (unsigned i = 0; i < 1000 && !rejected; ++i) {
+            auto work = turn();
+            allocationAllowance = 0;
+            allocationRequests = 0;
+            allocationFault = true;
+            auto result = f.queue.progressWithoutCallbacks(work);
+            allocationFault = false;
+            rejected = !result && result.error().error == m::QueueError::ALLOCATION_FAILURE;
+            REQUIRE((result || rejected));
+        }
+    }
+    REQUIRE(rejected);
+    CHECK(m::detail::QueueScheduleAccess::client(f.queue, a)->queuedRecords == 1);
+    CHECK(m::detail::QueueScheduleAccess::client(f.queue, b)->queuedRecords == 0);
+    until(f, [&] {
+        return first->values.size() == 2 && second->values.size() == 2;
+    });
+    CHECK(first->values == std::vector<std::int64_t>{10, 20});
+    CHECK(second->values == first->values);
+    until(f, [&] {
+        return m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 0;
+    });
+    CHECK_FALSE(a.terminal());
+    CHECK_FALSE(b.terminal());
+}
+
+TEST_CASE("byte STREAM real paused or retained pressure excludes only the affected participant") {
+    auto f = byteStream();
+    auto tight = std::make_shared<Recorder>();
+    auto healthy = std::make_shared<Recorder>();
+    auto limits = byteClient(1);
+    SUBCASE("paused callback cannot pin the shared source offer") {
+        tight->pause = true;
+    }
+    SUBCASE("externally retained backing cannot wait for an SDK callback to free it") {
+        auto probe = byteStream();
+        auto observer = std::make_shared<Recorder>();
+        observer->retain = true;
+        auto measured = limits;
+        measured.compactRecordArena = false;
+        auto handle = open(probe, observer, measured);
+        addByteKeys(probe, handle);
+        send(probe, {{0, u"ALPHA", 1, 10, 0}});
+        until(probe, [&] {
+            return observer->retained.size() == 1;
+        });
+        limits.recordBytes = probe.queue.resources(handle)->recordBytes;
+        REQUIRE(limits.recordBytes > 0);
+        limits.compactRecordArena = false;
+        tight->retain = true;
+    }
+    auto a = open(f, tight, limits);
+    auto b = open(f, healthy, byteClient(3));
+    addByteKeys(f, a);
+    addByteKeys(f, b);
+    send(f, {{0, u"ALPHA", 1, 10, 0}, {0, u"BETA", 2, 20, 0}, {0, u"ALPHA", 3, 30, 0}});
+    until(f, [&] {
+        return a.terminal().has_value() && healthy->values.size() == 3;
+    });
+    REQUIRE(a.terminal()->primary);
+    CHECK(a.terminal()->primary->error == m::QueueError::RESOURCE_LIMIT);
+    CHECK(a.terminal()->hadGap);
+    CHECK(healthy->values == std::vector<std::int64_t>{10, 20, 30});
+    CHECK_FALSE(b.terminal());
+    until(f, [&] {
+        return m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 0;
+    });
+
+    if (!tight->retained.empty()) {
+        REQUIRE(tight->retained.front().records().front().typedValues.size() == 3);
+        CHECK(tight->retained.front().records().front().typedValues[2].raw == 10);
+        std::thread release([batches = std::move(tight->retained)]() mutable {
+            batches.clear();
+        });
+        release.join();
+        CHECK(f.queue.resources(a)->recordBytes == 0);
+    }
+}
+
+TEST_CASE("byte STREAM ABORT fences its callback while healthy peers continue the same borrowed offer") {
+    auto f = byteStream();
+    auto stopped = std::make_shared<Recorder>();
+    auto healthy = std::make_shared<Recorder>();
+    auto a = open(f, stopped, byteClient(1));
+    auto b = open(f, healthy, byteClient(3));
+    addByteKeys(f, a);
+    addByteKeys(f, b);
+    stopped->action = [&] {
+        REQUIRE(a.requestStop(m::StopMode::ABORT) == m::ControlAdmission::RECORDED);
+    };
+    send(f, {{0, u"ALPHA", 1, 10, 0}, {0, u"BETA", 2, 20, 0}, {0, u"ALPHA", 3, 30, 0}});
+    until(f, [&] {
+        return a.terminal().has_value() && healthy->values.size() == 3;
+    });
+    CHECK(stopped->values == std::vector<std::int64_t>{10});
+    CHECK(healthy->values == std::vector<std::int64_t>{10, 20, 30});
+    CHECK_FALSE(b.terminal());
+    CHECK(a.terminal()->outcome == m::TerminalOutcome::ABORTED);
+    until(f, [&] {
+        return m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 0;
+    });
+}
+
+TEST_CASE("byte STREAM final ACK work failure preserves committed clients without replay") {
+    auto f = byteStream();
+    auto recorder = std::make_shared<Recorder>();
+    auto handle = open(f, recorder, byteClient(2));
+    addByteKeys(f, handle);
+    send(f, {{0, u"ALPHA", 1, 10, 0}, {0, u"BETA", 2, 20, 0}});
+
+    for (unsigned i = 0; i < 1000 && f.queue.resources(handle)->queuedRecords != 2; ++i) {
+        auto work = turn();
+        REQUIRE(f.queue.progressWithoutCallbacks(work));
+    }
+
+    REQUIRE(f.queue.resources(handle)->queuedRecords == 2);
+    REQUIRE(m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 2);
+    const auto bytes = f.queue.resources(handle)->recordBytes;
+    bool rejected = false;
+
+    for (unsigned i = 0; i < 1000 && !rejected; ++i) {
+        auto work = turn();
+        work.stream.bytes = 0;
+        auto result = f.queue.progressWithoutCallbacks(work);
+        rejected = !result && result.error().error == m::QueueError::WORK_LIMIT;
+        REQUIRE((result || rejected));
+    }
+
+    REQUIRE(rejected);
+    CHECK(recorder->values.empty());
+    CHECK(f.queue.resources(handle)->recordBytes == bytes);
+    CHECK(f.queue.resources(handle)->queuedRecords == 2);
+    until(f, [&] {
+        return recorder->values.size() == 2;
+    });
+    until(f, [&] {
+        return m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 0;
+    });
+    CHECK(recorder->values == std::vector<std::int64_t>{10, 20});
+    CHECK(f.queue.resources(handle)->recordOwners == 0);
+    f.queue.requestStop(m::StopMode::GRACEFUL);
+    until(f, [&] {
+        return f.queue.terminal().has_value();
+    });
+    CHECK(f.queue.terminal()->counts.collectorAcknowledged == 2);
+    CHECK(f.queue.terminal()->counts.queueAdmitted == 2);
+}
+
+TEST_CASE("byte STREAM all excluded participants release the remaining source without phantom delivery") {
+    auto f = byteStream();
+    auto first = std::make_shared<Recorder>();
+    auto second = std::make_shared<Recorder>();
+    auto a = open(f, first, byteClient(1));
+    auto b = open(f, second, byteClient(3));
+    addByteKeys(f, a);
+    addByteKeys(f, b);
+    first->action = [&] {
+        REQUIRE(a.requestStop(m::StopMode::ABORT) == m::ControlAdmission::RECORDED);
+        REQUIRE(b.requestStop(m::StopMode::ABORT) == m::ControlAdmission::RECORDED);
+    };
+    send(f, {{0, u"ALPHA", 1, 10, 0}, {0, u"BETA", 2, 20, 0}, {0, u"ALPHA", 3, 30, 0}});
+    until(f, [&] {
+        return a.terminal().has_value() && b.terminal().has_value();
+    });
+    CHECK(first->values == std::vector<std::int64_t>{10});
+    CHECK(second->values.empty());
+    CHECK(m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 0);
+    f.queue.requestStop(m::StopMode::GRACEFUL);
+    until(f, [&] {
+        return f.queue.terminal().has_value();
+    });
+    CHECK(f.queue.terminal()->counts.collectorAcknowledged == 3);
+    CHECK(a.terminal()->counts.queueAdmitted == 1);
+    CHECK(a.terminal()->counts.collectorAcknowledged == 1);
+    CHECK(b.terminal()->counts.queueAdmitted == 0);
+    CHECK(b.terminal()->counts.collectorAcknowledged == 0);
+    CHECK(b.terminal()->counts.callbackStartedRecords == 0);
+    CHECK(b.terminal()->unknownEligibility);
+}
+
+TEST_CASE("byte STREAM graceful cutoff includes every row of the already admitted source") {
+    auto f = byteStream();
+    auto recorder = std::make_shared<Recorder>();
+    auto handle = open(f, recorder, byteClient(1));
+    addByteKeys(f, handle);
+    recorder->action = [&] {
+        handle.requestStop(m::StopMode::GRACEFUL);
+    };
+    send(f, {{0, u"ALPHA", 1, 10, 0}, {0, u"BETA", 2, 20, 0}, {0, u"ALPHA", 3, 30, 0}});
+    until(f, [&] {
+        return handle.terminal().has_value();
+    });
+    CHECK(recorder->values == std::vector<std::int64_t>{10, 20, 30});
+    CHECK(handle.terminal()->outcome == m::TerminalOutcome::DRAINED);
+    CHECK(handle.terminal()->counts.callbackCompletedRecords == 3);
+    CHECK(handle.terminal()->counts.collectorAcknowledged == 3);
+}
+
+TEST_CASE("byte STREAM reset between client prefixes funds source discard and preserves detached old data") {
+    auto f = byteStream();
+    auto first = std::make_shared<Recorder>();
+    auto second = std::make_shared<Recorder>();
+    first->retain = true;
+    auto a = open(f, first, byteClient(1));
+    auto b = open(f, second, byteClient(3));
+    addByteKeys(f, a);
+    addByteKeys(f, b);
+    send(f, {{0, u"ALPHA", 1, 10, 0}, {0, u"BETA", 2, 20, 0}, {0, u"ALPHA", 3, 30, 0}});
+    until(f, [&] {
+        return first->retained.size() == 1;
+    });
+    REQUIRE(second->values.empty());
+    REQUIRE(m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 3);
+    const auto oldEpoch = first->retained.front().epoch();
+    auto work = turn();
+    REQUIRE(f.queue.resetSource(work));
+    bool blocked = false;
+
+    for (unsigned i = 0; i < 1000 && !blocked; ++i) {
+        work = turn();
+        work.stream.bytes = 0;
+        auto result = f.queue.progress(work);
+        blocked = !result && result.error().error == m::QueueError::WORK_LIMIT;
+        REQUIRE((result || blocked));
+    }
+
+    REQUIRE(blocked);
+    CHECK(m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 3);
+    CHECK(second->values.empty());
+    until(f, [&] {
+        return f.queue.resetStatus().phase == m::ResetPhase::NONE;
+    });
+    REQUIRE(a.resetNotice());
+    REQUIRE(b.resetNotice());
+    REQUIRE(a.resetNotice()->toEpoch);
+    CHECK_FALSE(a.resetNotice()->toEpoch->matches(oldEpoch));
+    CHECK(first->retained.front().records().front().typedValues[2].raw == 10);
+    CHECK(second->values.empty());
+    CHECK(m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 0);
+    REQUIRE(a.acknowledgeReset(a.resetNotice()->sequence) == m::ControlAdmission::RECORDED);
+    REQUIRE(b.acknowledgeReset(b.resetNotice()->sequence) == m::ControlAdmission::RECORDED);
+    f.live = session(f.schema);
+    send(f, {{0, u"BETA", 4, 40, 0}});
+    until(f, [&] {
+        return first->values.size() == 2 && second->values.size() == 1;
+    });
+    CHECK(first->values == std::vector<std::int64_t>{10, 40});
+    CHECK(second->values == std::vector<std::int64_t>{40});
+    std::thread release([batches = std::move(first->retained)]() mutable {
+        batches.clear();
+    });
+    release.join();
+    CHECK(f.queue.resources(a)->recordBytes == 0);
+}
+
+TEST_CASE("byte STREAM packed logical rows share one physical ring slot and fit measured composite budgets") {
+    auto f = byteStream();
+    auto receiver = std::make_shared<Recorder>();
+    receiver->retain = true;
+    auto limits = byteClient(1);
+    limits.batchRecordBytes = limits.recordBytes;
+    auto handle = open(f, receiver, limits);
+    add(f, handle);
+    auto event = flatEvent(f.schema);
+    auto payload = p::detail::SharedRecordAccess::retain(event, event.records().front());
+    REQUIRE(payload);
+    auto work = turn();
+    REQUIRE(f.queue.admit(std::move(event), work));
+
+    for (unsigned i = 0; i < 1000 && f.queue.resources(handle)->queuedRecords != 2; ++i) {
+        work = turn();
+        REQUIRE(f.queue.progressWithoutCallbacks(work));
+    }
+
+    REQUIRE(f.queue.resources(handle)->queuedRecords == 2);
+    REQUIRE(f.queue.resources(handle)->queueSlots == 1);
+    until(f, [&] {
+        return receiver->values.size() == 2;
+    });
+    REQUIRE(receiver->retained.size() == 1);
+    REQUIRE(receiver->retained.front().records().size() == 2);
+    CHECK(receiver->retained.front().records().front().typedValues.data() == payload->fields().data());
+    CHECK(receiver->values == std::vector<std::int64_t>{10, 10});
+    CHECK_FALSE(handle.terminal());
+}
+
+TEST_CASE("byte STREAM decodes and routes more than 1024 rows across independent physical queues") {
+    constexpr std::size_t ROWS = 1025;
+    auto f = byteStream();
+    auto bounds = liveLimits();
+    bounds.frame = {32768, 32777};
+    bounds.data.payloadBytes = 32768;
+    bounds.data.processedRecords = bounds.data.emittedRecords = ROWS;
+    bounds.data.wireFields = bounds.data.emittedValues = 3 * ROWS;
+    bounds.data.ownedSymbolUnits = 5 * ROWS;
+    bounds.data.symbol.inputBytes = bounds.data.payloadBytes;
+    bounds.residentBytes = 16 * 1024 * 1024;
+    bounds.eventBytes = 2 * 1024 * 1024;
+    bounds.scratchBytes = 4 * 1024 * 1024;
+    f.live = session(f.schema, bounds);
+    auto first = std::make_shared<Recorder>();
+    auto second = std::make_shared<Recorder>();
+    auto limits = byteClient(17);
+    limits.batchRecordBytes = limits.recordBytes;
+    auto a = open(f, first, limits);
+    limits = byteClient(31);
+    limits.batchRecordBytes = limits.recordBytes;
+    auto b = open(f, second, limits);
+    addByteKeys(f, a);
+    addByteKeys(f, b);
+    std::vector<Input> input;
+
+    for (std::size_t i = 0; i < ROWS; ++i)
+        input.push_back({0, i % 2 ? u"BETA" : u"ALPHA", static_cast<std::int64_t>(i), static_cast<std::int32_t>(i), 0});
+
+    auto event = admit(f.live, data(std::span<const Input>(input), 15));
+    REQUIRE(event.records().size() == ROWS);
+    auto payload = p::detail::SharedRecordAccess::retain(event, event.records().front());
+    REQUIRE(payload);
+    std::weak_ptr<const c::detail::SharedRecordPayload> lifetime = payload;
+    payload.reset();
+    auto work = turn();
+    const auto eventBytes = event.residentBytes();
+    auto admitted = f.queue.admit(std::move(event), work);
+
+    for (unsigned i = 0; !admitted && admitted.error().error == m::QueueError::BUSY && i < 1000; ++i) {
+        work = turn();
+        REQUIRE(f.queue.progress(work));
+        work = turn();
+        admitted = f.queue.admit(std::move(event), work);
+    }
+
+    INFO("admission error=", admitted ? -1 : static_cast<int>(admitted.error().error),
+         " setting=", admitted || !admitted.error().setting ? -1 : static_cast<int>(*admitted.error().setting),
+         " event bytes=", eventBytes, " source staged=", f.queue.capacity().sourceStagedBytes);
+    REQUIRE(admitted);
+    REQUIRE(admitted->records == ROWS);
+    until(f, [&] {
+        return first->values.size() == ROWS && second->values.size() == ROWS;
+    });
+    until(f, [&] {
+        return m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 0;
+    });
+
+    for (std::size_t i = 0; i < ROWS; ++i) {
+        CHECK(first->values[i] == static_cast<std::int64_t>(i));
+        CHECK(second->values[i] == static_cast<std::int64_t>(i));
+    }
+
+    CHECK(lifetime.expired());
+    CHECK_FALSE(a.terminal());
+    CHECK_FALSE(b.terminal());
+    f.queue.requestStop(m::StopMode::GRACEFUL);
+    until(f, [&] {
+        return f.queue.terminal().has_value();
+    });
+    CHECK(f.queue.terminal()->counts.acceptedRecords == ROWS);
+    CHECK(f.queue.terminal()->counts.collectorAcknowledged == ROWS);
+    CHECK(f.queue.terminal()->counts.callbackCompletedRecords == 2 * ROWS);
+}
+
+TEST_CASE("byte STREAM whole source exact and one-short admission preserve the caller owner") {
+    const std::array input{Input{0, u"ALPHA", 1, 10, 0}};
+    auto probe = byteStream();
+    auto sample = admit(probe.live, data(input, 15));
+    const auto bytes = sample.residentBytes();
+    REQUIRE(bytes > 1);
+
+    for (const auto capacity : {bytes - 1, bytes}) {
+        auto f = byteStream(65536, capacity);
+        auto recorder = std::make_shared<Recorder>();
+        auto handle = open(f, recorder, byteClient(1));
+        add(f, handle);
+        auto event = admit(f.live, data(input, 15));
+        REQUIRE(event.residentBytes() == bytes);
+        auto work = turn();
+        const auto result = f.queue.admit(std::move(event), work);
+
+        if (capacity < bytes) {
+            REQUIRE_FALSE(result);
+            CHECK(result.error().error == m::QueueError::RESOURCE_LIMIT);
+            CHECK(result.error().setting == m::QueueResourceSetting::SOURCE_STAGED_BYTES);
+            REQUIRE(event.records().size() == 1);
+            CHECK(event.records().front().typedValues[2].raw == 10);
+            CHECK(event.residentBytes() == bytes);
+            CHECK(m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 0);
+            CHECK(f.queue.resources(handle)->recordOwners == 0);
+        } else {
+            REQUIRE(result);
+            until(f, [&] {
+                return recorder->values.size() == 1;
+            });
+            until(f, [&] {
+                return m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 0;
+            });
+            CHECK(recorder->values == std::vector<std::int64_t>{10});
+            CHECK_FALSE(handle.terminal());
+        }
+    }
+}
+
+TEST_CASE("byte STREAM callback selection fits actual composite geometry rather than nominal view count") {
+    bool packed = false;
+    SUBCASE("copied rows pay every root link") {
+    }
+    SUBCASE("one packed range pays its complete range metadata") {
+        packed = true;
+    }
+    auto limits = byteClient(packed ? 1 : 2);
+    limits.batchRecordBytes = limits.recordBytes;
+    auto emit = [&](Fixture &f) {
+        if (packed) {
+            auto event = flatEvent(f.schema);
+            auto work = turn();
+            REQUIRE(f.queue.admit(std::move(event), work));
+        } else {
+            send(f, {{0, u"ALPHA", 1, 10, 0}, {0, u"BETA", 2, 20, 0}});
+        }
+    };
+    std::size_t twoRowComposite = 0;
+    {
+        auto probe = byteStream();
+        auto recorder = std::make_shared<Recorder>();
+        recorder->retain = true;
+        auto handle = open(probe, recorder, limits);
+        addByteKeys(probe, handle);
+        emit(probe);
+        until(probe, [&] {
+            return recorder->values.size() == 2;
+        });
+        REQUIRE(recorder->retained.size() == 1);
+        REQUIRE(recorder->retained.front().records().size() == 2);
+        twoRowComposite = probe.queue.resources(handle)->batchBytes;
+        REQUIRE(twoRowComposite > 1);
+    }
+    limits.batchBytes = twoRowComposite - 1;
+    auto f = byteStream();
+    auto recorder = std::make_shared<Recorder>();
+    std::size_t callbacks = 0;
+    recorder->action = [&] {
+        ++callbacks;
+    };
+    auto handle = open(f, recorder, limits);
+    addByteKeys(f, handle);
+    emit(f);
+    until(f, [&] {
+        return recorder->values.size() == 2 || handle.terminal().has_value();
+    });
+    CHECK(recorder->values == (packed ? std::vector<std::int64_t>{10, 10} : std::vector<std::int64_t>{10, 20}));
+    CHECK(callbacks == 2);
+    CHECK_FALSE(handle.terminal());
+    CHECK(f.queue.resources(handle)->batchBytes == 0);
+}
+
+TEST_CASE("byte STREAM registration reserves complete fixed metadata before physical data slots") {
+    auto limits = byteClient(1);
+    auto probe = byteStream();
+    auto recorder = std::make_shared<Recorder>();
+    auto measured = open(probe, recorder, limits);
+    const auto shape = probe.queue.resources(measured);
+    REQUIRE(shape);
+    REQUIRE(shape->queueSlots == 1);
+    REQUIRE(shape->fixedControlBytes + shape->dataMetadataBackingBytes == limits.metadataBytes);
+    REQUIRE(shape->dataMetadataByteCapacity == shape->dataMetadataBackingBytes);
+
+    for (bool shortMetadata : {false, true}) {
+        auto f = byteStream();
+        auto selected = limits;
+
+        if (shortMetadata)
+            --selected.metadataBytes;
+
+        auto work = turn();
+        auto result = f.queue.open(selected, recorder, work);
+
+        if (shortMetadata) {
+            REQUIRE_FALSE(result);
+            CHECK(result.error().error == m::QueueError::RESOURCE_POLICY_CONFLICT);
+            CHECK(result.error().setting == m::QueueResourceSetting::CLIENT_METADATA_BYTES);
+            CHECK(f.queue.resources().generations == 0);
+        } else {
+            REQUIRE(result);
+            CHECK(f.queue.resources(*result)->queueSlots == 1);
+        }
+    }
+
+    for (const auto setting :
+         {m::QueueResourceSetting::CLIENT_DATA_ITEMS, m::QueueResourceSetting::CLIENT_BATCH_OWNERS,
+          m::QueueResourceSetting::CLIENT_BATCH_RECORDS, m::QueueResourceSetting::CLIENT_BATCH_RECORD_BYTES}) {
+        auto f = byteStream();
+        auto conflict = limits;
+
+        switch (setting) {
+        case m::QueueResourceSetting::CLIENT_DATA_ITEMS:
+            conflict.dataItems = 1;
+            break;
+        case m::QueueResourceSetting::CLIENT_BATCH_OWNERS:
+            conflict.batchOwners = 1;
+            break;
+        case m::QueueResourceSetting::CLIENT_BATCH_RECORDS:
+            conflict.batchRecords = 1;
+            break;
+        default:
+            conflict.batchRecordBytes = 0;
+            break;
+        }
+
+        auto work = turn();
+        const auto result = f.queue.open(conflict, recorder, work);
+        REQUIRE_FALSE(result);
+        CHECK(result.error().error == m::QueueError::RESOURCE_POLICY_CONFLICT);
+        CHECK(result.error().setting == setting);
+        CHECK(f.queue.resources().generations == 0);
+    }
+}
+
+TEST_CASE("byte STREAM aggregate policy names conflicting legacy count fields") {
+    auto local = schema();
+
+    for (const auto setting : {m::QueueResourceSetting::SOURCE_RECORDS, m::QueueResourceSetting::ROUTE_RECORDS,
+                               m::QueueResourceSetting::BATCH_RECORDS, m::QueueResourceSetting::CLEANUP_RECORDS,
+                               m::QueueResourceSetting::DATA_ITEMS, m::QueueResourceSetting::BATCH_OWNERS}) {
+        auto limits = queueLimits();
+        limits.sourceRecords = limits.routeRecords = limits.batchRecords = limits.cleanupRecords = 0;
+        limits.dataItems = limits.batchOwners = 0;
+        limits.resourcePolicy = m::QueueByteResourcePolicy{65536, 512};
+
+        switch (setting) {
+        case m::QueueResourceSetting::SOURCE_RECORDS:
+            limits.sourceRecords = 1;
+            break;
+        case m::QueueResourceSetting::ROUTE_RECORDS:
+            limits.routeRecords = 1;
+            break;
+        case m::QueueResourceSetting::BATCH_RECORDS:
+            limits.batchRecords = 1;
+            break;
+        case m::QueueResourceSetting::CLEANUP_RECORDS:
+            limits.cleanupRecords = 1;
+            break;
+        case m::QueueResourceSetting::DATA_ITEMS:
+            limits.dataItems = 1;
+            break;
+        default:
+            limits.batchOwners = 1;
+            break;
+        }
+
+        auto work = turn();
+        auto queue = m::MuxQueue::createStream(local, muxLimits(), desiredLimits(),
+                                               {0, 0, 4 * 1024 * 1024, 8 * 1024 * 1024, s::StreamByteResourcePolicy{}},
+                                               limits, work);
+        REQUIRE_FALSE(queue);
+        CHECK(queue.error().error == m::QueueError::RESOURCE_POLICY_CONFLICT);
+        CHECK(queue.error().setting == setting);
+    }
+}
+
+namespace {
+/** Pure local payloads exercise the packed path; no live decoder or borrowed fixture backing is retained. */
+Fixture warmByteStream(std::size_t recordBytes = 4 * 1024 * 1024, std::size_t quantum = 1,
+                       std::size_t registrations = 2) {
+    const c::LocalRecord records[]{
+        {0, u"Warm#ONE", false, {{8}, {137}, {9}}, {{u"Value", 0}, {u"Text", 1}, {u"Bytes", 2}}},
+        {1, u"Warm#TWO", false, {{8}, {137}, {9}}, {{u"Value", 0}, {u"Text", 1}, {u"Bytes", 2}}}};
+    auto local = c::LocalSchema::create(records, {2, 6, 6, 32, 256}, c::LocalProfile::BINARY_FIELDS_V1);
+    REQUIRE(local);
+    const p::OutgoingRecord declarations[]{
+        {41, 0, u"Warm#ONE", {{u"Value", 8, 0}, {u"Text", 137, 1}, {u"Bytes", 9, 2}}},
+        {7, 1, u"Warm#TWO", {{u"Value", 8, 0}, {u"Text", 137, 1}, {u"Bytes", 9, 2}}}};
+    p::SubscriptionWriterWork writerWork{10000, 1000000, 1000000, 1000000};
+    auto writer = p::SubscriptionWriter::create(*local, declarations, {{16, 128, 256, 128, 16384}, 16, 128, 128, 16384},
+                                                {8192, 8201, 512, 1024, {8192, 1024}, 65536, 65536, 128}, writerWork);
+    REQUIRE(writer);
+    auto incoming = *local;
+    auto liveWork = liveTurn();
+    auto live = p::LiveSession::create(std::move(incoming), std::move(*writer), liveLimits(), liveWork);
+    REQUIRE(live);
+    auto limits = queueLimits();
+    limits.clients = registrations;
+    limits.sourceRecords = limits.routeRecords = limits.batchRecords = limits.cleanupRecords = 0;
+    limits.dataItems = limits.batchOwners = 0;
+    limits.recordBytes = recordBytes;
+    limits.resourcePolicy = m::QueueByteResourcePolicy{quantum, 512};
+    auto work = turn();
+    auto queue = m::MuxQueue::createStream(*local, muxLimits(), desiredLimits(),
+                                           {0, 0, 4 * 1024 * 1024, 8 * 1024 * 1024, s::StreamByteResourcePolicy{}},
+                                           limits, work);
+    REQUIRE(queue);
+
+    return {std::move(*local), std::move(*live), std::move(*queue), c::SubscriptionFamily::STREAM};
+}
+
+/** Two large immutable rows share one backing while a one-row work quantum splits delivery. */
+p::LiveEvent warmEvent(const c::LocalSchema &schema) {
+    const std::u16string text(4096, u'w');
+    const std::vector<std::byte> bytes(4096, std::byte{0x81});
+    const std::array first{c::FieldValueView{c::SerialFieldType::COMPACT_INT, 42, {}, {}},
+                           c::FieldValueView{c::SerialFieldType::STRING, 0, std::u16string_view(text), {}},
+                           c::FieldValueView{c::SerialFieldType::BYTE_ARRAY, 0, {}, std::span<const std::byte>(bytes)}};
+    auto second = first;
+    second[0].raw = 43;
+
+    struct Row {
+        std::u16string_view symbol;
+        std::span<const c::FieldValueView> fields;
+    };
+
+    const std::array input{Row{u"ALPHA", first}, Row{u"ALPHA", second}};
+    const auto batch = c::detail::SharedRecordPayload::copyBatch(std::span<const Row>(input));
+    auto work = liveTurn();
+    auto source = p::detail::LocalEventOwner::create(liveLimits(), work);
+    REQUIRE(source);
+    std::array<p::detail::LocalStreamRow, 2> rows;
+
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        auto payload = c::detail::SharedRecordPayload::row(batch, i);
+        rows[i] = {0, schema.recordContext(0), payload->symbol(), payload->fields(), std::move(payload)};
+    }
+
+    auto event = source->stream(rows, work, true);
+    REQUIRE(event);
+
+    return std::move(*event);
+}
+
+struct WarmConsumer : m::MuxConsumer {
+    std::vector<std::int64_t> values;
+    std::vector<m::OwnedMuxBatch> retained;
+
+    m::BatchAction onBatch(const m::BorrowedMuxBatch &batch) override {
+        for (const auto &row : batch.records()) {
+            REQUIRE(row.typedValues.size() == 3);
+            values.push_back(row.typedValues[0].raw);
+        }
+
+        retained.push_back(batch.retain());
+
+        return m::BatchAction::CONTINUE;
+    }
+};
+
+m::ClientLimits warmClient(bool packed) {
+    auto limits = byteClient(1);
+    limits.compactRecordArena = packed;
+    limits.recordFieldUnits = limits.recordByteUnits = 4096;
+    limits.recordArenaBytes = 32768;
+
+    return limits;
+}
+} // namespace
+
+TEST_CASE("byte STREAM retained same-backing prefixes use incremental warm capacity") {
+    struct Geometry {
+        std::size_t first, incremental;
+    };
+
+    const auto measure = [](bool packed) {
+        auto f = warmByteStream();
+        auto receiver = std::make_shared<WarmConsumer>();
+        auto work = turn();
+        auto opened = f.queue.open(warmClient(packed), receiver, work);
+        REQUIRE(opened);
+        auto handle = std::move(*opened);
+        add(f, handle);
+        auto event = warmEvent(f.schema);
+        work = turn();
+        REQUIRE(f.queue.admit(std::move(event), work));
+        until(f, [&] {
+            return receiver->retained.size() == 1;
+        });
+        const auto first = f.queue.resources(handle)->recordBytes;
+        until(f, [&] {
+            return receiver->retained.size() == 2;
+        });
+        const auto both = f.queue.resources(handle)->recordBytes;
+        REQUIRE(both > first);
+
+        return Geometry{first, both - first};
+    };
+    const auto packedGeometry = measure(true);
+    const auto ordinaryGeometry = measure(false);
+    bool packed = true, oneShort = false;
+    SUBCASE("packed warm suffix fits exact retained capacity") {
+    }
+    SUBCASE("ordinary warm suffix fits exact retained capacity") {
+        packed = false;
+    }
+    SUBCASE("neither shared representation fits the remaining hard bytes") {
+        oneShort = true;
+    }
+    const auto shape = packed ? packedGeometry : ordinaryGeometry;
+    const auto incremental =
+        oneShort ? std::min(packedGeometry.incremental, ordinaryGeometry.incremental) - 1 : shape.incremental;
+    auto tightLimits = warmClient(packed);
+    tightLimits.recordBytes = shape.first + incremental;
+    auto healthyLimits = warmClient(packed);
+    auto fixtureOwner = std::optional<Fixture>(warmByteStream(tightLimits.recordBytes + healthyLimits.recordBytes));
+    auto &f = *fixtureOwner;
+    auto tight = std::make_shared<WarmConsumer>();
+    auto healthy = std::make_shared<WarmConsumer>();
+    auto work = turn();
+    auto a = f.queue.open(tightLimits, tight, work);
+    REQUIRE(a);
+    work = turn();
+    auto b = f.queue.open(healthyLimits, healthy, work);
+    REQUIRE(b);
+    add(f, *a);
+    add(f, *b);
+    auto event = warmEvent(f.schema);
+    auto original = p::detail::SharedRecordAccess::retain(event, event.records().front());
+    REQUIRE(original);
+    const auto copiedLowerBound =
+        original->fields()[1].units->size() * sizeof(char16_t) + original->fields()[2].bytes->size();
+    // These independent lower bounds prove that a cold owner or copied row cannot fit the residual.
+    REQUIRE(original->residentBytes() > incremental);
+    REQUIRE(copiedLowerBound > incremental);
+    const auto *firstFields = original->fields().data();
+    work = turn();
+    REQUIRE(f.queue.admit(std::move(event), work));
+
+    if (oneShort) {
+        until(f, [&] {
+            return tight->retained.size() == 1 && healthy->retained.size() == 1;
+        });
+
+        for (unsigned i = 0; i < 1000 && a->state() != m::QueueClientState::CLOSING; ++i) {
+            work = turn();
+            allocationAllowance = allocationRequests = 0;
+            allocationFault = true;
+            auto result = f.queue.progress(work);
+            allocationFault = false;
+            REQUIRE(result);
+            CHECK(allocationRequests == 0);
+        }
+
+        REQUIRE(a->state() == m::QueueClientState::CLOSING);
+    }
+
+    until(f, [&] {
+        return tight->values.size() == 2 || a->terminal().has_value();
+    });
+    until(f, [&] {
+        return healthy->values.size() == 2;
+    });
+    CHECK(healthy->values == std::vector<std::int64_t>{42, 43});
+    CHECK_FALSE(b->terminal());
+    REQUIRE(tight->retained.size() >= 1);
+    CHECK(tight->retained.front().records().front().typedValues.data() == firstFields);
+
+    if (oneShort) {
+        REQUIRE(a->terminal());
+        REQUIRE(a->terminal()->primary);
+        CHECK(a->terminal()->primary->error == m::QueueError::RESOURCE_LIMIT);
+        CHECK(tight->values == std::vector<std::int64_t>{42});
+    } else {
+        CHECK_FALSE(a->terminal());
+        CHECK(tight->values == std::vector<std::int64_t>{42, 43});
+        CHECK(f.queue.resources(*a)->recordBytes == tightLimits.recordBytes);
+    }
+
+    until(f, [&] {
+        return m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 0;
+    });
+    original.reset();
+    fixtureOwner.reset();
+    REQUIRE(tight->retained.front().records().front().typedValues[1].units);
+    CHECK(tight->retained.front().records().front().typedValues[1].units->size() == 4096);
+    CHECK(tight->retained.front().records().front().typedValues[2].bytes->front() == std::byte{0x81});
+    std::thread release([batches = std::move(tight->retained)]() mutable {
+        batches.clear();
+    });
+    release.join();
+    CHECK(healthy->retained.back().records().front().typedValues[0].raw == 43);
+}
+
+TEST_CASE("byte STREAM reuses a finite pool slot only after old generation backing is released") {
+    auto f = byteStream(65536, 4 * 1024 * 1024, 2);
+    auto stopped = std::make_shared<Recorder>();
+    auto healthy = std::make_shared<Recorder>();
+    stopped->retain = true;
+    auto a = open(f, stopped, byteClient(1));
+    auto b = open(f, healthy, byteClient(3));
+    addByteKeys(f, a);
+    addByteKeys(f, b);
+    stopped->action = [&] {
+        a.requestStop(m::StopMode::ABORT);
+    };
+    send(f, {{0, u"ALPHA", 1, 10, 0}, {0, u"BETA", 2, 20, 0}, {0, u"ALPHA", 3, 30, 0}});
+
+    for (unsigned i = 0; i < 20000 && (!a.terminal() || healthy->values.size() != 3); ++i) {
+        auto work = turn();
+        REQUIRE(f.queue.progress(work));
+
+        if (a.terminal())
+            CHECK(m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 0);
+    }
+
+    REQUIRE(a.terminal());
+    REQUIRE(healthy->values.size() == 3);
+    REQUIRE(stopped->retained.size() == 1);
+    CHECK(stopped->values == std::vector<std::int64_t>{10});
+    CHECK(healthy->values == std::vector<std::int64_t>{10, 20, 30});
+    CHECK(m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 0);
+    auto old = std::move(stopped->retained.front());
+    stopped->retained.clear();
+    REQUIRE(old.records().size() == 1);
+    CHECK(old.records().front().typedValues[2].raw == 10);
+    const auto oldEpoch = old.epoch();
+    a = {};
+    auto replacement = std::make_shared<Recorder>();
+    auto work = turn();
+    const auto occupied = f.queue.open(byteClient(1), replacement, work);
+    REQUIRE_FALSE(occupied);
+    CHECK(occupied.error().error == m::QueueError::RESOURCE_LIMIT);
+    CHECK(f.queue.resources().generations == 2);
+    // Terminal/source removal does not revoke detached values or their paid generation capacity.
+    CHECK(old.records().front().epoch.matches(oldEpoch));
+    std::atomic<bool> valid = false;
+    std::thread release([batch = std::move(old), &valid]() mutable {
+        valid = batch.records().front().typedValues[2].raw == 10;
+        batch = {};
+    });
+    release.join();
+    CHECK(valid.load());
+    until(f, [&] {
+        return f.queue.resources().generations == 1;
+    });
+    auto fresh = open(f, replacement, byteClient(1));
+    addByteKeys(f, fresh);
+    CHECK(f.queue.resources().generations == 2);
+    CHECK(replacement->values.empty());
+    send(f, {{0, u"BETA", 4, 40, 0}});
+    until(f, [&] {
+        return replacement->values.size() == 1 && healthy->values.size() == 4;
+    });
+    CHECK(replacement->values == std::vector<std::int64_t>{40});
+    CHECK(healthy->values == std::vector<std::int64_t>{10, 20, 30, 40});
+    CHECK_FALSE(fresh.terminal());
+    CHECK_FALSE(b.terminal());
+    f.queue.requestStop(m::StopMode::GRACEFUL);
+    until(f, [&] {
+        return f.queue.terminal().has_value();
+    });
+    CHECK(f.queue.terminal()->counts.collectorAcknowledged == 4);
+    CHECK(f.queue.terminal()->counts.callbackCompletedRecords == 6);
+}
+
+TEST_CASE("byte STREAM ordinary revoke waits for the complete admitted source barrier") {
+    auto f = byteStream();
+    auto first = std::make_shared<Recorder>();
+    auto healthy = std::make_shared<Recorder>();
+    auto a = open(f, first, byteClient(1));
+    auto b = open(f, healthy, byteClient(3));
+    addByteKeys(f, a);
+    addByteKeys(f, b);
+    send(f, {{0, u"ALPHA", 1, 10, 0}, {0, u"BETA", 2, 20, 0}, {0, u"ALPHA", 3, 30, 0}});
+    until(f, [&] {
+        return first->values.size() == 1;
+    });
+    REQUIRE(m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 3);
+    REQUIRE(healthy->values.empty());
+    auto submit = submitTurn();
+    auto revoked = a.clear(submit);
+    REQUIRE(revoked);
+    REQUIRE_FALSE(revoked->result());
+
+    for (unsigned i = 0; i < 20000 && m::detail::QueueScheduleAccess::pendingRecords(f.queue); ++i) {
+        CHECK_FALSE(revoked->result());
+        auto work = turn();
+        REQUIRE(f.queue.progress(work));
+
+        if (m::detail::QueueScheduleAccess::pendingRecords(f.queue))
+            CHECK_FALSE(revoked->result());
+    }
+
+    REQUIRE(m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 0);
+    CHECK_FALSE(revoked->result());
+    until(f, [&] {
+        return revoked->result().has_value();
+    });
+    REQUIRE(revoked->result()->status == m::CommandStatus::APPLIED);
+    CHECK(first->values == std::vector<std::int64_t>{10, 20, 30});
+    until(f, [&] {
+        return healthy->values.size() == 3;
+    });
+    CHECK(healthy->values == std::vector<std::int64_t>{10, 20, 30});
+    send(f, {{0, u"ALPHA", 4, 40, 0}});
+    until(f, [&] {
+        return healthy->values.size() == 4;
+    });
+    CHECK(first->values == std::vector<std::int64_t>{10, 20, 30});
+    addByteKeys(f, a);
+    CHECK(first->values == std::vector<std::int64_t>{10, 20, 30});
+    send(f, {{0, u"ALPHA", 5, 50, 0}});
+    until(f, [&] {
+        return first->values.size() == 4 && healthy->values.size() == 5;
+    });
+    CHECK(first->values == std::vector<std::int64_t>{10, 20, 30, 50});
+    CHECK(healthy->values == std::vector<std::int64_t>{10, 20, 30, 40, 50});
+    CHECK_FALSE(a.terminal());
+    CHECK_FALSE(b.terminal());
+}
+
+namespace {
+using WarmPayload = std::shared_ptr<const c::detail::SharedRecordPayload>;
+
+WarmPayload warmBacking(std::int64_t value) {
+    const std::u16string text(4096, u'w');
+    const std::vector<std::byte> bytes(4096, std::byte{0x81});
+    const std::array fields{
+        c::FieldValueView{c::SerialFieldType::COMPACT_INT, value, {}, {}},
+        c::FieldValueView{c::SerialFieldType::STRING, 0, std::u16string_view(text), {}},
+        c::FieldValueView{c::SerialFieldType::BYTE_ARRAY, 0, {}, std::span<const std::byte>(bytes)}};
+
+    struct Row {
+        std::u16string_view symbol;
+        std::span<const c::FieldValueView> fields;
+    };
+
+    const std::array rows{Row{u"ALPHA", fields}};
+    auto batch = c::detail::SharedRecordPayload::copyBatch(std::span<const Row>(rows));
+
+    return c::detail::SharedRecordPayload::row(batch, 0);
+}
+
+/** Distinct move-only events may alias the same immutable backing in one native origin. */
+p::LiveEvent warmAliases(const c::LocalSchema &schema, p::detail::LocalEventOwner &source,
+                         std::initializer_list<WarmPayload> payloads) {
+    std::vector<p::detail::LocalStreamRow> rows;
+
+    for (const auto &payload : payloads)
+        rows.push_back({0, schema.recordContext(0), payload->symbol(), payload->fields(), payload});
+
+    auto work = liveTurn();
+    auto event = source.stream(rows, work, true);
+    REQUIRE(event);
+
+    return std::move(*event);
+}
+
+struct PausedWarmConsumer : WarmConsumer {
+    bool pause = true;
+
+    m::BatchAction onBatch(const m::BorrowedMuxBatch &batch) override {
+        WarmConsumer::onBatch(batch);
+
+        return pause ? m::BatchAction::PAUSE : m::BatchAction::CONTINUE;
+    }
+};
+
+void admitWarm(Fixture &f, p::LiveEvent event) {
+    for (unsigned i = 0; i < 20000; ++i) {
+        auto work = turn();
+        auto admitted = f.queue.admit(std::move(event), work);
+
+        if (admitted)
+            return;
+
+        REQUIRE(admitted.error().error == m::QueueError::BUSY);
+        REQUIRE(f.queue.progressWithoutCallbacks(work));
+    }
+
+    FAIL("warm source did not become ready");
+}
+
+void queueWarm(Fixture &f, m::MuxHandle &handle, std::size_t rows) {
+    for (unsigned i = 0; i < 20000; ++i) {
+        if (handle.terminal() || (f.queue.resources(handle)->queuedRecords == rows &&
+                                  m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 0))
+            return;
+
+        auto work = turn();
+        REQUIRE(f.queue.progressWithoutCallbacks(work));
+    }
+
+    FAIL("warm source prefix did not finish");
+}
+
+/** Stop on selection WORK before any client candidate; the already prepared offer remains stable. */
+void prepareWarm(Fixture &f) {
+    for (unsigned i = 0; i < 20000; ++i) {
+        auto work = turn();
+        work.interest.visits = 0;
+        auto result = f.queue.progressWithoutCallbacks(work);
+
+        if (!result) {
+            REQUIRE(result.error().error == m::QueueError::WORK_LIMIT);
+
+            return;
+        }
+    }
+
+    FAIL("warm offer did not reach selection");
+}
+
+struct WarmRunGeometry {
+    std::size_t retained, one, both, ordinary;
+};
+
+WarmRunGeometry warmRunGeometry() {
+    WarmRunGeometry result{};
+
+    for (bool combined : {false, true}) {
+        auto f = warmByteStream(4 * 1024 * 1024, 65536);
+        auto consumer = std::make_shared<PausedWarmConsumer>();
+        auto limits = warmClient(true);
+        limits.batchRecordBytes = 65536;
+        auto handle = open(f, consumer, limits);
+        add(f, handle);
+        auto work = liveTurn();
+        auto source = p::detail::LocalEventOwner::create(liveLimits(), work);
+        REQUIRE(source);
+        const auto first = warmBacking(42), second = warmBacking(43);
+        admitWarm(f, warmAliases(f.schema, *source, {second}));
+        until(f, [&] {
+            return consumer->retained.size() == 1;
+        });
+        queueWarm(f, handle, 0);
+        result.retained = f.queue.resources(handle)->recordBytes;
+        admitWarm(f,
+                  combined ? warmAliases(f.schema, *source, {first, second}) : warmAliases(f.schema, *source, {first}));
+        queueWarm(f, handle, combined ? 2 : 1);
+        REQUIRE_FALSE(handle.terminal());
+        (combined ? result.both : result.one) = f.queue.resources(handle)->recordBytes;
+    }
+
+    auto ordinary = warmByteStream();
+    auto consumer = std::make_shared<WarmConsumer>();
+    auto handle = open(ordinary, consumer, warmClient(false));
+    add(ordinary, handle);
+    admitWarm(ordinary, warmEvent(ordinary.schema));
+    until(ordinary, [&] {
+        return consumer->retained.size() == 1;
+    });
+    const auto first = ordinary.queue.resources(handle)->recordBytes;
+    until(ordinary, [&] {
+        return consumer->retained.size() == 2;
+    });
+    result.ordinary = ordinary.queue.resources(handle)->recordBytes - first;
+
+    return result;
+}
+} // namespace
+
+TEST_CASE("byte STREAM plans cold and retained warm backings in one paid range") {
+    const auto geometry = warmRunGeometry();
+    REQUIRE(geometry.both > geometry.one);
+    const auto residual = geometry.both - geometry.one;
+    // A false first-only Run cannot be repaired by an ordinary shared record or a copied second row.
+    REQUIRE(residual < geometry.ordinary);
+    REQUIRE(residual < 4096 * sizeof(char16_t) + 4096);
+    int displaced = 0;
+    bool oneShort = false;
+    SUBCASE("the same ledger retains the warm second backing") {
+    }
+    SUBCASE("another Mux retains the global weak hint") {
+        displaced = 1;
+    }
+    SUBCASE("another Mux releases the global weak hint") {
+        displaced = 2;
+    }
+    SUBCASE("one byte below every available representation is real pressure") {
+        oneShort = true;
+    }
+    auto f = std::optional<Fixture>(warmByteStream(geometry.both - oneShort, 65536));
+    auto consumer = std::make_shared<PausedWarmConsumer>();
+    auto limits = warmClient(true);
+    limits.recordBytes = geometry.both - oneShort;
+    limits.batchRecordBytes = 65536;
+    auto handle = open(*f, consumer, limits);
+    REQUIRE(f->queue.resources(handle)->queueSlots == 1);
+    add(*f, handle);
+    auto work = liveTurn();
+    auto created = p::detail::LocalEventOwner::create(liveLimits(), work);
+    REQUIRE(created);
+    auto source = std::optional<p::detail::LocalEventOwner>(std::move(*created));
+    auto first = warmBacking(42), second = warmBacking(43);
+    const auto *firstFields = first->fields().data(), *secondFields = second->fields().data();
+    admitWarm(*f, warmAliases(f->schema, *source, {second}));
+    until(*f, [&] {
+        return consumer->retained.size() == 1;
+    });
+    queueWarm(*f, handle, 0);
+    CHECK(f->queue.resources(handle)->recordBytes == geometry.retained);
+    std::optional<Fixture> peer;
+    auto other = std::make_shared<WarmConsumer>();
+
+    if (displaced) {
+        peer.emplace(warmByteStream());
+        auto q = queueLimits();
+        q.clients = 2;
+        q.sourceRecords = q.routeRecords = q.batchRecords = q.cleanupRecords = q.dataItems = q.batchOwners = 0;
+        q.resourcePolicy = m::QueueByteResourcePolicy{65536, 512};
+        auto create = turn();
+        auto queue = m::MuxQueue::createStream(f->schema, muxLimits(), desiredLimits(),
+                                               {0, 0, 4 * 1024 * 1024, 8 * 1024 * 1024, s::StreamByteResourcePolicy{}},
+                                               q, create);
+        REQUIRE(queue);
+        peer->schema = f->schema;
+        peer->queue = std::move(*queue);
+        auto b = open(*peer, other, warmClient(true));
+        add(*peer, b);
+        admitWarm(*peer, warmAliases(f->schema, *source, {second}));
+        until(*peer, [&] {
+            return other->retained.size() == 1;
+        });
+        queueWarm(*peer, b, 0);
+
+        if (displaced == 2) {
+            other->retained.clear();
+            CHECK(peer->queue.resources().recordBytes == 0);
+        }
+    }
+
+    admitWarm(*f, warmAliases(f->schema, *source, {first, second}));
+    queueWarm(*f, handle, 2);
+
+    if (oneShort) {
+        until(*f, [&] {
+            return handle.terminal().has_value();
+        });
+        REQUIRE(handle.terminal()->primary);
+        CHECK(handle.terminal()->primary->error == m::QueueError::RESOURCE_LIMIT);
+        CHECK(consumer->values == std::vector<std::int64_t>{43});
+    } else {
+        REQUIRE_FALSE(handle.terminal());
+        CHECK(f->queue.resources(handle)->queuedRecords == 2);
+        CHECK(f->queue.resources(handle)->recordBytes == geometry.both);
+        consumer->pause = false;
+        REQUIRE(handle.requestResume() == m::ControlAdmission::RECORDED);
+        until(*f, [&] {
+            return consumer->values.size() == 3;
+        });
+        CHECK(consumer->values == std::vector<std::int64_t>{43, 42, 43});
+        REQUIRE(consumer->retained.size() == 2);
+        REQUIRE(consumer->retained.back().records().size() == 2);
+        CHECK(consumer->retained.back().records()[0].typedValues.data() == firstFields);
+        CHECK(consumer->retained.back().records()[1].typedValues.data() == secondFields);
+    }
+
+    source.reset();
+    first.reset();
+    second.reset();
+    peer.reset();
+    f.reset();
+    REQUIRE(consumer->retained.front().records()[0].typedValues.data() == secondFields);
+    CHECK(consumer->retained.front().records()[0].typedValues[1].units->size() == 4096);
+    CHECK(consumer->retained.front().records()[0].typedValues[2].bytes->front() == std::byte{0x81});
+    auto old = std::move(consumer->retained.front());
+    std::thread release([batch = std::move(old)]() mutable {
+        batch = {};
+    });
+    release.join();
+
+    if (!oneShort)
+        CHECK(consumer->retained.back().records()[1].typedValues[0].raw == 43);
+}
+
+TEST_CASE("byte STREAM cold backing prepays all configured client slots before allocation") {
+    std::array<std::size_t, 2> charged{};
+    std::size_t scenario = 0;
+
+    for (const auto registrations : {2U, 4U}) {
+        auto f = warmByteStream(4 * 1024 * 1024, 65536, registrations);
+        auto consumer = std::make_shared<WarmConsumer>();
+        auto handle = open(f, consumer, warmClient(true));
+        add(f, handle);
+        auto create = liveTurn();
+        auto source = p::detail::LocalEventOwner::create(liveLimits(), create);
+        REQUIRE(source);
+        admitWarm(f, warmAliases(f.schema, *source, {warmBacking(42)}));
+        prepareWarm(f);
+        const auto before = f.queue.resources();
+        auto work = turn();
+        const auto initial = work.visits;
+        allocationAllowance = allocationRequests = 0;
+        allocationWork = &work;
+        allocationFault = true;
+        const auto failed = f.queue.progressWithoutCallbacks(work);
+        allocationFault = false;
+        allocationWork = nullptr;
+        REQUIRE_FALSE(failed);
+        REQUIRE(failed.error().error == m::QueueError::ALLOCATION_FAILURE);
+        REQUIRE(allocationRequests == 1);
+        charged[scenario++] = initial - allocationVisits;
+        work = turn();
+        work.visits = initial - allocationVisits - 1;
+        allocationAllowance = allocationRequests = 0;
+        allocationFault = true;
+        const auto limited = f.queue.progressWithoutCallbacks(work);
+        allocationFault = false;
+        REQUIRE_FALSE(limited);
+        CHECK(limited.error().error == m::QueueError::WORK_LIMIT);
+        CHECK(allocationRequests == 0);
+        CHECK(f.queue.resources().recordBytes == before.recordBytes);
+        CHECK(f.queue.resources(handle)->recordBytes == 0);
+        CHECK(f.queue.resources(handle)->queuedRecords == 0);
+        CHECK(m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 1);
+        until(f, [&] {
+            return consumer->values.size() == 1;
+        });
+        CHECK(consumer->values == std::vector<std::int64_t>{42});
+    }
+
+    // Existing watermark arbitration visits each client once; cache initialization and disposal add two visits.
+    constexpr std::size_t ADDED_CLIENTS = 4 - 2;
+    CHECK(charged[1] - charged[0] == ADDED_CLIENTS + 2 * ADDED_CLIENTS);
+}
+
+TEST_CASE("byte STREAM multi-backing plan rolls back every node lease and final range request") {
+    // Each cold group requests owner/control, configured cache array, index node and client lease.
+    // The final Run requests its control and two exact arrays only after both groups are pinned.
+    constexpr std::size_t COLD_GROUP_REQUESTS = 4;
+    constexpr std::size_t RUN_REQUESTS = 3;
+
+    for (std::size_t failure = 0; failure < 2 * COLD_GROUP_REQUESTS + RUN_REQUESTS; ++failure) {
+        INFO("allocation boundary=", failure);
+        auto f = warmByteStream(4 * 1024 * 1024, 65536);
+        auto consumer = std::make_shared<WarmConsumer>();
+        auto handle = open(f, consumer, warmClient(true));
+        add(f, handle);
+        auto create = liveTurn();
+        auto source = p::detail::LocalEventOwner::create(liveLimits(), create);
+        REQUIRE(source);
+        admitWarm(f, warmAliases(f.schema, *source, {warmBacking(42), warmBacking(43)}));
+        prepareWarm(f);
+        const auto before = f.queue.resources();
+        const auto client = f.queue.resources(handle);
+        auto work = turn();
+        allocationAllowance = failure;
+        allocationRequests = 0;
+        recordQuotaProbe = &f.queue;
+        observedRecordPeak = 0;
+        allocationFault = true;
+        const auto failed = f.queue.progressWithoutCallbacks(work);
+        allocationFault = false;
+        recordQuotaProbe = nullptr;
+        REQUIRE_FALSE(failed);
+        CHECK(failed.error().error == m::QueueError::ALLOCATION_FAILURE);
+        CHECK(allocationRequests == failure + 1);
+
+        if (failure >= COLD_GROUP_REQUESTS)
+            CHECK(observedRecordPeak > before.recordBytes);
+
+        CHECK(f.queue.resources().recordBytes == before.recordBytes);
+        CHECK(f.queue.resources().dataItems == before.dataItems);
+        CHECK(f.queue.resources(handle)->recordBytes == client->recordBytes);
+        CHECK(f.queue.resources(handle)->recordOwners == client->recordOwners);
+        CHECK(f.queue.resources(handle)->queuedRecords == 0);
+        CHECK(m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 2);
+        CHECK(consumer->values.empty());
+        until(f, [&] {
+            return consumer->values.size() == 2;
+        });
+        CHECK(consumer->values == std::vector<std::int64_t>{42, 43});
+        consumer->retained.clear();
+        CHECK(f.queue.resources().recordBytes == 0);
+        CHECK_FALSE(handle.terminal());
+    }
+}
+
+TEST_CASE("byte STREAM index node allocation permits new_handler to release a previous owner") {
+    auto f = warmByteStream(4 * 1024 * 1024, 65536);
+    auto consumer = std::make_shared<WarmConsumer>();
+    auto handle = open(f, consumer, warmClient(true));
+    add(f, handle);
+    auto create = liveTurn();
+    auto source = p::detail::LocalEventOwner::create(liveLimits(), create);
+    REQUIRE(source);
+    admitWarm(f, warmAliases(f.schema, *source, {warmBacking(41)}));
+    until(f, [&] {
+        return consumer->retained.size() == 1;
+    });
+    queueWarm(f, handle, 0);
+    REQUIRE(f.queue.resources(handle)->recordBytes > 0);
+    admitWarm(f, warmAliases(f.schema, *source, {warmBacking(42)}));
+    prepareWarm(f);
+
+    struct HandlerGuard {
+        std::new_handler previous;
+
+        HandlerGuard(std::vector<m::OwnedMuxBatch> &batches)
+            : previous(std::set_new_handler(+[] {
+                  handlerReleased = true;
+                  handlerBatches->clear();
+              })) {
+            handlerBatches = &batches;
+            handlerReleased = false;
+            handlerRequests = 0;
+            // Cold owner/control and cache-array requests precede the exact prepared index node.
+            handlerRequest = 3;
+        }
+
+        ~HandlerGuard() {
+            handlerRequest = 0;
+            handlerBatches = nullptr;
+            std::set_new_handler(previous);
+        }
+    };
+
+    auto work = turn();
+    const auto step = [&] {
+        HandlerGuard guard(consumer->retained);
+
+        return f.queue.progressWithoutCallbacks(work);
+    }();
+    REQUIRE(step);
+    CHECK(handlerReleased);
+    CHECK(consumer->retained.empty());
+    CHECK(f.queue.resources(handle)->queuedRecords == 1);
+    until(f, [&] {
+        return consumer->values.size() == 2;
+    });
+    CHECK(consumer->values == std::vector<std::int64_t>{41, 42});
+    consumer->retained.clear();
+    CHECK(f.queue.resources().recordBytes == 0);
+}
+
+TEST_CASE("byte STREAM comparator WORK rolls back a prepared index node outside its lock") {
+    bool releasePrevious = false;
+    SUBCASE("all previous reservations remain unchanged") {
+    }
+    SUBCASE("node failure cleanup releases the previous owner reentrantly") {
+        releasePrevious = true;
+    }
+    auto f = warmByteStream(4 * 1024 * 1024, 65536);
+    auto consumer = std::make_shared<WarmConsumer>();
+    auto handle = open(f, consumer, warmClient(true));
+    add(f, handle);
+    auto create = liveTurn();
+    auto source = p::detail::LocalEventOwner::create(liveLimits(), create);
+    REQUIRE(source);
+    admitWarm(f, warmAliases(f.schema, *source, {warmBacking(41)}));
+    until(f, [&] {
+        return consumer->retained.size() == 1;
+    });
+    queueWarm(f, handle, 0);
+    const auto before = f.queue.resources().recordBytes;
+    const auto clientBefore = f.queue.resources(handle)->recordBytes;
+    admitWarm(f, warmAliases(f.schema, *source, {warmBacking(42)}));
+    prepareWarm(f);
+    auto work = turn();
+    const auto initial = work.visits;
+    // Fail exactly at node preparation to observe paid work immediately before authoritative insertion.
+    allocationAllowance = 2;
+    allocationRequests = 0;
+    allocationVisitRequest = 3;
+    allocationWork = &work;
+    allocationFault = true;
+    const auto measured = f.queue.progressWithoutCallbacks(work);
+    allocationFault = false;
+    allocationWork = nullptr;
+    allocationVisitRequest = 1;
+    REQUIRE_FALSE(measured);
+    REQUIRE(measured.error().error == m::QueueError::ALLOCATION_FAILURE);
+    REQUIRE(allocationRequests == 3);
+    REQUIRE(f.queue.resources().recordBytes == before);
+    work = turn();
+    work.visits = initial - allocationVisits;
+    allocationAllowance = std::numeric_limits<std::size_t>::max();
+    allocationRequests = 0;
+    handlerBatches = &consumer->retained;
+    handlerReleased = false;
+    releaseOnRequest = releasePrevious ? 3 : 0;
+    allocationFault = true;
+    const auto failed = f.queue.progressWithoutCallbacks(work);
+    allocationFault = false;
+    releaseOnRequest = 0;
+    releaseOnDelete = nullptr;
+    handlerBatches = nullptr;
+    REQUIRE_FALSE(failed);
+    CHECK(failed.error().error == m::QueueError::WORK_LIMIT);
+    CHECK(allocationRequests == 3);
+    CHECK(handlerReleased == releasePrevious);
+    CHECK(f.queue.resources().recordBytes == (releasePrevious ? 0 : before));
+    CHECK(f.queue.resources(handle)->recordBytes == (releasePrevious ? 0 : clientBefore));
+    CHECK(f.queue.resources(handle)->queuedRecords == 0);
+    CHECK(m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 1);
+    CHECK(consumer->values == std::vector<std::int64_t>{41});
+    until(f, [&] {
+        return consumer->values.size() == 2;
+    });
+    CHECK(consumer->values == std::vector<std::int64_t>{41, 42});
+    consumer->retained.clear();
+    CHECK(f.queue.resources().recordBytes == 0);
+}
+
+TEST_CASE("byte STREAM index discovery tolerates concurrent final release of the previous alias") {
+    auto f = warmByteStream(4 * 1024 * 1024, 65536);
+    auto consumer = std::make_shared<WarmConsumer>();
+    auto handle = open(f, consumer, warmClient(true));
+    add(f, handle);
+    auto create = liveTurn();
+    auto source = p::detail::LocalEventOwner::create(liveLimits(), create);
+    REQUIRE(source);
+    const auto backing = warmBacking(43);
+    const auto *fields = backing->fields().data();
+    admitWarm(f, warmAliases(f.schema, *source, {backing}));
+    until(f, [&] {
+        return consumer->retained.size() == 1;
+    });
+    queueWarm(f, handle, 0);
+    constexpr std::size_t RELEASE_ROUNDS = 32;
+
+    for (std::size_t round = 0; round < RELEASE_ROUNDS; ++round) {
+        // The batch hint is optional; clearing it forces authoritative per-ledger discovery.
+        backing->queueAccounting().store({});
+        admitWarm(f, warmAliases(f.schema, *source, {backing}));
+        prepareWarm(f);
+        auto previous = std::move(consumer->retained);
+        std::atomic<bool> start = false;
+        std::thread release([batches = std::move(previous), &start]() mutable {
+            while (!start.load(std::memory_order_acquire))
+                std::this_thread::yield();
+
+            batches.clear();
+        });
+        auto work = turn();
+        start.store(true, std::memory_order_release);
+        const auto step = f.queue.progressWithoutCallbacks(work);
+        release.join();
+        REQUIRE(step);
+        REQUIRE(f.queue.resources(handle)->queuedRecords == 1);
+        until(f, [&] {
+            return consumer->values.size() == round + 2;
+        });
+        queueWarm(f, handle, 0);
+        REQUIRE(consumer->retained.size() == 1);
+        CHECK(consumer->retained.front().records()[0].typedValues.data() == fields);
+        CHECK_FALSE(handle.terminal());
+    }
+
+    CHECK(consumer->values == std::vector<std::int64_t>(RELEASE_ROUNDS + 1, 43));
+    consumer->retained.clear();
+    CHECK(f.queue.resources().recordBytes == 0);
+    CHECK(f.queue.resources().dataItems == 0);
+}
+
+TEST_CASE("byte STREAM receive admission includes index node in complete range capacity") {
+    const auto measure = [](bool sharing) {
+        auto f = byteStream();
+        auto receiver = std::make_shared<Recorder>();
+        receiver->retain = true;
+        auto limits = byteClient(2);
+        limits.batchRecordBytes = sharing ? 65536 : 1;
+        auto handle = open(f, receiver, limits);
+        add(f, handle);
+        send(f, {{0, u"ALPHA", 1, 10, 0}, {0, u"ALPHA", 2, 11, 0}}, true);
+        queueWarm(f, handle, 2);
+        REQUIRE_FALSE(handle.terminal());
+        const auto bytes = f.queue.resources(handle)->recordBytes;
+        until(f, [&] {
+            return receiver->values.size() == 2;
+        });
+        CHECK(receiver->values == std::vector<std::int64_t>{10, 11});
+
+        return bytes;
+    };
+    const auto shared = measure(true), copied = measure(false);
+    REQUIRE(copied < shared);
+    bool oneShort = false;
+    SUBCASE("exact complete shared owner and both row controls fit") {
+    }
+    SUBCASE("consumer one byte short copies both selected rows") {
+        oneShort = true;
+    }
+    const auto capacity = shared - oneShort;
+    REQUIRE(copied <= capacity);
+    auto f = byteStream();
+    auto receiver = std::make_shared<Recorder>();
+    receiver->retain = receiver->pause = true;
+    auto limits = byteClient(2);
+    limits.recordBytes = capacity;
+    limits.batchRecordBytes = 65536;
+    auto handle = open(f, receiver, limits);
+    add(f, handle);
+    const Input rows[]{{0, u"ALPHA", 1, 10, 0}, {0, u"ALPHA", 2, 11, 0}};
+    auto event = admit(f.live, data(rows, 15));
+    auto original = p::detail::SharedRecordAccess::retain(event, event.records().front());
+    REQUIRE(original);
+    REQUIRE(original->selectionSensitive());
+    admitWarm(f, std::move(event));
+    until(f, [&] {
+        return receiver->values.size() == 2 || handle.terminal().has_value();
+    });
+    REQUIRE_FALSE(handle.terminal());
+    CHECK(receiver->values == std::vector<std::int64_t>{10, 11});
+    REQUIRE(receiver->retained.size() == 1);
+    REQUIRE(receiver->retained.front().records().size() == 2);
+    const auto &delivered = receiver->retained.front().records();
+    CHECK((delivered[0].typedValues.data() == original->fields().data()) == !oneShort);
+    CHECK((delivered[0].symbol.data() == original->symbol().data()) == !oneShort);
+    CHECK(f.queue.resources(handle)->recordBytes == (oneShort ? copied : shared));
+    receiver->retained.clear();
+    CHECK(f.queue.resources(handle)->recordBytes == 0);
+    CHECK(f.queue.resources().recordBytes == 0);
+}
+
+TEST_CASE("byte STREAM packed field shape and arena geometry both require prepaid visits") {
+    auto f = warmByteStream(4 * 1024 * 1024, 65536);
+    auto receiver = std::make_shared<WarmConsumer>();
+    auto handle = open(f, receiver, warmClient(true));
+    add(f, handle);
+    auto create = liveTurn();
+    auto source = p::detail::LocalEventOwner::create(liveLimits(), create);
+    REQUIRE(source);
+    const auto payload = warmBacking(42);
+    admitWarm(f, warmAliases(f.schema, *source, {payload}));
+    prepareWarm(f);
+
+    for (bool exact : {false, true}) {
+        auto work = turn();
+        work.fields = 2 * payload->fields().size() - !exact;
+        allocationAllowance = allocationRequests = 0;
+        allocationFault = true;
+        const auto result = f.queue.progressWithoutCallbacks(work);
+        allocationFault = false;
+        REQUIRE_FALSE(result);
+        CHECK(result.error().error == (exact ? m::QueueError::ALLOCATION_FAILURE : m::QueueError::WORK_LIMIT));
+        CHECK(allocationRequests == (exact ? 1 : 0));
+        CHECK(f.queue.resources().recordBytes == 0);
+        CHECK(f.queue.resources(handle)->recordBytes == 0);
+        CHECK(f.queue.resources(handle)->queuedRecords == 0);
+        CHECK(m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 1);
+    }
+
+    until(f, [&] {
+        return receiver->values.size() == 1;
+    });
+    CHECK(receiver->values == std::vector<std::int64_t>{42});
+    receiver->retained.clear();
+    CHECK(f.queue.resources().recordBytes == 0);
+}
+
+namespace {
+/** Internal preparation witness: preparation owns no delivery completion. */
+struct PreOfferWitness : m::detail::QueuePreOffer {
+    std::size_t attempts = 0, aborts = 0, armed = 0;
+    std::size_t occupied = 2;
+    bool workRefusal = false;
+    bool current = true;
+    std::vector<std::vector<std::int64_t>> candidates;
+    std::vector<std::vector<c::DeliveryProjectionMask>> masks;
+    std::function<void()> duringPreparation;
+    std::mutex fenceMutex;
+    std::vector<std::size_t> backingBytes;
+
+    std::expected<bool, m::QueueFailure> prepare(const m::detail::QueuePreOfferSelection &selection,
+                                                 m::QueueWork &) override {
+        ++attempts;
+        backingBytes.push_back(selection.backingBytes());
+        std::vector<std::int64_t> values;
+        std::vector<c::DeliveryProjectionMask> projections;
+
+        for (const auto &record : selection.records()) {
+            values.push_back(record.typedValues[2].raw);
+            projections.push_back(record.projections.mask);
+        }
+
+        for (std::size_t index = 0; index < selection.rangeCount(); ++index) {
+            const auto range = selection.range(index);
+
+            for (const auto &row : range.rows) {
+                values.push_back(row.payload->fields()[2].raw);
+                projections.push_back(range.selection);
+            }
+        }
+
+        candidates.push_back(std::move(values));
+        masks.push_back(std::move(projections));
+
+        if (duringPreparation) {
+            duringPreparation();
+        }
+
+        if (workRefusal) {
+            workRefusal = false;
+
+            return std::unexpected(m::QueueFailure{m::QueueError::WORK_LIMIT, {}});
+        }
+
+        return attempts > occupied;
+    }
+
+    void commit(m::detail::QueuePreOfferCommit &token) noexcept override {
+        std::lock_guard lock(fenceMutex);
+
+        if (current && token.consume()) {
+            ++armed;
+            CHECK_FALSE(token.consume());
+        }
+    }
+
+    void abort() noexcept override {
+        ++aborts;
+    }
+};
+
+/** One predicate representation for exact callback counters across the prefix scenarios. */
+std::function<bool()> reaches(const std::size_t &counter, std::size_t value) {
+    return [&counter, value] {
+        return counter == value;
+    };
+}
+
+/** Drive the actual reseal and keep the legacy witness's complete candidate observations. */
+struct PrefixWitness : PreOfferWitness {
+    std::function<std::size_t(std::size_t, m::QueueWork &)> accept;
+    bool limitReseal = false;
+    std::size_t reservedVisits = 0;
+    std::vector<std::size_t> rangeCounts;
+    std::vector<std::size_t> viewCounts;
+
+    std::expected<std::size_t, m::QueueFailure> preparePrefix(const m::detail::QueuePreOfferSelection &selection,
+                                                              m::QueueWork &work) override {
+        const auto ready = prepare(selection, work);
+
+        if (!ready)
+            return std::unexpected(ready.error());
+
+        rangeCounts.push_back(selection.rangeCount());
+        viewCounts.push_back(selection.records().size());
+
+        const auto rows = *ready ? accept(selection.size(), work) : 0;
+
+        if (limitReseal) {
+            const auto allowance = selection.resealWork(rows).value();
+            reservedVisits = allowance.visits;
+            work.visits = allowance.visits;
+            work.bytes = allowance.bytes;
+        }
+
+        return rows;
+    }
+};
+
+/** Same final observation through ordinary and compact publisher callbacks. */
+struct PreOfferRecorder : m::detail::PublisherStreamConsumer {
+    std::vector<std::int64_t> values;
+    std::size_t calls = 0, completions = 0;
+    std::function<void()> duringCallback;
+
+    explicit PreOfferRecorder(std::shared_ptr<c::detail::DeliveryStatisticsState> statistics)
+        : PublisherStreamConsumer(std::move(statistics)) {
+    }
+
+    m::BatchAction onBatch(const m::BorrowedMuxBatch &batch) override {
+        ++calls;
+
+        if (duringCallback) {
+            duringCallback();
+        }
+
+        std::size_t weight = 0;
+
+        for (const auto &record : batch.records()) {
+            values.push_back(record.typedValues[2].raw);
+            weight += record.projections.count();
+        }
+
+        deliveryStatistics()->update([&](auto &value) {
+            value.inFlightEvents -= weight;
+            value.deliveredEvents.add(weight);
+        });
+        ++completions;
+
+        return m::BatchAction::CONTINUE;
+    }
+
+    m::BatchAction onStreamRanges(m::detail::PublisherStreamBatch batch) override {
+        ++calls;
+
+        if (duringCallback) {
+            duringCallback();
+        }
+
+        std::size_t weight = 0;
+        std::size_t rows = 0;
+
+        for (std::size_t index = 0; rows < batch.size(); ++index) {
+            const auto range = batch.range(index);
+            rows += range.rows.size();
+
+            for (const auto &row : range.rows) {
+                values.push_back(row.payload->fields()[2].raw);
+                weight += static_cast<std::size_t>(std::popcount(range.selection));
+            }
+        }
+
+        deliveryStatistics()->update([&](auto &value) {
+            value.inFlightEvents -= weight;
+            value.deliveredEvents.add(weight);
+        });
+        ++completions;
+
+        return m::BatchAction::CONTINUE;
+    }
+};
+} // namespace
+
+TEST_CASE("pre-offer retries preserve the exact ordinary and packed FIFO until one commit") {
+    bool packed = false;
+    SUBCASE("ordinary generic FIFO") {
+    }
+    SUBCASE("packed STREAM FIFO") {
+        packed = true;
+    }
+    auto f = byteStream();
+    auto statistics = std::make_shared<c::detail::DeliveryStatisticsState>();
+    auto recorder = std::make_shared<PreOfferRecorder>(statistics);
+    auto limits = byteClient(4);
+    limits.batchRecordBytes = limits.recordBytes;
+    auto work = turn();
+    auto opened = packed ? m::detail::QueueScheduleAccess::openPublisherStream(f.queue, limits, recorder, work)
+                         : f.queue.open(limits, recorder, work);
+    REQUIRE(opened);
+    auto handle = std::move(*opened);
+    const std::array desired{
+        c::SubscriptionRequest{{f.schema.recordContext(0), u"ALPHA"}, {}, c::ALL_DELIVERY_PROJECTIONS},
+        c::SubscriptionRequest{{f.schema.recordContext(0), u"BETA"}, {}, c::ALL_DELIVERY_PROJECTIONS}};
+    auto submission = submitTurn();
+    auto ticket = handle.replace(desired, submission);
+    REQUIRE(ticket);
+    until(f, [&] {
+        return ticket->result().has_value() && handle.state() == m::QueueClientState::ACTIVE;
+    });
+    auto preparation = std::make_shared<PreOfferWitness>();
+    REQUIRE(m::detail::QueueScheduleAccess::setPreOffer(f.queue, handle, preparation));
+    recorder->duringCallback = [&] {
+        REQUIRE(preparation->fenceMutex.try_lock());
+        preparation->fenceMutex.unlock();
+        CHECK(preparation->armed == 1);
+        CHECK(statistics->snapshot().inFlightEvents == 10);
+    };
+    preparation->duringPreparation = [&] {
+        CHECK(f.queue.resources(handle)->queuedRecords == 2);
+        CHECK(statistics->snapshot().pendingEvents == 10);
+        CHECK(statistics->snapshot().inFlightEvents == 0);
+        auto recursiveWork = turn();
+        const auto recursive = f.queue.progress(recursiveWork);
+        REQUIRE_FALSE(recursive);
+        CHECK(recursive.error().error == m::QueueError::REENTRANT);
+        const auto replaceHook = m::detail::QueueScheduleAccess::setPreOffer(f.queue, handle, {});
+        REQUIRE_FALSE(replaceHook);
+        CHECK(replaceHook.error().error == m::QueueError::REENTRANT);
+    };
+
+    if (packed) {
+        submitEvent(f, flatEvent(f.schema), true);
+    } else {
+        send(f, {{0, u"ALPHA", 1, 10, 0}, {0, u"BETA", 2, 20, 0}}, true);
+    }
+
+    until(f, [&] {
+        return preparation->attempts == 2;
+    });
+    const auto queued = f.queue.resources(handle);
+    REQUIRE(queued);
+    CHECK(queued->queuedRecords == 2);
+    CHECK(preparation->aborts == 2);
+    CHECK(preparation->armed == 0);
+    CHECK(statistics->snapshot().inFlightEvents == 0);
+    CHECK(recorder->calls == 0);
+
+    REQUIRE(preparation->candidates.size() == 2);
+    CHECK(preparation->candidates[0] == preparation->candidates[1]);
+    CHECK(preparation->masks[0] == preparation->masks[1]);
+    CHECK(preparation->masks[0] ==
+          std::vector<c::DeliveryProjectionMask>{c::ALL_DELIVERY_PROJECTIONS, c::ALL_DELIVERY_PROJECTIONS});
+    CHECK(preparation->backingBytes[0] == preparation->backingBytes[1]);
+    CHECK(preparation->backingBytes[0] > queued->recordBytes);
+    CHECK(f.queue.resources(handle)->batchBytes == 0);
+    preparation->workRefusal = true;
+    bool refused = false;
+
+    for (unsigned attempt = 0; attempt < 100 && !refused; ++attempt) {
+        work = turn();
+        const auto result = f.queue.progress(work);
+        refused = !result && result.error().error == m::QueueError::WORK_LIMIT;
+        REQUIRE((result || refused));
+    }
+
+    REQUIRE(refused);
+    CHECK(f.queue.resources(handle)->queuedRecords == 2);
+    CHECK(preparation->armed == 0);
+    CHECK(statistics->snapshot().inFlightEvents == 0);
+    until(f, [&] {
+        return recorder->calls == 1;
+    });
+    CHECK(preparation->armed == 1);
+    CHECK(preparation->aborts == 3);
+    CHECK(preparation->candidates.front() == preparation->candidates.back());
+    CHECK(recorder->values == (packed ? std::vector<std::int64_t>{10, 10} : std::vector<std::int64_t>{10, 20}));
+    CHECK(f.queue.resources(handle)->queuedRecords == 0);
+    CHECK(statistics->snapshot().pendingEvents == 0);
+    CHECK(statistics->snapshot().inFlightEvents == 0);
+    CHECK(recorder->completions == 1);
+}
+
+TEST_CASE("pre-offer physical prefix reseals ordinary views and shared STREAM slices before one consume") {
+    enum class Storage { ORDINARY, SHARED_VIEWS, COMPACT };
+    Storage storage = Storage::ORDINARY;
+    SUBCASE("ordinary FIFO") {
+    }
+    SUBCASE("shared run with ordinary callback views") {
+        storage = Storage::SHARED_VIEWS;
+    }
+    SUBCASE("compact publisher accepts half a single range") {
+        storage = Storage::COMPACT;
+    }
+    auto f = byteStream();
+    auto statistics = std::make_shared<c::detail::DeliveryStatisticsState>();
+    auto recorder = std::make_shared<PreOfferRecorder>(statistics);
+    auto limits = byteClient(4, storage != Storage::ORDINARY);
+    limits.batchRecordBytes = limits.recordBytes;
+    auto work = turn();
+    auto opened = storage == Storage::COMPACT
+                      ? m::detail::QueueScheduleAccess::openPublisherStream(f.queue, limits, recorder, work)
+                      : f.queue.open(limits, recorder, work);
+    REQUIRE(opened);
+    auto handle = std::move(*opened);
+    const std::array desired{
+        c::SubscriptionRequest{{f.schema.recordContext(0), u"ALPHA"}, {}, c::ALL_DELIVERY_PROJECTIONS}};
+    auto submission = submitTurn();
+    auto ticket = handle.replace(desired, submission);
+    REQUIRE(ticket);
+    until(f, [&] {
+        return ticket->result().has_value() && handle.state() == m::QueueClientState::ACTIVE;
+    });
+    auto preparation = std::make_shared<PrefixWitness>();
+    preparation->occupied = 0;
+    std::size_t response = 0;
+    bool exhaust = false;
+    std::optional<std::size_t> failAllocation;
+    preparation->accept = [&](std::size_t, m::QueueWork &w) {
+        if (exhaust)
+            w.bytes = 0;
+
+        if (failAllocation) {
+            allocationAllowance = *failAllocation;
+            allocationRequests = 0;
+            allocationFault = true;
+        }
+
+        return response;
+    };
+    REQUIRE(m::detail::QueueScheduleAccess::setPreOffer(f.queue, handle, preparation));
+    auto sourceWork = liveTurn();
+    auto source = p::detail::LocalEventOwner::create(liveLimits(), sourceWork);
+    REQUIRE(source);
+    submitEvent(f, flatEvent(f.schema, *source, 10, false, 10), true);
+    until(f, reaches(preparation->attempts, 1));
+    CHECK(preparation->armed == 0);
+    CHECK(preparation->aborts == 1);
+    REQUIRE(preparation->candidates.front() == std::vector<std::int64_t>{10, 20});
+    CHECK(preparation->viewCounts.front() == (storage == Storage::COMPACT ? 0 : 2));
+    CHECK(preparation->rangeCounts.front() == (storage == Storage::COMPACT ? 1 : 0));
+
+    const auto expectRefusal = [&](m::QueueError error) {
+        const auto attempts = preparation->attempts;
+
+        for (unsigned i = 0; i < 100 && attempts == preparation->attempts; ++i) {
+            work = turn();
+            const auto result = f.queue.progress(work);
+            allocationFault = false;
+
+            if (!result)
+                REQUIRE(result.error().error == error);
+            else
+                REQUIRE(attempts == preparation->attempts);
+        }
+
+        REQUIRE(preparation->attempts == attempts + 1);
+        CHECK(preparation->aborts == preparation->attempts);
+        CHECK(preparation->armed == 0);
+        CHECK(recorder->calls == 0);
+        CHECK(f.queue.resources(handle)->queuedRecords == 2);
+        CHECK(f.queue.resources(handle)->batchBytes == 0);
+        CHECK(statistics->snapshot().pendingEvents == 10);
+        CHECK(statistics->snapshot().inFlightEvents == 0);
+    };
+    response = 3;
+    expectRefusal(m::QueueError::INVALID_STATE);
+    response = 1;
+    exhaust = true;
+    expectRefusal(m::QueueError::WORK_LIMIT);
+    exhaust = false;
+
+    for (const auto ordinal : {0U, 1U}) {
+        failAllocation = ordinal;
+        expectRefusal(m::QueueError::ALLOCATION_FAILURE);
+        CHECK(allocationRequests == ordinal + 1);
+    }
+
+    failAllocation.reset();
+    preparation->limitReseal = true;
+    preparation->current = false;
+    until(f, reaches(preparation->attempts, 6));
+    CHECK(preparation->aborts == 6);
+    CHECK(f.queue.resources(handle)->queuedRecords == 2);
+    CHECK(f.queue.resources(handle)->batchBytes == 0);
+    preparation->current = true;
+    recorder->duringCallback = [&] {
+        CHECK(statistics->snapshot().inFlightEvents == 5);
+        CHECK(f.queue.resources(handle)->queuedRecords == 2 - recorder->calls);
+    };
+    until(f, reaches(recorder->calls, 1));
+    CHECK(preparation->attempts == 7);
+    CHECK(recorder->values == std::vector<std::int64_t>{10});
+    CHECK(statistics->snapshot().pendingEvents == 5);
+    until(f, reaches(recorder->calls, 2));
+    CHECK(preparation->candidates.back() == std::vector<std::int64_t>{20});
+    CHECK(preparation->masks.back() == std::vector<c::DeliveryProjectionMask>{c::ALL_DELIVERY_PROJECTIONS});
+    CHECK(recorder->values == std::vector<std::int64_t>{10, 20});
+    CHECK(preparation->armed == 2);
+    CHECK(recorder->completions == 2);
+    const auto cut = statistics->snapshot();
+    CHECK(cut.admittedEvents.value == 10);
+    CHECK(cut.deliveredEvents.value == cut.admittedEvents.value);
+    CHECK(cut.inFlightEvents == 0);
+    CHECK(cut.pendingEvents == 0);
+    CHECK(f.queue.resources(handle)->recordBytes == 0);
+    CHECK(f.queue.resources(handle)->batchBytes == 0);
+}
+
+TEST_CASE("pre-offer physical prefix crosses a fenced live row and a withdrawn cached TICKER row") {
+    auto f = fixture(c::SubscriptionFamily::TICKER);
+    const auto key = [&](std::u16string_view symbol) {
+        return c::SubscriptionRequest{{f.schema.recordContext(0), symbol}, {}, c::ALL_DELIVERY_PROJECTIONS};
+    };
+    const std::array keys{key(u"ALPHA"), key(u"BETA"), key(u"GAMMA"), key(u"DELTA")};
+    auto keeper = std::make_shared<Recorder>();
+    auto cache = open(f, keeper);
+    auto submit = submitTurn();
+    auto seed = cache.replace(keys, submit);
+    REQUIRE(seed);
+    until(f, [&] {
+        return seed->result().has_value() && cache.state() == m::QueueClientState::ACTIVE;
+    });
+    send(f, {{0, u"ALPHA", 1, 10}, {0, u"BETA", 1, 20}, {0, u"GAMMA", 1, 30}, {0, u"DELTA", 1, 40}});
+    until(f, [&] {
+        return keeper->values.size() == 4;
+    });
+
+    auto statistics = std::make_shared<c::detail::DeliveryStatisticsState>();
+    auto recorder = std::make_shared<PreOfferRecorder>(statistics);
+    auto handle = open(f, recorder);
+    unsigned phase = 0;
+    const auto pump = [&](bool retained, bool callbacks, const std::function<bool()> &done) {
+        ++phase;
+        INFO("phase=", phase, ", FIFO=", f.queue.resources(handle)->queuedRecords,
+             ", pending=", statistics->snapshot().pendingEvents, ", callback count=", recorder->calls);
+
+        for (unsigned i = 0; i < 2000 && !done(); ++i) {
+            auto work = turn();
+
+            if (!callbacks)
+                work.callbacks = 0;
+
+            const auto result = retained ? f.queue.progressRetainedCache(work) : f.queue.progress(work);
+
+            if (!result) {
+                REQUIRE_FALSE(callbacks);
+                REQUIRE(result.error().error == m::QueueError::WORK_LIMIT);
+                auto skip = turn();
+                REQUIRE(f.queue.progressWithoutCallbacks(skip));
+            }
+        }
+
+        REQUIRE(done());
+    };
+    const auto addInitial = [&](std::size_t index, std::size_t count) {
+        auto credit = submitTurn();
+        auto ticket = handle.add(std::span(keys).subspan(index, 1), credit);
+        REQUIRE(ticket);
+        pump(true, false, [&] {
+            return ticket->result().has_value() && f.queue.resources(handle)->queuedRecords == count;
+        });
+        REQUIRE(ticket->result()->status == m::CommandStatus::APPLIED);
+    };
+
+    const auto waitRows = [&](std::size_t count) {
+        pump(false, false, [&, count] {
+            return f.queue.resources(handle)->queuedRecords == count;
+        });
+    };
+    addInitial(0, 1);
+    send(f, {{0, u"ALPHA", 2, 11}}, true);
+    waitRows(2);
+    addInitial(1, 3);
+    addInitial(2, 4);
+    addInitial(3, 5);
+    // This live-only update is a fenced tail after the last retained candidate.
+    send(f, {{0, u"DELTA", 2, 41}}, true);
+    waitRows(6);
+    const std::array kept{keys[0], keys[2], keys[3]};
+    auto removed = handle.replace(kept, submit);
+    REQUIRE(removed);
+    pump(true, false, [&] {
+        return removed->result().has_value() && statistics->snapshot().pendingEvents == 25;
+    });
+    REQUIRE(removed->result()->status == m::CommandStatus::APPLIED);
+    REQUIRE(f.queue.resources(handle)->queuedRecords == 6);
+
+    auto preparation = std::make_shared<PrefixWitness>();
+    preparation->occupied = 1;
+    preparation->limitReseal = true;
+    preparation->accept = [](std::size_t count, m::QueueWork &) {
+        return std::min<std::size_t>(2, count);
+    };
+    REQUIRE(m::detail::QueueScheduleAccess::setPreOffer(f.queue, handle, preparation));
+    pump(true, true, reaches(preparation->attempts, 1));
+    CHECK(preparation->aborts == 1);
+    REQUIRE(preparation->candidates.front() == std::vector<std::int64_t>{10, 30, 40});
+    CHECK(f.queue.resources(handle)->queuedRecords == 6);
+    CHECK(statistics->snapshot().inFlightEvents == 0);
+    pump(true, true, reaches(recorder->calls, 1));
+    REQUIRE(recorder->values == std::vector<std::int64_t>{10, 30});
+    CHECK(preparation->reservedVisits == 2 * 4 + 3 * 2); // Four FIFO slots to reach two selected rows.
+    CHECK(f.queue.resources(handle)->queuedRecords == 2);
+    CHECK(statistics->snapshot().pendingEvents == 10);
+    CHECK(statistics->snapshot().discardedEvents.value == 10);
+    pump(true, true, reaches(recorder->calls, 2));
+    CHECK(recorder->values == std::vector<std::int64_t>{10, 30, 40});
+    CHECK(preparation->armed == 2);
+    CHECK(preparation->attempts == 3);
+    const auto cut = statistics->snapshot();
+    CHECK(cut.pendingEvents == 0);
+    CHECK(cut.inFlightEvents == 0);
+    CHECK(cut.deliveredEvents.value == 15);
+    CHECK(cut.admittedEvents.value == cut.discardedEvents.value + cut.deliveredEvents.value);
+    handle.requestStop(m::StopMode::GRACEFUL);
+    until(f, [&] {
+        return handle.terminal().has_value();
+    });
+    const auto counts = handle.terminal()->counts;
+    CHECK(counts.withdrawn == 1);
+    CHECK(counts.discarded == 2);
+    CHECK(counts.callbackCompletedRecords == 3);
+}
+
+TEST_CASE("pre-offer stale adapter fences cannot consume or arm a prepared completion") {
+    {
+        auto f = fixture(c::SubscriptionFamily::STREAM);
+        auto statistics = std::make_shared<c::detail::DeliveryStatisticsState>();
+        auto recorder = std::make_shared<PreOfferRecorder>(statistics);
+        auto handle = open(f, recorder);
+        add(f, handle);
+        auto preparation = std::make_shared<PreOfferWitness>();
+        preparation->occupied = 0;
+        preparation->duringPreparation = [&] {
+            preparation->current = false;
+        };
+        REQUIRE(m::detail::QueueScheduleAccess::setPreOffer(f.queue, handle, preparation));
+        send(f, {{0, u"ALPHA", 1, 10, 0}, {0, u"ALPHA", 2, 20, 0}}, true);
+        until(f, [&] {
+            return preparation->attempts == 1;
+        });
+        CHECK(preparation->armed == 0);
+        CHECK(preparation->aborts == 1);
+        CHECK(recorder->calls == 0);
+        CHECK(recorder->completions == 0);
+        CHECK(f.queue.resources(handle)->queuedRecords == 2);
+        CHECK(f.queue.resources(handle)->batchBytes == 0);
+        CHECK(statistics->snapshot().inFlightEvents == 0);
+        CHECK(statistics->snapshot().pendingEvents == 2);
+        preparation->duringPreparation = {};
+        preparation->current = true;
+        until(f, [&] {
+            return recorder->calls == 1;
+        });
+        CHECK(preparation->armed == 1);
+        CHECK(recorder->values == std::vector<std::int64_t>{10, 20});
+        CHECK(recorder->completions == 1);
+        CHECK(statistics->snapshot().inFlightEvents == 0);
+    }
+}
+
+TEST_CASE("pre-offer queue abort arriving during preparation leaves the FIFO for lifecycle cleanup") {
+    bool contextStop = false;
+    SUBCASE("registration abort") {
+    }
+    SUBCASE("whole queue abort") {
+        contextStop = true;
+    }
+    auto f = fixture(c::SubscriptionFamily::STREAM);
+    auto statistics = std::make_shared<c::detail::DeliveryStatisticsState>();
+    auto recorder = std::make_shared<PreOfferRecorder>(statistics);
+    auto handle = open(f, recorder);
+    add(f, handle);
+    auto preparation = std::make_shared<PreOfferWitness>();
+    preparation->occupied = 0;
+    preparation->duringPreparation = [&] {
+        if (contextStop) {
+            f.queue.requestStop(m::StopMode::ABORT);
+        } else {
+            CHECK(handle.requestStop(m::StopMode::ABORT) == m::ControlAdmission::RECORDED);
+        }
+    };
+    REQUIRE(m::detail::QueueScheduleAccess::setPreOffer(f.queue, handle, preparation));
+    send(f, {{0, u"ALPHA", 1, 10, 0}, {0, u"ALPHA", 2, 20, 0}}, true);
+    until(f, [&] {
+        return preparation->attempts == 1;
+    });
+    CHECK(f.queue.resources(handle)->queuedRecords == 2);
+    CHECK(preparation->armed == 0);
+    CHECK(preparation->aborts == 1);
+    CHECK(recorder->completions == 0);
+    CHECK(statistics->snapshot().inFlightEvents == 0);
+    until(f, [&] {
+        return handle.terminal().has_value();
+    });
+    CHECK(recorder->calls == 0);
+    CHECK(recorder->completions == 0);
+    CHECK(handle.terminal()->counts.callbackStartedBatches == 0);
+    CHECK(handle.terminal()->counts.discarded == 2);
+}
+
+TEST_CASE("pre-offer prefix liability includes every backing pinned by the complete packed run") {
+    auto f = fixture(c::SubscriptionFamily::STREAM);
+    auto statistics = std::make_shared<c::detail::DeliveryStatisticsState>();
+    auto recorder = std::make_shared<PreOfferRecorder>(statistics);
+    auto limits = clientLimits();
+    limits.compactRecordArena = true;
+    limits.batchRecords = 1;
+    auto work = turn();
+    auto opened = m::detail::QueueScheduleAccess::openPublisherStream(f.queue, limits, recorder, work);
+    REQUIRE(opened);
+    auto handle = std::move(*opened);
+    add(f, handle);
+    auto preparation = std::make_shared<PreOfferWitness>();
+    REQUIRE(m::detail::QueueScheduleAccess::setPreOffer(f.queue, handle, preparation));
+    auto sourceWork = liveTurn();
+    auto source = p::detail::LocalEventOwner::create(liveLimits(), sourceWork);
+    REQUIRE(source);
+    submitEvent(f, flatEvent(f.schema, *source, 10, true), true);
+    until(f, [&] {
+        return preparation->attempts == 2;
+    });
+    const auto physical = f.queue.resources(handle)->recordBytes;
+    REQUIRE(preparation->backingBytes.size() == 2);
+    CHECK(preparation->backingBytes[0] > physical);
+    CHECK(preparation->backingBytes[0] == preparation->backingBytes[1]);
+    CHECK(preparation->candidates.front() == std::vector<std::int64_t>{10});
+    CHECK(f.queue.resources(handle)->queuedRecords == 2);
+    CHECK(statistics->snapshot().inFlightEvents == 0);
+    until(f, [&] {
+        return recorder->values.size() == 2;
+    });
+    CHECK(preparation->backingBytes.front() == preparation->backingBytes.back());
+    CHECK(preparation->armed == 2);
+    CHECK(recorder->calls == 2);
+    CHECK(f.queue.resources(handle)->recordBytes == 0);
+}
+
+TEST_CASE("pre-offer preparation captures retire before terminal publication and owner destruction") {
+    bool destroyOwner = false;
+    SUBCASE("explicit registration abort") {
+    }
+    SUBCASE("queue owner destruction") {
+        destroyOwner = true;
+    }
+    auto owner = std::optional<Fixture>(fixture(c::SubscriptionFamily::STREAM));
+    auto &f = *owner;
+    auto recorder = std::make_shared<Recorder>();
+    auto handle = open(f, recorder);
+    add(f, handle);
+    auto preparation = std::make_shared<PreOfferWitness>();
+    std::weak_ptr<PreOfferWitness> lifetime = preparation;
+    REQUIRE(m::detail::QueueScheduleAccess::setPreOffer(f.queue, handle, preparation));
+    preparation.reset();
+    REQUIRE_FALSE(lifetime.expired());
+
+    if (destroyOwner) {
+        owner.reset();
+    } else {
+        REQUIRE(handle.requestStop(m::StopMode::ABORT) == m::ControlAdmission::RECORDED);
+        until(f, [&] {
+            return handle.terminal().has_value();
+        });
+    }
+
+    CHECK(lifetime.expired());
+    CHECK(handle.terminal().has_value());
+}
+
+TEST_CASE("pre-offer ordinary shared rows price the physical owner graph once at exact and one-short grants") {
+    bool oneShort = false;
+    SUBCASE("exact physical graph grant admits both views") {
+    }
+    SUBCASE("one byte short leaves both views queued") {
+        oneShort = true;
+    }
+    bool shared = true;
+    SUBCASE("two views retain one source frame") {
+    }
+    SUBCASE("two independent physical row arenas") {
+        shared = false;
+    }
+    auto f = byteStream();
+    auto recorder = std::make_shared<Recorder>();
+    recorder->retain = true;
+    auto limits = byteClient(4);
+    limits.compactRecordArena = shared;
+    limits.batchRecordBytes = limits.recordBytes;
+    auto handle = open(f, recorder, limits);
+    add(f, handle);
+    const Input rows[]{{0, u"ALPHA", 1, 10, 0}, {0, u"ALPHA", 2, 11, 0}};
+    auto event = admit(f.live, data(rows, 15));
+    REQUIRE(event.records().size() == 2);
+    const std::array originals{p::detail::SharedRecordAccess::retain(event, event.records()[0]),
+                               p::detail::SharedRecordAccess::retain(event, event.records()[1])};
+    REQUIRE(originals[0]);
+    REQUIRE(originals[1]);
+    CHECK(originals[0]->batchIdentity() == originals[1]->batchIdentity());
+    admitWarm(f, std::move(event));
+    queueWarm(f, handle, 2);
+
+    struct GraphPreparation : m::detail::QueuePreOffer {
+        Fixture &fixture;
+        const m::MuxHandle &handle;
+        const std::array<WarmPayload, 2> &originals;
+        bool oneShort, shared;
+        std::size_t attempts = 0, aborts = 0, expectedBytes = 0;
+        bool armed = false;
+        std::shared_ptr<c::detail::RecordByteState> grant;
+        c::detail::RecordByteReservation reservation;
+        std::optional<c::detail::RecordBlockError> refusal;
+
+        GraphPreparation(Fixture &source, const m::MuxHandle &client, const std::array<WarmPayload, 2> &rows,
+                         bool shortGrant, bool sharedRows)
+            : fixture(source), handle(client), originals(rows), oneShort(shortGrant), shared(sharedRows) {
+        }
+
+        std::expected<bool, m::QueueFailure> prepare(const m::detail::QueuePreOfferSelection &selection,
+                                                     m::QueueWork &) override {
+            ++attempts;
+            REQUIRE(selection.records().size() == 2);
+            CHECK(selection.rangeCount() == 0);
+            CHECK((selection.records()[0].typedValues.data() == originals[0]->fields().data()) == shared);
+            CHECK((selection.records()[1].typedValues.data() == originals[1]->fields().data()) == shared);
+            const auto actual = fixture.queue.resources(handle);
+            REQUIRE(actual);
+            // These are the independently maintained physical allocator-domain counters, not logical arenaSize.
+            expectedBytes = actual->recordBytes + actual->batchBytes;
+            CHECK(selection.backingBytes() == expectedBytes);
+
+            if (!grant) {
+                grant = std::make_shared<c::detail::RecordByteState>(expectedBytes - oneShort);
+            }
+
+            const auto admitted = grant->tryReserve(selection.backingBytes());
+
+            if (!admitted) {
+                refusal = admitted.error();
+
+                return false;
+            }
+
+            reservation = c::detail::RecordByteReservation::adopt(grant, selection.backingBytes());
+
+            return true;
+        }
+
+        void commit(m::detail::QueuePreOfferCommit &token) noexcept override {
+            armed = token.consume();
+        }
+
+        void abort() noexcept override {
+            ++aborts;
+            reservation = {};
+        }
+    };
+
+    auto preparation = std::make_shared<GraphPreparation>(f, handle, originals, oneShort, shared);
+    REQUIRE(m::detail::QueueScheduleAccess::setPreOffer(f.queue, handle, preparation));
+    until(f, [&] {
+        return preparation->attempts == 1;
+    });
+
+    if (oneShort) {
+        CHECK_FALSE(preparation->armed);
+        CHECK(recorder->values.empty());
+        CHECK(f.queue.resources(handle)->queuedRecords == 2);
+        CHECK(preparation->aborts == 1);
+        REQUIRE(preparation->refusal);
+        CHECK(*preparation->refusal == c::detail::RecordBlockError::CAPACITY_EXCEEDED);
+        CHECK(preparation->grant->used.load() == 0);
+        preparation->grant = std::make_shared<c::detail::RecordByteState>(preparation->expectedBytes);
+        until(f, [&] {
+            return preparation->attempts == 2;
+        });
+    }
+
+    CHECK(preparation->armed);
+    CHECK(recorder->values == std::vector<std::int64_t>{10, 11});
+    CHECK(recorder->retained.size() == 1);
+    CHECK(f.queue.resources(handle)->queuedRecords == 0);
+    CHECK(preparation->grant->used.load() == preparation->expectedBytes);
+}
+
+TEST_CASE("pre-offer mixed compact count-profile prefix pins and prices the complete physical slab") {
+    bool selectBoth = false;
+    SUBCASE("only the first root remains after later deliveries") {
+    }
+    SUBCASE("one batch has two roots in the same slab") {
+        selectBoth = true;
+    }
+    auto f = fixture(c::SubscriptionFamily::STREAM);
+    auto recorder = std::make_shared<Recorder>();
+    recorder->retain = true;
+    auto limits = clientLimits();
+    limits.compactRecordArena = true;
+    limits.batchRecords = selectBoth ? 2 : 1;
+    auto handle = open(f, recorder, limits);
+    auto peer = std::make_shared<Recorder>();
+    auto peerHandle = open(f, peer);
+    add(f, handle);
+    add(f, peerHandle);
+    auto preparation = std::make_shared<PreOfferWitness>();
+    preparation->occupied = 0;
+    REQUIRE(m::detail::QueueScheduleAccess::setPreOffer(f.queue, handle, preparation));
+    submitEvent(f, flatEvent(f.schema), true);
+    queueWarm(f, handle, 2);
+    const auto wholeRecordGraph = f.queue.resources(handle)->recordBytes;
+    until(f, [&] {
+        return recorder->values.size() == 2 && peer->values.size() == 2;
+    });
+    REQUIRE(recorder->retained.size() == (selectBoth ? 1 : 2));
+    REQUIRE(preparation->backingBytes.size() == (selectBoth ? 1 : 2));
+    CHECK(recorder->retained[0].records().size() == (selectBoth ? 2 : 1));
+
+    if (!selectBoth) {
+        CHECK(recorder->retained[1].records().size() == 1);
+        recorder->retained.erase(recorder->retained.begin() + 1, recorder->retained.end());
+    }
+
+    const auto final = f.queue.resources(handle);
+    REQUIRE(final);
+    // Only the first delivered root remains. Its allocator still pins the whole shared slab request.
+    CHECK(final->queuedRecords == 0);
+    CHECK(final->recordBytes == wholeRecordGraph);
+    CHECK(preparation->backingBytes.front() == final->recordBytes + final->batchBytes);
+    CHECK(preparation->backingBytes.front() == preparation->backingBytes.back());
+    recorder->retained.clear();
+    CHECK(f.queue.resources(handle)->recordBytes == 0);
+    CHECK(f.queue.resources(handle)->batchBytes == 0);
+}
+
+#ifdef ORG_TTLDTOR_QDCXX_MUX_QUEUE_HAS_FEED
+namespace {
+namespace a = org::ttldtor::qdcxx::api;
+namespace d = org::ttldtor::qdcxx::api::detail;
+
+/** Real Mux token paired with the same detached pool/domain/fence as the callback execution harness. */
+struct CallbackCommitHarness final : m::detail::QueuePreOffer {
+    struct Invocation final : d::CallbackInvocation {
+        CallbackCommitHarness &h;
+        std::size_t weight = 0;
+        bool submitted = false;
+
+        explicit Invocation(CallbackCommitHarness &h) : h(h) {
+        }
+
+        ~Invocation() override {
+            if (!submitted) {
+                return;
+            }
+
+            // Reentry into the pool would deadlock if final captures were destroyed under its mutex.
+            CHECK_FALSE(h.pool->snapshot(h.slot).quiescent);
+            CHECK(h.bank->used.load() == h.packetBytes);
+            ++h.destructions;
+        }
+
+        void prepare() override {
+            ++h.prepares;
+        }
+
+        a::CallbackPostResult post(a::CallbackTask task) override {
+            ++h.posts;
+            h.task.emplace(std::move(task));
+
+            return a::CallbackPostResult::ACCEPTED;
+        }
+
+        void execute() noexcept override {
+            ++h.executions;
+        }
+
+        void finish(a::Diagnostic diagnostic) noexcept override {
+            CHECK_FALSE(h.pool->snapshot(h.slot).quiescent);
+            CHECK(h.bank->used.load() == h.packetBytes);
+            h.statistics->update([&](auto &value) {
+                value.inFlightEvents -= weight;
+
+                if (diagnostic.code == a::ErrorCode::NONE) {
+                    value.deliveredEvents.add(weight);
+                } else {
+                    value.discardedEvents.add(weight);
+                }
+            });
+            ++h.finishes;
+        }
+    };
+
+    static constexpr std::size_t PACKET_BYTES = 173;
+    std::shared_ptr<d::CallbackSlotPool> pool = std::make_shared<d::CallbackSlotPool>(1, 1);
+    std::shared_ptr<d::SubscriptionChangeDomain> domain = std::make_shared<d::SubscriptionChangeDomain>();
+    org::ttldtor::qdcxx::transport::detail::CallbackRetirementFence fence;
+    c::detail::RecordByteBudget root{8192};
+    std::shared_ptr<c::detail::RecordByteState> bank;
+    d::CallbackPacketLease lease;
+    std::unique_ptr<Invocation> packet;
+    std::optional<a::CallbackTask> task;
+    std::shared_ptr<c::detail::DeliveryStatisticsState> statistics =
+        std::make_shared<c::detail::DeliveryStatisticsState>();
+    std::size_t slot = pool->assign();
+    std::size_t packetBytes = PACKET_BYTES;
+    std::uint64_t expectedGeneration = 1;
+    bool usePrepared = false;
+    std::size_t attempts = 0, aborts = 0, commits = 0;
+    std::size_t prepares = 0, posts = 0, executions = 0, finishes = 0, destructions = 0;
+    d::CallbackSlotCommitResult result = d::CallbackSlotCommitResult::INACTIVE;
+    std::function<void()> duringPreparation;
+
+    CallbackCommitHarness() {
+        domain->continuations.resize(8);
+        domain->maximumWork = domain->remainingWork = 8;
+        pool->reserve(slot, true);
+        auto grant = d::grantCallbackBytes(root.state(), packetBytes);
+        REQUIRE(grant);
+        bank = std::move(*grant);
+        auto credit = d::reserveCallbackPacket(bank, packetBytes);
+        REQUIRE(credit);
+        lease = {domain, &fence, {}, std::move(*credit)};
+        packet = std::make_unique<Invocation>(*this);
+    }
+
+    ~CallbackCommitHarness() {
+        pool->cancel(slot, {a::ErrorCode::CALLBACK_CANCELLED, "commit-test-cleanup"});
+
+        if (packet && !pool->snapshot(slot).quiescent) {
+            pool->abortPreparation(slot);
+        }
+
+        task.reset();
+        // An unarmed preparation has no callback retirement or capture-lifetime promise.
+        packet.reset();
+    }
+
+    std::expected<bool, m::QueueFailure> prepare(const m::detail::QueuePreOfferSelection &selection,
+                                                 m::QueueWork &) override {
+        ++attempts;
+        packet->weight = 0;
+
+        for (const auto &record : selection.records()) {
+            packet->weight += record.projections.count();
+        }
+
+        if (duringPreparation) {
+            duringPreparation();
+        }
+
+        return true;
+    }
+
+    void commit(m::detail::QueuePreOfferCommit &token) noexcept override {
+        ++commits;
+        result = pool->beginPreOffer(slot, lease, token);
+
+        if (result == d::CallbackSlotCommitResult::ARMED) {
+            CHECK_FALSE(lease.domain);
+            CHECK(pool->beginPreOffer(slot, lease, token) == d::CallbackSlotCommitResult::OCCUPIED);
+            CHECK_FALSE(token.consume());
+            CHECK(pool->outstanding(slot, expectedGeneration));
+            CHECK(fence.outstanding.load() == 1);
+        } else {
+            CHECK(lease.domain == domain);
+
+            if (result != d::CallbackSlotCommitResult::INVALID_LEASE) {
+                CHECK(lease.endpoint == &fence);
+            }
+
+            CHECK(bank->used.load() == packetBytes);
+        }
+    }
+
+    void abort() noexcept override {
+        ++aborts;
+    }
+};
+
+struct CallbackCommitConsumer final : m::MuxConsumer {
+    CallbackCommitHarness &h;
+    std::vector<std::int64_t> values;
+    std::size_t calls = 0;
+
+    explicit CallbackCommitConsumer(CallbackCommitHarness &h) : MuxConsumer(h.statistics), h(h) {
+    }
+
+    m::BatchAction onBatch(const m::BorrowedMuxBatch &batch) override {
+        ++calls;
+        CHECK_FALSE(h.pool->snapshot(h.slot).quiescent);
+        CHECK(h.fence.outstanding.load() == 1);
+
+        for (const auto &record : batch.records()) {
+            values.push_back(record.typedValues[2].raw);
+        }
+
+        h.packet->submitted = true;
+
+        if (h.usePrepared)
+            h.pool->submitPrepared(h.slot, std::move(h.packet));
+        else
+            h.pool->submit(h.slot, std::move(h.packet));
+
+        return m::BatchAction::CONTINUE;
+    }
+};
+} // namespace
+
+TEST_CASE("pre-offer pool transaction keeps FIFO and leases intact on occupied inactive and invalid lease") {
+    using Result = d::CallbackSlotCommitResult;
+    auto expected = Result::OCCUPIED;
+    bool release = false;
+    SUBCASE("preparing slot") {
+    }
+    SUBCASE("reservation withdrawn") {
+        expected = Result::INACTIVE;
+    }
+    SUBCASE("assignment released") {
+        expected = Result::INACTIVE;
+        release = true;
+    }
+    SUBCASE("missing endpoint fence") {
+        expected = Result::INVALID_LEASE;
+    }
+    auto f = fixture(c::SubscriptionFamily::STREAM);
+    auto h = std::make_shared<CallbackCommitHarness>();
+    auto consumer = std::make_shared<CallbackCommitConsumer>(*h);
+    auto handle = open(f, consumer);
+    add(f, handle);
+
+    if (expected == Result::OCCUPIED) {
+        h->pool->begin(h->slot, {h->domain, &h->fence, {}});
+    } else if (expected == Result::INACTIVE) {
+        h->duringPreparation = [&] {
+            if (release) {
+                h->pool->release(h->slot);
+            } else {
+                h->pool->reserve(h->slot, false);
+            }
+        };
+    } else {
+        h->lease.endpoint = nullptr;
+    }
+
+    const auto before = h->pool->snapshot(h->slot);
+    REQUIRE(m::detail::QueueScheduleAccess::setPreOffer(f.queue, handle, h));
+    send(f, {{0, u"ALPHA", 1, 10, 0}, {0, u"ALPHA", 2, 20, 0}}, true);
+    until(f, [&] {
+        return h->commits >= 2;
+    });
+    CHECK(h->result == expected);
+    CHECK(h->aborts == 2);
+    CHECK(f.queue.resources(handle)->queuedRecords == 2);
+    CHECK(f.queue.resources(handle)->batchBytes == 0);
+    CHECK(h->statistics->snapshot().pendingEvents == 2);
+    CHECK(h->statistics->snapshot().inFlightEvents == 0);
+    CHECK(h->statistics->snapshot().deliveredEvents.value == 0);
+    CHECK(consumer->calls == 0);
+    CHECK(h->prepares == 0);
+    CHECK(h->posts == 0);
+    CHECK(h->pool->snapshot(h->slot).quiescent == before.quiescent);
+    CHECK(h->pool->snapshot(h->slot).retirementRevision == before.retirementRevision);
+    CHECK_FALSE(h->pool->outstanding(h->slot, 2));
+
+    if (expected == Result::OCCUPIED) {
+        CHECK(h->fence.outstanding.load() == 1);
+        h->pool->cancel(h->slot, {a::ErrorCode::CALLBACK_CANCELLED, "commit-test-cancel-preparing"});
+        CHECK(h->pool->outstanding(h->slot, 1));
+        h->pool->abortPreparation(h->slot);
+        CHECK(h->pool->snapshot(h->slot).retirementRevision == before.retirementRevision + 1);
+    }
+
+    CHECK(h->fence.outstanding.load() == 0);
+    // The unarmed candidate still owns its original byte credit until preparation cleanup.
+    CHECK(h->bank->used.load() == h->packetBytes);
+
+    if (release) {
+        CHECK(h->pool->assign() == h->slot);
+    }
+
+    h->duringPreparation = {};
+    h->lease.endpoint = &h->fence;
+    h->pool->reserve(h->slot, true);
+    h->expectedGeneration = expected == Result::OCCUPIED ? 2 : 1;
+    until(f, [&] {
+        return h->posts == 1;
+    });
+    REQUIRE(h->task);
+    CHECK(h->result == Result::ARMED);
+    CHECK(consumer->values == std::vector<std::int64_t>{10, 20});
+    CHECK(h->statistics->snapshot().pendingEvents == 0);
+    CHECK(h->statistics->snapshot().inFlightEvents == 2);
+    CHECK(h->task->run() == a::CallbackTaskRunResult::COMPLETED);
+    CHECK(h->finishes == 1);
+    CHECK(h->destructions == 1);
+    CHECK(h->fence.outstanding.load() == 0);
+    CHECK(h->pool->snapshot(h->slot).quiescent);
+    CHECK(h->pool->snapshot(h->slot).retirementRevision == h->expectedGeneration);
+    CHECK(h->bank->used.load() == 0);
+}
+
+TEST_CASE("pre-offer pool transaction refuses a real abort-fenced queue token without arming") {
+    bool wholeQueue = false;
+    SUBCASE("registration abort") {
+    }
+    SUBCASE("queue abort") {
+        wholeQueue = true;
+    }
+    auto f = fixture(c::SubscriptionFamily::STREAM);
+    auto h = std::make_shared<CallbackCommitHarness>();
+    auto consumer = std::make_shared<CallbackCommitConsumer>(*h);
+    auto handle = open(f, consumer);
+    add(f, handle);
+    const auto before = h->pool->snapshot(h->slot);
+    h->duringPreparation = [&] {
+        if (wholeQueue) {
+            f.queue.requestStop(m::StopMode::ABORT);
+        } else {
+            CHECK(handle.requestStop(m::StopMode::ABORT) == m::ControlAdmission::RECORDED);
+        }
+    };
+    REQUIRE(m::detail::QueueScheduleAccess::setPreOffer(f.queue, handle, h));
+    send(f, {{0, u"ALPHA", 1, 10, 0}, {0, u"ALPHA", 2, 20, 0}}, true);
+    until(f, [&] {
+        return h->commits == 1;
+    });
+    CHECK(h->result == d::CallbackSlotCommitResult::TOKEN_REFUSED);
+    CHECK(h->aborts == 1);
+    CHECK(f.queue.resources(handle)->queuedRecords == 2);
+    CHECK(h->statistics->snapshot().pendingEvents == 2);
+    CHECK(h->statistics->snapshot().inFlightEvents == 0);
+    CHECK(consumer->calls == 0);
+    CHECK(h->prepares == 0);
+    CHECK(h->posts == 0);
+    CHECK(h->fence.outstanding.load() == 0);
+    CHECK(h->pool->snapshot(h->slot).quiescent);
+    CHECK(h->pool->snapshot(h->slot).retirementRevision == before.retirementRevision);
+    CHECK_FALSE(h->pool->outstanding(h->slot, 1));
+    h->duringPreparation = {};
+    until(f, [&] {
+        return handle.terminal().has_value();
+    });
+    CHECK(handle.terminal()->counts.callbackStartedBatches == 0);
+    CHECK(h->statistics->snapshot().pendingEvents == 0);
+    CHECK(h->statistics->snapshot().inFlightEvents == 0);
+    CHECK(h->statistics->snapshot().discardedEvents.value == 2);
+    CHECK(h->pool->snapshot(h->slot).retirementRevision == before.retirementRevision);
+    CHECK(h->bank->used.load() == h->packetBytes);
+    h->packet.reset();
+    h->lease = {};
+    CHECK(h->bank->used.load() == 0);
+}
+
+TEST_CASE("pre-offer pool transaction arms once and retires the paid packet through run or cancellation") {
+    bool alreadyPrepared = false;
+    bool cancel = false;
+    bool deferred = false;
+    SUBCASE("execute") {
+    }
+    SUBCASE("submit an already prepared invocation through the committed queue token") {
+        alreadyPrepared = true;
+    }
+    SUBCASE("cancel an already prepared invocation") {
+        alreadyPrepared = true;
+        cancel = true;
+    }
+    SUBCASE("cancel queued") {
+        cancel = true;
+    }
+    SUBCASE("defer inside existing callback scope") {
+        deferred = true;
+    }
+    auto f = fixture(c::SubscriptionFamily::STREAM);
+    auto h = std::make_shared<CallbackCommitHarness>();
+    h->usePrepared = alreadyPrepared;
+    auto consumer = std::make_shared<CallbackCommitConsumer>(*h);
+    auto handle = open(f, consumer);
+    add(f, handle);
+    REQUIRE(m::detail::QueueScheduleAccess::setPreOffer(f.queue, handle, h));
+    send(f, {{0, u"ALPHA", 1, 10, 0}, {0, u"ALPHA", 2, 20, 0}}, true);
+    until(f, [&] {
+        return h->posts == 1;
+    });
+    REQUIRE(h->task);
+    CHECK(h->result == d::CallbackSlotCommitResult::ARMED);
+    CHECK(h->commits == 1);
+    CHECK(h->aborts == 0);
+    CHECK(h->attempts == 1);
+    CHECK(h->prepares == (alreadyPrepared ? 0 : 1));
+    CHECK(h->executions == 0);
+    CHECK(h->finishes == 0);
+    CHECK(consumer->values == std::vector<std::int64_t>{10, 20});
+    CHECK(f.queue.resources(handle)->queuedRecords == 0);
+    CHECK(h->statistics->snapshot().pendingEvents == 0);
+    CHECK(h->statistics->snapshot().inFlightEvents == 2);
+    CHECK(consumer->calls == 1);
+    CHECK(h->bank->used.load() == h->packetBytes);
+
+    if (cancel) {
+        h->pool->cancel(h->slot, {a::ErrorCode::CALLBACK_CANCELLED, "commit-test-cancel"});
+        CHECK(h->task->run() == a::CallbackTaskRunResult::CANCELLED);
+    } else if (deferred) {
+        {
+            d::SubscriptionDataCallbackScope outer(h->domain);
+            CHECK(h->task->run() == a::CallbackTaskRunResult::DEFERRED);
+            CHECK(h->executions == 0);
+            CHECK(h->finishes == 0);
+            CHECK(h->fence.outstanding.load() == 1);
+        }
+        CHECK(h->task->run() == a::CallbackTaskRunResult::CANCELLED);
+    } else {
+        CHECK(h->task->run() == a::CallbackTaskRunResult::COMPLETED);
+        CHECK(h->task->run() == a::CallbackTaskRunResult::CANCELLED);
+    }
+
+    CHECK(h->executions == (cancel ? 0 : 1));
+    CHECK(h->finishes == 1);
+    CHECK(h->destructions == 1);
+    CHECK(h->statistics->snapshot().inFlightEvents == 0);
+    CHECK(h->statistics->snapshot().deliveredEvents.value == (cancel ? 0 : 2));
+    CHECK(h->statistics->snapshot().discardedEvents.value == (cancel ? 2 : 0));
+    CHECK(h->fence.outstanding.load() == 0);
+    CHECK(h->pool->snapshot(h->slot).quiescent);
+    CHECK(h->pool->snapshot(h->slot).retirementRevision == 1);
+    CHECK_FALSE(h->pool->outstanding(h->slot, 1));
+    CHECK(h->bank->used.load() == 0);
+}
+
+TEST_CASE("pre-offer pool transaction keeps abort preparation occupied until retirement claims its lease") {
+    // Public pool operations cannot pause its internal lock transition. These bounded competing rounds
+    // exercise real tokens and invariants probabilistically, without a test hook or private access bypass.
+    constexpr std::size_t ROUNDS = 128;
+    std::size_t occupied = 0, armed = 0;
+
+    for (std::size_t round = 0; round < ROUNDS; ++round) {
+        auto f = fixture(c::SubscriptionFamily::STREAM);
+        auto h = std::make_shared<CallbackCommitHarness>();
+        auto consumer = std::make_shared<CallbackCommitConsumer>(*h);
+        auto handle = open(f, consumer);
+        add(f, handle);
+        h->pool->begin(h->slot, {h->domain, &h->fence, {}});
+        h->pool->cancel(h->slot, {a::ErrorCode::CALLBACK_CANCELLED, "commit-test-cancel-preparing"});
+        CHECK(h->pool->outstanding(h->slot, 1));
+        CHECK_FALSE(h->pool->snapshot(h->slot).quiescent);
+        CHECK(h->fence.outstanding.load() == 1);
+        h->expectedGeneration = 2;
+        std::atomic<bool> start = false;
+        h->duringPreparation = [&] {
+            start.store(true, std::memory_order_release);
+            std::this_thread::yield();
+        };
+        REQUIRE(m::detail::QueueScheduleAccess::setPreOffer(f.queue, handle, h));
+        send(f, {{0, u"ALPHA", 1, 10, 0}, {0, u"ALPHA", 2, 20, 0}}, true);
+        std::jthread abort([&](std::stop_token stop) {
+            while (!start.load(std::memory_order_acquire)) {
+                if (stop.stop_requested()) {
+                    return;
+                }
+
+                std::this_thread::yield();
+            }
+
+            h->pool->abortPreparation(h->slot);
+        });
+        until(f, [&] {
+            return h->commits > 0;
+        });
+        abort.join();
+        h->duringPreparation = {};
+        CHECK(h->pool->snapshot(h->slot).retirementRevision == 1);
+        CHECK_FALSE(h->pool->outstanding(h->slot, 1));
+
+        if (h->result == d::CallbackSlotCommitResult::OCCUPIED) {
+            ++occupied;
+            CHECK(h->pool->snapshot(h->slot).quiescent);
+            CHECK(h->fence.outstanding.load() == 0);
+            CHECK(h->lease.domain == h->domain);
+            CHECK(h->statistics->snapshot().pendingEvents == 2);
+            CHECK(h->statistics->snapshot().inFlightEvents == 0);
+            CHECK(f.queue.resources(handle)->queuedRecords == 2);
+            CHECK(consumer->calls == 0);
+            until(f, [&] {
+                return h->posts == 1;
+            });
+        } else {
+            ++armed;
+            CHECK(h->result == d::CallbackSlotCommitResult::ARMED);
+        }
+
+        REQUIRE(h->task);
+        CHECK(h->pool->outstanding(h->slot, 2));
+        CHECK(h->fence.outstanding.load() == 1);
+        CHECK(h->statistics->snapshot().pendingEvents == 0);
+        CHECK(h->statistics->snapshot().inFlightEvents == 2);
+        CHECK(consumer->values == std::vector<std::int64_t>{10, 20});
+        CHECK(h->task->run() == a::CallbackTaskRunResult::COMPLETED);
+        CHECK(h->finishes == 1);
+        CHECK(h->destructions == 1);
+        CHECK(h->statistics->snapshot().inFlightEvents == 0);
+        CHECK(h->statistics->snapshot().deliveredEvents.value == 2);
+        CHECK(h->fence.outstanding.load() == 0);
+        CHECK(h->pool->snapshot(h->slot).quiescent);
+        CHECK(h->pool->snapshot(h->slot).retirementRevision == 2);
+        CHECK(h->bank->used.load() == 0);
+    }
+
+    CHECK(occupied + armed == ROUNDS);
+    MESSAGE("abort/commit competing rounds=", ROUNDS, ", occupied=", occupied, ", armed=", armed);
+}
+#endif
+
+#ifdef ORG_TTLDTOR_QDCXX_MUX_QUEUE_HAS_FEED
+TEST_CASE("publisher paid callback crosses the former mask boundary through frames and policy replacement") {
+    namespace a = org::ttldtor::qdcxx::api;
+    constexpr std::size_t PREFIX_ROWS = 32768;
+    constexpr std::size_t ROWS = PREFIX_ROWS + 1;
+    constexpr std::size_t RECORD_BYTES = 16 * 1024 * 1024;
+    bool replacePolicy = false, partial = false;
+    SUBCASE("normal complete multi-frame consumption") {
+    }
+    SUBCASE("high-index revocation discards an unstarted frame") {
+        replacePolicy = true;
+    }
+    SUBCASE("high-index revocation requires retiring a partially written frame") {
+        replacePolicy = partial = true;
+    }
+    auto local = schema();
+    auto limits = queueLimits();
+    limits.clients = 1;
+    limits.sourceRecords = limits.routeRecords = limits.batchRecords = limits.cleanupRecords = 0;
+    limits.dataItems = limits.batchOwners = 0;
+    limits.recordBytes = RECORD_BYTES;
+    limits.batchBytes = 16 * 1024 * 1024;
+    limits.residentBytes = 256 * 1024 * 1024;
+    limits.resourcePolicy = m::QueueByteResourcePolicy{16 * 1024 * 1024, 16 * 1024 * 1024};
+    auto work = turn();
+    auto queue = m::MuxQueue::createStream(local, muxLimits(), desiredLimits(),
+                                           {0, 0, 128 * 1024 * 1024, 256 * 1024 * 1024, s::StreamByteResourcePolicy{}},
+                                           limits, work);
+    REQUIRE(queue);
+    auto live = session(local);
+    Fixture f{std::move(local), std::move(live), std::move(*queue), c::SubscriptionFamily::STREAM};
+    auto client = byteClient(8);
+    client.recordBytes = RECORD_BYTES;
+    client.batchRecordBytes = RECORD_BYTES;
+    client.batchBytes = 16 * 1024 * 1024;
+    const auto maskRows = client.recordBytes / sizeof(m::detail::PublisherStreamRow);
+    c::detail::RecordByteBudget physical(a::detail::Delivery::allocationBytes(maskRows));
+    auto created = a::detail::Delivery::create(maskRows, physical.state());
+    REQUIRE(created);
+    auto delivery = std::move(*created);
+    work = turn();
+    auto registered = m::detail::QueueScheduleAccess::openPublisherStream(f.queue, client, delivery, work);
+    REQUIRE(registered);
+    auto handle = std::move(*registered);
+    addByteKeys(f, handle);
+    std::vector<std::array<c::FieldValueView, 3>> fields(ROWS);
+    std::vector<p::detail::LocalStreamRow> rows(ROWS);
+
+    for (std::size_t row = 0; row < ROWS; ++row) {
+        fields[row] = {c::FieldValueView{c::SerialFieldType::COMPACT_INT, 0},
+                       c::FieldValueView{c::SerialFieldType::COMPACT_INT, 1},
+                       c::FieldValueView{c::SerialFieldType::COMPACT_INT, static_cast<std::int64_t>(row)}};
+        rows[row] = {0, f.schema.recordContext(0), u"ALPHA", fields[row]};
+    }
+
+    const auto backing = c::detail::SharedRecordPayload::copyBatch(std::span<const p::detail::LocalStreamRow>(rows));
+
+    for (std::size_t row = 0; row < ROWS; ++row) {
+        rows[row].shared = c::detail::SharedRecordPayload::row(backing, row);
+        rows[row].fields = rows[row].shared->fields();
+    }
+
+    auto sourceLimits = liveLimits();
+    sourceLimits.residentBytes = 128 * 1024 * 1024;
+    sourceLimits.eventBytes = 64 * 1024 * 1024;
+    auto liveWork = liveTurn();
+    liveWork.visits = 10000000;
+    liveWork.bytes = 256 * 1024 * 1024;
+    auto source = p::detail::LocalEventOwner::create(sourceLimits, liveWork);
+    REQUIRE(source);
+    auto event = source->stream(rows, liveWork, true);
+    REQUIRE(event);
+    work = turn();
+    REQUIRE(f.queue.admit(std::move(*event), work));
+    until(f, [&] {
+        return delivery->size() != 0;
+    });
+    REQUIRE(delivery->stream.size() == ROWS); // One real retained callback, not a sum over callbacks.
+    MESSAGE("retainedCallbackRows=", delivery->stream.size(), ", maskCapacity=", delivery->suppressed.capacity(),
+            ", peerRecordBytes=", client.recordBytes, ", deliveryMetadataBytes=", physical.usedBytes());
+    REQUIRE(delivery->size() > a::detail::MAX_STREAM_WINDOW_ROWS);
+    // The callback pauses its owner; let the collector finish its existing source acknowledgement.
+    until(f, [&] {
+        return m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 0;
+    });
+    REQUIRE(delivery->stream.size() == ROWS);
+    CHECK(delivery->cursor == 0);
+    auto sender = session(f.schema, liveLimits(), true);
+    auto receiver = session(f.schema, liveLimits(), true);
+    (void)admit(sender, ready(true));
+    liveWork = liveTurn();
+    constexpr std::int32_t IDS[]{0, 1};
+    auto description = sender.describe(IDS, liveWork);
+    REQUIRE(description);
+    (void)admit(receiver, description->bytes());
+    description = std::unexpected(p::LiveError::NONE);
+    std::optional<p::LivePendingOutput> pending;
+    auto kind = a::detail::OutputKind::DATA;
+    std::size_t family = 1, end = 0, count = 0, delivered = 0, frames = 0;
+    const a::detail::DeliveryOutputView output{pending, kind, family, end, count};
+    std::array<p::LiveDataRecordView, 128> outgoing;
+    const std::optional<a::PublisherStreamByteLimits> streamBytes = a::PublisherStreamByteLimits{1024, 8192};
+    const auto compose = [&](std::size_t maximum) {
+        auto protocolWork = liveTurn();
+        auto frame = a::detail::composeDelivery(*delivery, output, sender, family, f.schema, streamBytes,
+                                                std::span(outgoing).first(maximum), protocolWork);
+        REQUIRE(frame);
+        pending = std::move(*frame);
+    };
+    const auto write = [&] {
+        const auto received = admit(receiver, pending->bytes());
+
+        for (const auto &row : received.records()) {
+            REQUIRE(row.typedValues.size() == 3);
+            CHECK(row.symbol == u"ALPHA");
+            CHECK(row.eventFlags == 0);
+            CHECK_FALSE(row.removalTime);
+            CHECK_FALSE(row.fieldTime);
+            CHECK_FALSE(row.tapeMessageTimeMs);
+            CHECK(row.localId == 0);
+            CHECK(f.schema.recordId(row.context) == std::optional<std::int32_t>{0});
+
+            for (const auto &field : row.typedValues) {
+                CHECK(field.type == c::SerialFieldType::COMPACT_INT);
+                CHECK_FALSE(field.units);
+                CHECK_FALSE(field.bytes);
+            }
+
+            CHECK(row.typedValues[0].raw == 0);
+            CHECK(row.typedValues[1].raw == 1);
+            REQUIRE(row.typedValues[2].raw == static_cast<std::int64_t>(delivered));
+            ++delivered;
+        }
+
+        REQUIRE(pending->consume(pending->bytes().size()));
+        pending.reset();
+        delivery->advanceTo(end);
+        a::detail::releaseSuppressedPrefix(*delivery, handle);
+        ++frames;
+    };
+
+    while (delivery->cursor < PREFIX_ROWS) {
+        compose(std::min(outgoing.size(), PREFIX_ROWS - delivery->cursor));
+        write();
+    }
+
+    REQUIRE(delivery->cursor == PREFIX_ROWS);
+    REQUIRE(delivery->size() == ROWS);
+    REQUIRE(frames > 1);
+    compose(1);
+    REQUIRE(end == ROWS);
+
+    if (replacePolicy) {
+        a::EventRegistryWork registryWork;
+        auto registry = a::EventRegistry::builtIn({}, registryWork);
+        REQUIRE(registry);
+        const std::optional<a::FeedFilter> policy =
+            a::FeedFilter::Builder(*registry).withCategory(u"allowed", u":Oracle#ONE&(BETA,GAMMA)").build();
+        auto &candidate = delivery->candidateRevocations;
+        a::detail::collectDeliveryRevocations(*delivery, policy, f.schema, candidate);
+        REQUIRE(candidate.count() == 1);
+        REQUIRE(candidate[PREFIX_ROWS]);
+        CHECK_FALSE(delivery->suppressed.any());
+
+        if (partial) {
+            REQUIRE(pending->consume(1));
+            CHECK(a::detail::revokesPartialOutput(output, *delivery, family, candidate));
+            CHECK_FALSE(delivery->suppressed.any());
+            // The production worker retires the peer here; it must never write this suffix.
+            pending.reset();
+            delivery->clear();
+        } else {
+            CHECK_FALSE(a::detail::revokesPartialOutput(output, *delivery, family, candidate));
+            const c::SubscriptionRequest allowed{{f.schema.recordContext(0), u"BETA"}, {}};
+            work = turn();
+            const m::detail::QueueReplacement replacement{&f.queue, &handle, std::span(&allowed, 1), &work};
+            REQUIRE(m::detail::QueueReplaceAccess::replace(std::span(&replacement, 1), 1, 1));
+            a::detail::applyDeliveryRevocation(*delivery, handle, output, family, candidate);
+            CHECK_FALSE(pending);
+            CHECK(delivery->size() == 0);
+        }
+
+        CHECK(delivered == PREFIX_ROWS);
+    } else {
+        write();
+        CHECK(delivered == ROWS);
+        CHECK(delivery->size() == 0);
+    }
+
+    CHECK(handle.requestStop(m::StopMode::ABORT) == m::ControlAdmission::RECORDED);
+    until(f, [&] {
+        return handle.terminal().has_value();
+    });
+    CHECK(f.queue.resources().recordBytes == 0);
+}
+#endif
+
+namespace {
+/** Ordinary test callback completes its own statistics fence after observing borrowed records. */
+struct CompletingRecorder final : Recorder {
+    using Recorder::Recorder;
+
+    /** Observe the selection and retire its completed delivery weight.
+     * @param batch Borrowed callback selection, retained only when requested by the base recorder.
+     * @return Controlled continuation or pause, after completing the statistics fence.
+     */
+    m::BatchAction onBatch(const m::BorrowedMuxBatch &batch) override {
+        const auto action = Recorder::onBatch(batch);
+        std::size_t weight = 0;
+
+        for (const auto &record : batch.records())
+            weight += record.projections.count();
+
+        deliveryStatistics()->update([&](auto &value) {
+            value.inFlightEvents -= weight;
+            value.deliveredEvents.add(weight);
+        });
+
+        return action;
+    }
+};
+} // namespace
+
+TEST_CASE("byte STREAM partial ACK refreshes pending records before the complete offer releases") {
+    auto f = byteStream();
+    auto statistics = std::make_shared<c::detail::DeliveryStatisticsState>();
+    auto receiver = std::make_shared<CompletingRecorder>(statistics);
+    auto handle = open(f, receiver, byteClient(1));
+    addByteKeys(f, handle);
+    send(f, {{0, u"ALPHA", 1, 10, 0}, {0, u"BETA", 2, 20, 0}});
+
+    for (unsigned i = 0; i < 1000 && f.queue.resources(handle)->queuedRecords != 1; ++i) {
+        auto work = turn();
+        REQUIRE(f.queue.progressWithoutCallbacks(work));
+    }
+
+    REQUIRE(f.queue.resources(handle)->queuedRecords == 1);
+    REQUIRE(f.queue.resources(handle)->queueSlots == 1);
+    REQUIRE(f.queue.resources().pendingRecords == 2);
+    REQUIRE(m::detail::QueueScheduleAccess::streamQueuedRecords(f.queue) == 2);
+    const auto stagedBytes = f.queue.resources().eventBytes;
+    const auto recordBytes = f.queue.resources(handle)->recordBytes;
+    REQUIRE(stagedBytes > 0);
+    bool rejected = false;
+
+    for (unsigned i = 0; i < 1000 && !rejected; ++i) {
+        auto work = turn();
+        work.stream.operations = 0;
+        const auto result = f.queue.progressWithoutCallbacks(work);
+        rejected = !result && result.error().error == m::QueueError::WORK_LIMIT;
+        REQUIRE((result || rejected));
+    }
+
+    REQUIRE(rejected);
+    CHECK(f.queue.resources().pendingRecords == 2);
+    CHECK(m::detail::QueueScheduleAccess::streamQueuedRecords(f.queue) == 2);
+    CHECK(m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 2);
+    CHECK(f.queue.resources().eventBytes == stagedBytes);
+    CHECK(f.queue.resources(handle)->recordBytes == recordBytes);
+
+    for (unsigned i = 0; i < 1000 && m::detail::QueueScheduleAccess::streamQueuedRecords(f.queue) != 1; ++i) {
+        auto work = turn();
+        REQUIRE(f.queue.progressWithoutCallbacks(work));
+    }
+
+    REQUIRE(m::detail::QueueScheduleAccess::streamQueuedRecords(f.queue) == 1);
+    CHECK(f.queue.resources().pendingRecords == 1);
+    CHECK(m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 1);
+    CHECK(f.queue.resources().eventBytes == stagedBytes);
+    CHECK(f.queue.resources(handle)->queuedRecords == 1);
+    CHECK(f.queue.resources(handle)->recordOwners == 1);
+    CHECK(f.queue.resources(handle)->recordBytes == recordBytes);
+    CHECK(statistics->snapshot().pendingEvents == 1);
+    CHECK(statistics->snapshot().inFlightEvents == 0);
+    CHECK(receiver->values.empty());
+    until(f, [&] {
+        return receiver->values.size() == 2 && f.queue.resources().pendingRecords == 0;
+    });
+    CHECK(m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 0);
+    CHECK(m::detail::QueueScheduleAccess::streamQueuedRecords(f.queue) == 0);
+    CHECK(receiver->values == std::vector<std::int64_t>{10, 20});
+    CHECK(f.queue.resources().eventBytes == 0);
+    CHECK(f.queue.resources(handle)->recordOwners == 0);
+    CHECK(f.queue.resources(handle)->recordBytes == 0);
+    CHECK(statistics->snapshot().pendingEvents == 0);
+    CHECK(statistics->snapshot().inFlightEvents == 0);
+    CHECK(statistics->snapshot().deliveredEvents.value == 2);
+}
+
+TEST_CASE("byte STREAM compact storage is independent of ordinary registrations") {
+    enum class Other { ABSENT, EMPTY, SUBSCRIBED };
+    auto other = Other::ABSENT;
+    SUBCASE("compact client alone") {
+    }
+    SUBCASE("ordinary registration has no desired keys") {
+        other = Other::EMPTY;
+    }
+    SUBCASE("ordinary registration receives its own ordinary links") {
+        other = Other::SUBSCRIBED;
+    }
+    auto f = byteStream();
+    auto statistics = std::make_shared<c::detail::DeliveryStatisticsState>();
+    auto receiver = std::make_shared<CompletingRecorder>(statistics);
+    receiver->pause = true;
+    auto limits = byteClient(1);
+    limits.batchRecordBytes = limits.recordBytes;
+    auto handle = open(f, receiver, limits);
+    add(f, handle);
+    auto liveWork = liveTurn();
+    auto source = p::detail::LocalEventOwner::create(liveLimits(), liveWork);
+    REQUIRE(source);
+    submitEvent(f, flatEvent(f.schema, *source, 10), false);
+    until(f, [&] {
+        return receiver->values.size() == 2 && f.queue.resources().pendingRecords == 0;
+    });
+    REQUIRE(f.queue.resources(handle)->paused);
+    REQUIRE(f.queue.resources(handle)->queuedRecords == 0);
+    REQUIRE(f.queue.resources(handle)->recordOwners == 0);
+    auto ordinary = std::make_shared<Recorder>();
+    std::optional<m::MuxHandle> second;
+
+    if (other != Other::ABSENT) {
+        limits = byteClient(2, false);
+        limits.batchRecordBytes = limits.recordBytes;
+        second = open(f, ordinary, limits);
+        REQUIRE(f.queue.resources(*second)->queueSlots == 2);
+
+        if (other == Other::SUBSCRIBED)
+            add(f, *second);
+    }
+
+    submitEvent(f, flatEvent(f.schema, *source, 20), true);
+
+    for (unsigned i = 0; i < 1000 && f.queue.resources().pendingRecords != 0; ++i) {
+        auto work = turn();
+        REQUIRE(f.queue.progressWithoutCallbacks(work));
+    }
+
+    REQUIRE(f.queue.resources().pendingRecords == 0);
+    CHECK(m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 0);
+    CHECK(m::detail::QueueScheduleAccess::streamQueuedRecords(f.queue) == 0);
+    REQUIRE_FALSE(handle.terminal());
+    CHECK(f.queue.resources(handle)->queuedRecords == 2);
+    CHECK(f.queue.resources(handle)->queueSlots == 1);
+    CHECK(f.queue.resources(handle)->recordOwners == 2);
+    CHECK(statistics->snapshot().pendingEvents == 2);
+    CHECK(statistics->snapshot().inFlightEvents == 0);
+    CHECK(statistics->snapshot().deliveredEvents.value == 2);
+    CHECK(receiver->values == std::vector<std::int64_t>{10, 10});
+
+    if (second) {
+        REQUIRE_FALSE(second->terminal());
+        CHECK(f.queue.resources(*second)->queuedRecords == (other == Other::SUBSCRIBED ? 2 : 0));
+        CHECK(f.queue.resources(*second)->recordOwners == (other == Other::SUBSCRIBED ? 2 : 0));
+        CHECK(ordinary->values.empty());
+    }
+
+    if (other == Other::SUBSCRIBED) {
+        until(f, [&] {
+            return ordinary->values.size() == 2;
+        });
+        CHECK(f.queue.resources(handle)->paused);
+        CHECK(f.queue.resources(handle)->queuedRecords == 2);
+        CHECK(receiver->values == std::vector<std::int64_t>{10, 10});
+        CHECK(f.queue.resources(*second)->recordOwners == 0);
+        CHECK(f.queue.resources(*second)->recordBytes == 0);
+    }
+
+    receiver->pause = false;
+    REQUIRE(handle.requestResume() == m::ControlAdmission::RECORDED);
+    until(f, [&] {
+        return receiver->values.size() == 4 && (other != Other::SUBSCRIBED || ordinary->values.size() == 2);
+    });
+    CHECK(receiver->values == std::vector<std::int64_t>{10, 10, 20, 20});
+    CHECK(ordinary->values ==
+          (other == Other::SUBSCRIBED ? std::vector<std::int64_t>{20, 20} : std::vector<std::int64_t>{}));
+    CHECK(f.queue.resources(handle)->recordOwners == 0);
+    CHECK(f.queue.resources(handle)->recordBytes == 0);
+    CHECK(f.queue.resources(handle)->batchBytes == 0);
+    CHECK(f.queue.resources().eventBytes == 0);
+    CHECK(statistics->snapshot().pendingEvents == 0);
+    CHECK(statistics->snapshot().inFlightEvents == 0);
+    CHECK(statistics->snapshot().deliveredEvents.value == 4);
+    CHECK(statistics->snapshot().discardedEvents.value == 0);
+    CHECK(f.queue.resources().recordBytes == 0);
+    CHECK(f.queue.resources().dataItems == 0);
+}
+
+TEST_CASE("byte STREAM mixed source forms preserve local FIFO order") {
+    bool ordinaryFirst = true;
+    SUBCASE("pending ordinary links precede a new compact source range") {
+    }
+    SUBCASE("pending compact range precedes new ordinary links") {
+        ordinaryFirst = false;
+    }
+    auto f = byteStream();
+    auto receiver = std::make_shared<Recorder>();
+    auto limits = byteClient(4);
+    limits.batchRecordBytes = limits.recordBytes;
+    auto handle = open(f, receiver, limits);
+    add(f, handle);
+    auto liveWork = liveTurn();
+    auto source = p::detail::LocalEventOwner::create(liveLimits(), liveWork);
+    REQUIRE(source);
+    const auto ordinary = [&](std::int64_t value) {
+        const std::array fields{c::FieldValueView{c::SerialFieldType::COMPACT_INT, 0, {}, {}},
+                                c::FieldValueView{c::SerialFieldType::COMPACT_INT, 1, {}, {}},
+                                c::FieldValueView{c::SerialFieldType::COMPACT_INT, value, {}, {}}};
+        const std::array rows{p::detail::LocalStreamRow{0, f.schema.recordContext(0), u"ALPHA", fields, {}},
+                              p::detail::LocalStreamRow{0, f.schema.recordContext(0), u"ALPHA", fields, {}}};
+        auto work = liveTurn();
+        auto event = source->stream(rows, work, true);
+        REQUIRE(event);
+
+        return std::move(*event);
+    };
+    submitEvent(f, ordinaryFirst ? ordinary(10) : flatEvent(f.schema, *source, 10), true);
+
+    for (unsigned i = 0; i < 1000 && f.queue.resources().pendingRecords; ++i) {
+        auto work = turn();
+        REQUIRE(f.queue.progressWithoutCallbacks(work));
+    }
+
+    REQUIRE(f.queue.resources().pendingRecords == 0);
+    REQUIRE(f.queue.resources(handle)->queuedRecords == 2);
+    submitEvent(f, ordinaryFirst ? flatEvent(f.schema, *source, 20) : ordinary(20), true);
+
+    for (unsigned i = 0; i < 1000 && f.queue.resources().pendingRecords; ++i) {
+        auto work = turn();
+        REQUIRE(f.queue.progressWithoutCallbacks(work));
+    }
+
+    REQUIRE(f.queue.resources().pendingRecords == 0);
+    REQUIRE(f.queue.resources(handle)->queuedRecords == 4);
+    CHECK(receiver->values.empty());
+    until(f, [&] {
+        return receiver->values.size() == 4;
+    });
+    CHECK(receiver->values == std::vector<std::int64_t>{10, 10, 20, 20});
+    CHECK_FALSE(handle.terminal());
+    CHECK(f.queue.resources().eventBytes == 0);
+    CHECK(f.queue.resources().recordBytes == 0);
+    CHECK(f.queue.resources().dataItems == 0);
+}
+
+namespace org::ttldtor::qdcxx::test {
+protocol::LiveLimits escrowLiveLimits() {
+    return liveLimits();
+}
+
+protocol::LiveWork escrowLiveWork() {
+    return liveTurn();
+}
+
+protocol::LiveEvent receiveEscrowRow(protocol::LiveSession &session, std::int32_t value) {
+    (void)admit(session, ready());
+    (void)admit(session, description(41, 0));
+    const std::array input{Input{0, u"ALPHA", 1, value}};
+
+    return admit(session, data(input, 15));
+}
+
+void withEscrowSource(const std::function<void(EscrowSource &)> &run, bool shared) {
+    auto f = byteStream();
+    auto sw = liveTurn();
+    auto owner = protocol::detail::LocalEventOwner::create(liveLimits(), sw).value();
+
+    struct SourceContext {
+        Fixture &graph;
+        protocol::detail::LocalEventOwner &owner;
+    } context{f, owner};
+
+    auto submit = [](void *opaque) {
+        auto &source = *static_cast<SourceContext *>(opaque);
+        submitEvent(source.graph, flatEvent(source.graph.schema, source.owner, 10, false, 10), true);
+    };
+    EscrowSource source{f.queue,
+                        f.schema,
+                        byteClient(4, shared),
+                        turn,
+                        submitTurn,
+                        &context,
+                        submit,
+                        allocationFault,
+                        allocationAllowance,
+                        allocationRequests,
+                        {heldDeletePointer, deleteEntered, deleteContinue}};
+    run(source);
+}
+} // namespace org::ttldtor::qdcxx::test
+
+#if defined(ORG_TTLDTOR_QDCXX_MUX_QUEUE_HAS_FEED)
+namespace org::ttldtor::qdcxx::test {
+std::pair<protocol::LiveEvent, protocol::LiveEvent> nativeHistoryPendingFrames(protocol::LiveSession &session) {
+    const Input first[]{{0, u"ALPHA", 0, 10, 4}, {0, u"BRAVO", 0, 20, 4}};
+    auto initial = ::admit(session, ::data(first, 20));
+    std::array<Input, 16> next;
+    next.fill({0, u"MISS", 1, 10, 0});
+    next.back() = {0, u"ALPHA", 0, 0, 2};
+    auto frame = ::admit(session, ::data(next, 20));
+    std::array<std::size_t, 16> positions{};
+
+    for (std::size_t i = 0; i < positions.size(); ++i) {
+        positions[i] = i;
+    }
+
+    auto work = ::liveTurn();
+    constexpr auto room = std::size_t{4} * 1024 * 1024;
+    auto slice = protocol::detail::StripeEventAccess::select(frame, positions, {room, room, room}, work);
+
+    if (!slice) {
+        throw std::runtime_error("HISTORY retained slice fixture");
+    }
+
+    return {std::move(initial), std::move(*slice)};
+}
+
+NativeFamilySource nativeFamilySource() {
+    auto local = ::schema();
+    auto live = ::session(local);
+
+    return {std::move(local), std::move(live), allocationFault, allocationAllowance, allocationRequests};
+}
+
+std::pair<mux::MuxQueue, mux::ClientLimits> nativeFamilyStream(const core::LocalSchema &schema,
+                                                               mux::ClientLimits limits, std::size_t rows) {
+    auto source = collectors::StreamLimits{0, 0, 4 * 1024 * 1024, 8 * 1024 * 1024};
+    source.resourcePolicy = collectors::StreamByteResourcePolicy{};
+    auto aggregate = ::queueLimits();
+    aggregate.sourceRecords = aggregate.routeRecords = aggregate.batchRecords = aggregate.cleanupRecords = 0;
+    aggregate.dataItems = aggregate.batchOwners = 0;
+    aggregate.resourcePolicy = mux::QueueByteResourcePolicy{65536, 512};
+    auto work = ::turn();
+    const auto interest = ::muxLimits();
+    auto queue = mux::MuxQueue::createStream(schema, interest, ::desiredLimits(), source, aggregate, work);
+
+    if (!queue) {
+        throw std::runtime_error("STREAM fixture creation failed");
+    }
+
+    const auto geometry = mux::detail::QueueScheduleAccess::clientStorageGeometry(schema.records().size(),
+                                                                                  interest.entries, limits, true);
+
+    if (!geometry) {
+        throw std::runtime_error("STREAM fixture geometry failed");
+    }
+
+    limits.metadataBytes = geometry->fixedControlBytes + rows * geometry->dataSlotBytes;
+
+    return {std::move(*queue), limits};
+}
+
+mux::QueueWork nativeFamilyWork() {
+    return ::turn();
+}
+
+mux::QueueSubmitWork nativeFamilySubmit() {
+    return ::submitTurn();
+}
+
+protocol::LiveEvent nativeBoundEvent(const core::LocalSchema &schema, core::SubscriptionFamily family, bool separate) {
+    core::detail::RecordByteBudget physical(1024 * 1024);
+    auto binding = core::detail::RecordBlockBinding::create(core::LocalSchema(schema), {37, 9}, physical);
+
+    if (!binding) {
+        throw std::runtime_error("bound source");
+    }
+
+    const std::array values{core::FieldValueView{core::SerialFieldType::COMPACT_INT, 0, {}, {}},
+                            core::FieldValueView{core::SerialFieldType::COMPACT_INT, 1, {}, {}},
+                            core::FieldValueView{core::SerialFieldType::COMPACT_INT, 81, {}, {}}};
+    std::array<core::detail::RecordBlockInput, 1> input{{{schema.recordContext(0), u"BOUND", values, {}}}};
+    input[0].metadata.flags = family == core::SubscriptionFamily::HISTORY ? 4 : 0;
+    auto block = core::detail::SharedRecordBlock::copy(*binding, input, physical,
+                                                       separate ? core::detail::RecordPayloadResidency::SEPARATE_BINDING
+                                                                : core::detail::RecordPayloadResidency::WHOLE_RETAINED);
+
+    if (!block) {
+        throw std::runtime_error("bound batch");
+    }
+
+    auto work = ::liveTurn();
+    auto owner = protocol::detail::LocalEventOwner::create(::liveLimits(), work, separate ? *binding : nullptr);
+
+    if (!owner) {
+        throw std::runtime_error("bound epoch");
+    }
+
+    const auto payload = core::detail::SharedRecordPayload::row(*block, 0);
+    const std::array<protocol::detail::LocalStreamRow, 1> row{
+        {{0, schema.recordContext(0), payload->symbol(), payload->fields(), payload, input[0].metadata.flags}}};
+    const auto type = family == core::SubscriptionFamily::HISTORY ? protocol::LiveDataMessage::HISTORY_DATA
+                                                                  : protocol::LiveDataMessage::TICKER_DATA;
+    auto event = owner->stream(row, work, true, type);
+
+    if (!event) {
+        throw std::runtime_error("bound frame");
+    }
+
+    return std::move(*event);
+}
+
+protocol::LiveEvent nativeFamilyEvent(protocol::LiveSession &source, core::SubscriptionFamily family,
+                                      std::u16string_view symbol, std::int64_t time, std::int32_t value,
+                                      std::int32_t flags) {
+    const Input row[]{{0, symbol, time, value, flags}};
+
+    return ::admit(source, ::data(row, family == core::SubscriptionFamily::HISTORY ? 20 : 10));
+}
+} // namespace org::ttldtor::qdcxx::test
+#endif

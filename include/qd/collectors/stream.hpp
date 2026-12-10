@@ -20,16 +20,22 @@ struct StreamRetentionAccess;
 
 /** Local staging failures, independent of connection and callback completion. */
 enum class StreamError {
-    INVALID_STATE,            ///< Moved-from collector, terminal overflow, or exhausted reset identity.
-    INVALID_FAMILY,           ///< Desired state does not select STREAM or is moved from.
-    INVALID_EVENT,            ///< Input is not a complete admitted STREAM_DATA event.
-    INVALID_EPOCH,            ///< Input belongs to another epoch; reset the source before switching.
-    RESOURCE_LIMIT,           ///< Terminal overflow; no incoming record is staged or silently conflated.
-    WORK_LIMIT,               ///< Nonterminal exhausted turn credits; queue and input ownership are unchanged.
-    ALLOCATION_FAILURE,       ///< Factory backing allocation failed before desired-state transfer.
-    NO_OFFER,                 ///< pop requires a successful nonempty front after the last effective mutation.
-    UNSUPPORTED_SYMBOL_DOMAIN ///< Canonical profile rejects a noncanonical admitted cipher/text pair; input unchanged.
+    INVALID_STATE,             ///< Moved-from collector, terminal overflow, or exhausted reset identity.
+    INVALID_FAMILY,            ///< Desired state does not select STREAM or is moved from.
+    INVALID_EVENT,             ///< Input is not a complete admitted STREAM_DATA event.
+    INVALID_EPOCH,             ///< Input belongs to another epoch; reset the source before switching.
+    RESOURCE_LIMIT,            ///< Terminal overflow; no incoming record is staged or silently conflated.
+    WORK_LIMIT,                ///< Nonterminal exhausted turn credits; queue and input ownership are unchanged.
+    ALLOCATION_FAILURE,        ///< Factory backing allocation failed before desired-state transfer.
+    NO_OFFER,                  ///< pop requires a successful nonempty front after the last effective mutation.
+    UNSUPPORTED_SYMBOL_DOMAIN, ///< Canonical profile rejects a noncanonical admitted cipher/text pair; input unchanged.
+    BYTE_POLICY_FRAMES_CONFLICT,  ///< Explicit byte policy requires the replaced frames setting to be zero.
+    BYTE_POLICY_RECORDS_CONFLICT, ///< Explicit byte policy requires the replaced records setting to be zero.
+    INVALID_BYTE_CONFIGURATION    ///< Byte policy cannot reserve its hard fixed, metadata and event regions.
 };
+
+/** Derive STREAM queue slots from metadata bytes instead of independent frame/record quotas. */
+struct StreamByteResourcePolicy {};
 
 /** Required finite capacities, including zero; no lifetime record quota is imposed. */
 struct StreamLimits {
@@ -38,6 +44,19 @@ struct StreamLimits {
     std::size_t stagedBytes;   ///< Maximum unique retained event State plus arena backing.
     std::size_t residentBytes; ///< Fixed collector backing plus stagedBytes, excluding separately bounded
                                ///< desired/session storage.
+    std::optional<StreamByteResourcePolicy> resourcePolicy{}; ///< Omitted preserves the explicit count profile.
+};
+
+/** Detached immutable STREAM backing plan; byte subtotals are reservations, not process RSS. */
+struct StreamCapacity {
+    bool bytePolicy = false;              ///< Whether metadata-derived slots replace configured frame/record counts.
+    std::size_t residentBytes = 0;        ///< Complete configured collector scope, excluding desired/session storage.
+    std::size_t fixedBytes = 0;           ///< Exact collector object request, excluding the metadata arrays.
+    std::size_t metadataBytes = 0;        ///< Accepted metadata byte capacity; no event payload spends this region.
+    std::size_t metadataBackingBytes = 0; ///< Complete initialized frame/item array requests within metadataBytes.
+    std::size_t stagedBytes = 0;          ///< Independently reserved whole-event backing capacity.
+    std::size_t frameSlots = 0;           ///< Effective representational capacity, derived from bytes in byte mode.
+    std::size_t recordSlots = 0;          ///< Effective representational capacity, derived from bytes in byte mode.
 };
 
 /** Caller-delimited turn credits; successful charges are never refunded. */
@@ -235,6 +254,10 @@ class StreamCollector {
      * @return Terminal cause/counts, or empty evidence for healthy/moved-from collectors.
      */
     [[nodiscard]] StreamDiagnostic diagnostic() const noexcept;
+    /** Inspect the accepted immutable storage plan without borrowing collector state.
+     * @return Detached region capacities; zero-initialized for a moved-from collector.
+     */
+    [[nodiscard]] StreamCapacity capacity() const noexcept;
 };
 
 } // namespace org::ttldtor::qdcxx::collectors

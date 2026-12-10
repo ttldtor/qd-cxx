@@ -255,6 +255,20 @@ void check(bool ticker, int versionType, bool firstOnly, std::int32_t seed = -7)
                   << " typed=" << typed->getDiagnostic().stage << ':' << typed->getDiagnostic().detailCode
                   << " endpoint=" << endpoint->getDiagnostic().stage << ':' << endpoint->getDiagnostic().detailCode
                   << " adds=" << source.adds() << " peerFailed=" << source.failed() << '\n';
+        const auto statistics = typed->getStatistics();
+        std::cerr << "DELIVERY read=" << endpoint->getStatistics().connection.readDataRecords.value
+                  << " admitted=" << statistics.admittedEvents.value << " pending=" << statistics.pendingEvents
+                  << " inFlight=" << statistics.inFlightEvents << " mixed=" << mixedValues->count.load()
+                  << " sent=" << source.initialDataSent() << " ordinals:";
+        std::lock_guard lock(observed->mutex);
+
+        for (const auto &event : observed->values) {
+            const auto payload = event.attachment.bytes();
+            std::cerr << ' ' << event.version << ':'
+                      << (payload && payload->size() == 2 ? std::to_integer<unsigned>((*payload)[1]) : 999);
+        }
+
+        std::cerr << '\n';
     }
 
     require(ready && !source.failed(), "misc typed delivery timed out or peer failed");

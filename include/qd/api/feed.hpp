@@ -95,12 +95,33 @@ enum class ErrorCode {
     ON_DEMAND_TRANSITION_TIMEOUT ///< Historical source ownership did not retire within the transition allowance.
 };
 
+/** Receiving byte domain responsible for a refusal. */
+enum class ReceivingResourceDomain {
+    INPUT,
+    COLLECTOR,
+    CONSUMER_QUEUE,
+    CALLBACK_DELIVERY,
+    RETAINED,
+    OUTPUT,
+    DESIRED_SUBSCRIPTION
+};
+
+/** A permanent configured mismatch and competing live owners require different recovery actions. */
+enum class ReceivingResourceCause { OVERSIZED, OCCUPIED, WORK_EXHAUSTED };
+
+/** Detached resource reason for a byte-mode receiving attempt. */
+struct ReceivingResourceRefusal {
+    ReceivingResourceDomain domain;
+    ReceivingResourceCause cause;
+};
+
 /** Static/numeric failure snapshot, independent of runtime and native owners. */
 struct Diagnostic {
     ErrorCode code = ErrorCode::NONE; ///< High-level failure category.
     std::string_view stage = "none";  ///< Static library-owned label, never peer or caller text.
     int nativeCode = 0;               ///< Native code when available; zero otherwise.
     std::uint32_t detailCode = 0;     ///< Nested source category, meaningful with the static stage.
+    std::optional<ReceivingResourceRefusal> receivingResource{}; ///< Present for receiving byte admission or work.
 };
 
 /** Synchronous public-API rejection; asynchronous failures are exposed by getDiagnostic(). */
@@ -141,6 +162,8 @@ struct RuntimeOptions {
     std::size_t maximumCustomCallbackSubscriptions = 16; ///< Simultaneous selected/custom reservations.
     std::size_t maximumCallbackBytes =
         32 * 1024 * 1024; ///< Conservative logical owned packet budget, excluding host captures.
+    std::optional<std::size_t> maximumRetainedBytes;
+    ///< Independent byte-mode retained grant; omission selects 32 MiB without changing the requested value.
 };
 
 /** Existing delivery semantics selected for one high-level endpoint. */
@@ -151,7 +174,56 @@ enum class DeliveryContract {
     MIXED    ///< SDK catalog routed over TICKER, STREAM and HISTORY on one live QTP session.
 };
 
-/** Finite shared HISTORY storage policy, separate from per-subscription delivery FIFO reservations. */
+/** Preserve historical receiving counts, callback envelopes and scheduling. */
+struct ReceivingLegacyCountPolicy {};
+
+/** Separate storage grants for one selected delivery family, in bytes. */
+struct ReceivingLaneBytes {
+    std::size_t subscriptionIndexBytes{}; ///< Native subscription index backing for this lane.
+    std::size_t collectorResidentBytes{}; ///< Complete collector backing including its payload sublimit.
+    std::size_t collectorPayloadBytes{};  ///< Immutable payload which this collector can keep alive.
+    std::size_t queueResidentBytes{};     ///< Complete Mux backing across active and retired generations.
+};
+
+/** Per-registration byte grants, held until the last applicable generation owner retires. */
+struct ReceivingConsumerBytes {
+    std::size_t metadataBytes{}; ///< Queued descriptors, indexes and fixed generation control.
+    std::size_t recordBytes{};   ///< Record payload and controls this registration can keep alive.
+    std::size_t batchBytes{};    ///< Immutable batch controls, views, ranges and roots.
+    std::size_t callbackBytes{}; ///< Whole SDK-owned preparation, execution and retirement of typed callbacks.
+    std::size_t retainedBytes{}; ///< Detached retention grant where this registration exposes retention.
+};
+
+/** Outbound control frames use their own storage, independent of receive and delivery sizing. */
+struct ReceivingOutputBytes {
+    std::size_t frameBytes{};    ///< Maximum body of one outgoing frame, including message identity.
+    std::size_t residentBytes{}; ///< Complete overlapping composer and pending-output backing.
+};
+
+/** Soft owner-turn allowances in bytes; an eligible indivisible item may exceed its quantum. */
+struct ReceivingWorkBytes {
+    std::size_t routeBytes{};    ///< Source routing work per turn.
+    std::size_t deliveryBytes{}; ///< Ready delivery selection per consumer.
+    std::size_t cleanupBytes{};  ///< Release and unlink work per turn.
+};
+
+/** Construction-time receiving resource selection. Nonzero applicable byte grants are explicit. */
+struct ReceivingByteResourcePolicy {
+    std::size_t inputBytes{};                   ///< Physical receive, decode, catalog and old-generation coexistence.
+    std::size_t decodedFrameBytes{};            ///< Complete decoded representation of one frame.
+    std::optional<ReceivingLaneBytes> ticker;   ///< Present for a TICKER or MIXED endpoint.
+    std::optional<ReceivingLaneBytes> stream;   ///< Present for a STREAM or MIXED endpoint.
+    std::optional<ReceivingLaneBytes> history;  ///< Present for a HISTORY or MIXED endpoint.
+    ReceivingConsumerBytes consumer{};          ///< Grants reserved for each applicable registration.
+    std::optional<ReceivingOutputBytes> output; ///< Required on a network route; tape owns no network output.
+    ReceivingWorkBytes work{};                  ///< Independent routing, delivery and disposal quanta.
+    std::size_t desiredSubscriptionBytes{}; ///< Shared endpoint backing for desired sets, candidates and observer cuts.
+};
+
+/** Named count compatibility or explicit receiving bytes. */
+using ReceivingResourcePolicy = std::variant<ReceivingLegacyCountPolicy, ReceivingByteResourcePolicy>;
+
+/** Explicit legacy-count HISTORY storage policy. Byte receiving uses its independent lane and consumer grants. */
 struct HistoryReceivingOptions {
     std::size_t maximumPoints = 4096; ///< Shared distinct indexed points across all physical record/symbol partitions.
     std::size_t maximumFrames = 256;  ///< Peak retained source frames, including old plus incoming replacement.
@@ -192,10 +264,10 @@ struct VerifiedTlsOptions {
 
 /** Endpoint policy; defaults need no caller-owned queue or turn-work objects. */
 struct EndpointOptions {
-    static constexpr std::size_t MAXIMUM_BATCH_RECORDS = 4;             ///< Qualified physical callback record ceiling.
-    static constexpr std::size_t MAXIMUM_PENDING_RECORDS = 128;         ///< Qualified detached record slot ceiling.
+    static constexpr std::size_t MAXIMUM_BATCH_RECORDS = 4;             ///< Named legacy callback record ceiling.
+    static constexpr std::size_t MAXIMUM_PENDING_RECORDS = 128;         ///< Named legacy detached record slot ceiling.
     static constexpr std::size_t DEFAULT_RECEIVE_MESSAGE_BYTES = 8192;  ///< Standard incoming QTP body budget.
-    static constexpr std::size_t MAXIMUM_RECEIVE_MESSAGE_BYTES = 65536; ///< Largest supported incoming QTP body budget.
+    static constexpr std::size_t MAXIMUM_RECEIVE_MESSAGE_BYTES = 65536; ///< Named legacy maximum incoming QTP body.
     DeliveryContract contract = DeliveryContract::TICKER;               ///< Selected source contract for this endpoint.
     std::chrono::milliseconds connectTimeout{5000};                     ///< Whole native connection attempt deadline.
     std::chrono::milliseconds dnsTimeout{5000};                         ///< Whole two-family lookup deadline.
@@ -210,15 +282,18 @@ struct EndpointOptions {
     bool enableWildcard = false; ///< Explicit controlled-peer STREAM All permission; never enabled by text or peer.
     std::optional<std::chrono::milliseconds> requestedAggregationPeriod; ///< Initial server request; null asks for
                                                                          ///< server default, never an effective result.
-    HistoryReceivingOptions history;  ///< Used only by the explicit HISTORY contract; never application work credits.
+    HistoryReceivingOptions history;  ///< Legacy-count HISTORY policy; byte receiving requires these fields unchanged.
     bool unitaryOrderSources = false; ///< SDK default/plain/negative sources use unitary bid/ask pairs when true;
                                       ///< explicit sources are independent.
-    std::size_t batchRecords = MAXIMUM_BATCH_RECORDS;     ///< Maximum whole physical records per callback selection.
-    std::size_t pendingRecords = MAXIMUM_PENDING_RECORDS; ///< Detached record slots per subscription.
+    std::size_t batchRecords = MAXIMUM_BATCH_RECORDS; ///< Legacy selection ceiling; byte mode requires this default.
+    std::size_t pendingRecords = MAXIMUM_PENDING_RECORDS; ///< Legacy slot ceiling; byte mode requires this default.
     std::chrono::milliseconds aggregationPeriod{0};       ///< Local delivery cadence; zero selects immediate delivery.
     std::optional<VerifiedTlsOptions> tls; ///< Explicit verified network transport. Absence selects plain TCP.
     std::size_t maximumReceiveMessageBytes =
-        DEFAULT_RECEIVE_MESSAGE_BYTES; ///< Incoming QTP type and payload bytes, 8192..65536, excluding length prefix.
+        DEFAULT_RECEIVE_MESSAGE_BYTES; ///< Incoming QTP type and payload bytes, excluding the length prefix.
+    ///< Named legacy accepts 8192..65536; default and explicit byte receiving accept 1..INT_MAX.
+    std::optional<ReceivingResourcePolicy> receivingResourcePolicy;
+    ///< Omission selects independent byte grants. Select ReceivingLegacyCountPolicy explicitly for count compatibility.
 };
 
 /** Most recent owning observation of one fixed OnDemand source. */
@@ -728,7 +803,7 @@ template <class Event> class Subscription final {
     }
 
     /** Atomically add explicit selectors. Current market types ignore INDEXED source IDs as Java does.
-     * @param selectors Borrowed batch of at most maximumSymbolsPerSubscription values, including duplicates.
+     * @param selectors Borrowed batch. Count mode limits raw arguments, including duplicates.
      * @throws Error Unsupported TIME_SERIES, disabled/non-STREAM ALL, invalid text or finite capacity refusal;
      * no part of the batch is published. No caller value or source name is retained by reference.
      */
@@ -816,6 +891,7 @@ class Feed final {
      * @param types Raw supported type arguments, including duplicates, borrowed only during the call.
      * @param registeredDelivery True selects owning variants; false is used only by the one-type wrapper.
      * @param timeSeries True selects verified time-series mode; false preserves ordinary admission.
+     * @param snapshotDemand True marks temporary snapshot demand, including HISTORY routing in MIXED mode.
      * @return One port with its complete immutable selection and exact listener value shape.
      */
     std::shared_ptr<detail::SubscriptionPort> createSubscriptionPort(std::span<const EventType> types,

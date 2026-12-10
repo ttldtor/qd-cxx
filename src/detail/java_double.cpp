@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <utility>
 
 namespace org::ttldtor::qdcxx::detail {
@@ -116,7 +117,16 @@ class DecimalInteger {
 // interval. The strict small-operand boundary and two-digit scientific minimum are
 // observable compatibility details; see spec/ipf/PROFILE.md and spec/events/CANDLE-PERIOD.md, not host to_chars
 // formatting.
-DecimalDigits decimalDigits(double value) {
+namespace {
+constexpr auto DIGIT_ITERATIONS = CandleNumberText::DIGIT_ITERATIONS;
+
+struct FixedDigits {
+    std::array<char, DIGIT_ITERATIONS> digits{};
+    std::size_t count = 0;
+    int exponent = 0;
+};
+
+FixedDigits fixedDigits(double value) noexcept {
     auto bits = std::bit_cast<std::uint64_t>(value);
     auto fraction = bits & FRACTION_MASK;
     auto encodedExponent = static_cast<int>((bits >> 52) & EXPONENT_MASK);
@@ -171,10 +181,11 @@ DecimalDigits decimalDigits(double value) {
     margin.shift(marginTwos);
     auto tenDenominator = denominator;
     tenDenominator.multiply(10);
-    std::string digits;
+    FixedDigits result;
+    auto &digits = result.digits;
     bool low = false, high = false;
 
-    for (int iteration = 0; iteration < 20; ++iteration) {
+    for (int iteration = 0; iteration < static_cast<int>(DIGIT_ITERATIONS); ++iteration) {
         auto digit = numerator.digit(denominator);
         numerator.multiply(10);
         margin.multiply(10);
@@ -203,15 +214,15 @@ DecimalDigits decimalDigits(double value) {
         if (iteration == 0 && digit == 0 && !high) {
             --exponent;
         } else {
-            digits.push_back(static_cast<char>('0' + digit));
+            digits[result.count++] = static_cast<char>('0' + digit);
         }
 
-        if (digits.size() == 1 && (exponent < -3 || exponent >= 8)) {
+        if (result.count == 1 && (exponent < -3 || exponent >= 8)) {
             low = false;
             high = false;
         }
 
-        if (!digits.empty() && (low || high)) {
+        if (result.count != 0 && (low || high)) {
             break;
         }
     }
@@ -220,8 +231,8 @@ DecimalDigits decimalDigits(double value) {
     twiceRemainder.multiply(2);
     auto half = twiceRemainder.compare(tenDenominator);
 
-    if (high && (!low || half > 0 || (half == 0 && ((digits.back() - '0') % 2 != 0)))) {
-        auto position = digits.size();
+    if (high && (!low || half > 0 || (half == 0 && ((digits[result.count - 1] - '0') % 2 != 0)))) {
+        auto position = result.count;
 
         while (position > 0 && digits[position - 1] == '9') {
             digits[--position] = '0';
@@ -235,7 +246,16 @@ DecimalDigits decimalDigits(double value) {
         }
     }
 
-    return {std::move(digits), exponent};
+    result.exponent = exponent;
+
+    return result;
+}
+} // namespace
+
+DecimalDigits decimalDigits(double value) {
+    const auto fixed = fixedDigits(value);
+
+    return {std::string(fixed.digits.data(), fixed.count), fixed.exponent};
 }
 
 // Compare a positive finite binary64 value with its complete decimal text exactly. This is
@@ -276,7 +296,14 @@ int compareBinaryToDecimal(double value, std::string_view text) {
     return binary.compare(decimal);
 }
 
-std::optional<double> parseJavaDouble(std::u16string_view value) {
+namespace {
+/** Parse using caller-selected temporary ASCII storage; no storage is retained.
+ * @tparam Storage Callable returning writable storage for the requested number of characters.
+ * @param value Borrowed UTF-16 numeric text.
+ * @param storage Synchronous storage provider, invoked only after prefix/suffix processing.
+ * @return The reference value or a syntax refusal.
+ */
+template <class Storage> std::optional<double> parseJavaDoubleWithStorage(std::u16string_view value, Storage storage) {
     while (!value.empty() && value.front() <= u' ') {
         value.remove_prefix(1);
     }
@@ -314,16 +341,17 @@ std::optional<double> parseJavaDouble(std::u16string_view value) {
         value.remove_prefix(2);
     }
 
-    std::string ascii;
-    ascii.reserve(value.size());
+    auto backing = storage(value.size());
 
-    for (auto unit : value) {
-        if (unit > 127) {
+    for (std::size_t index = 0; index < value.size(); ++index) {
+        if (value[index] > 127) {
             return std::nullopt;
         }
 
-        ascii.push_back(static_cast<char>(unit));
+        backing[index] = static_cast<char>(value[index]);
     }
+
+    const std::string_view ascii(backing.data(), value.size());
 
     auto exponentPosition = ascii.find_first_of(hexadecimal ? "pP" : "eE");
 
@@ -415,6 +443,28 @@ std::optional<double> parseJavaDouble(std::u16string_view value) {
     return negative ? -result : result;
 }
 
+} // namespace
+
+std::optional<double> parseJavaDouble(std::u16string_view value) {
+    std::string storage;
+
+    return parseJavaDoubleWithStorage(value, [&](std::size_t size) {
+        storage.resize(size);
+
+        return std::span<char>(storage.data(), storage.size());
+    });
+}
+
+std::optional<double> parseJavaDouble(std::u16string_view value, std::span<char> scratch) {
+    return parseJavaDoubleWithStorage(value, [&](std::size_t size) {
+        if (size > scratch.size()) {
+            throw std::length_error("Insufficient numeric scratch");
+        }
+
+        return scratch.first(size);
+    });
+}
+
 /** @param value Any binary64 value.
  * @return Java narrowing conversion: NaN zero, saturated overflow, truncation otherwise.
  */
@@ -434,60 +484,78 @@ std::int64_t javaLong(double value) noexcept {
     return static_cast<std::int64_t>(value);
 }
 
-namespace {
-/** @param text ASCII numeric text.
- * @return Independently owned UTF-16 copy.
- * @throws std::bad_alloc Output allocation fails.
- */
-std::u16string widen(std::string_view text) {
-    return {text.begin(), text.end()};
-}
+CandleNumberText renderCandleDouble(double value) noexcept {
+    CandleNumberText result;
+    const auto append = [&](std::string_view text) {
+        for (const char unit : text)
+            result.units[result.size++] = static_cast<char16_t>(unit);
+    };
+    const auto appendInteger = [&](std::int64_t integer) {
+        std::array<char, 21> buffer{};
+        const auto end = std::to_chars(buffer.data(), buffer.data() + buffer.size(), integer).ptr;
+        append({buffer.data(), end});
+    };
+    const auto integer = javaLong(value);
 
-/** @param value Multiplier outside the signed64 rendering branch, including nonfinite values.
- * @return Java Double.toString spelling using the shared reference digit engine.
- * @throws std::bad_alloc Output allocation fails.
- */
-std::u16string doubleText(double value) {
-    if (std::isnan(value)) {
-        return u"NaN";
+    if (value == static_cast<double>(integer)) {
+        appendInteger(integer);
+
+        return result;
     }
+
+    if (std::isnan(value)) {
+        append("NaN");
+
+        return result;
+    }
+
+    if (value < 0)
+        append("-");
 
     if (std::isinf(value)) {
-        return value < 0 ? u"-Infinity" : u"Infinity";
+        append("Infinity");
+
+        return result;
     }
 
-    auto magnitude = std::abs(value);
-    auto decimal = decimalDigits(magnitude);
-    std::string text;
+    const auto magnitude = std::abs(value);
+    const auto decimal = fixedDigits(magnitude);
+    const std::string_view digits(decimal.digits.data(), decimal.count);
 
     if (magnitude >= 1e-3 && magnitude < 1e7) {
-        auto point = decimal.exponent + 1;
+        const auto point = decimal.exponent + 1;
 
         if (point <= 0) {
-            text = "0." + std::string(static_cast<std::size_t>(-point), '0') + decimal.digits;
-        } else if (static_cast<std::size_t>(point) >= decimal.digits.size()) {
-            text = decimal.digits + std::string(static_cast<std::size_t>(point) - decimal.digits.size(), '0') + ".0";
+            append("0.");
+
+            for (int i = point; i < 0; ++i)
+                append("0");
+
+            append(digits);
+        } else if (static_cast<std::size_t>(point) >= digits.size()) {
+            append(digits);
+
+            for (auto i = digits.size(); i < static_cast<std::size_t>(point); ++i)
+                append("0");
+
+            append(".0");
         } else {
-            text = decimal.digits;
-            text.insert(static_cast<std::size_t>(point), 1, '.');
+            append(digits.substr(0, static_cast<std::size_t>(point)));
+            append(".");
+            append(digits.substr(static_cast<std::size_t>(point)));
         }
     } else {
-        text = decimal.digits.substr(0, 1) + ".";
-        text += decimal.digits.size() == 1 ? "0" : decimal.digits.substr(1);
-        text += "E" + std::to_string(decimal.exponent);
+        append(digits.substr(0, 1));
+        append(".");
+        append(digits.size() == 1 ? "0" : digits.substr(1));
+        append("E");
+        appendInteger(decimal.exponent);
     }
 
-    if (value < 0) {
-        text.insert(text.begin(), '-');
-    }
-
-    return widen(text);
+    return result;
 }
-} // namespace
 
 std::u16string formatCandleDouble(double value) {
-    auto integer = javaLong(value);
-
-    return value == static_cast<double>(integer) ? widen(std::to_string(integer)) : doubleText(value);
+    return std::u16string(renderCandleDouble(value).view());
 }
 } // namespace org::ttldtor::qdcxx::detail

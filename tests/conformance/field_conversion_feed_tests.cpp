@@ -88,7 +88,6 @@ void check(const std::map<std::string, f::Scenario> &corpus, const std::string &
     require(bool(registry), "Default finite conversion registry refused");
     q::api::RuntimeOptions runtimeOptions;
     runtimeOptions.maximumSubscriptionsPerEndpoint = 1;
-    runtimeOptions.maximumSymbolsPerSubscription = 1;
     runtimeOptions.dnsServers.push_back({{127, 0, 0, 1}});
     q::api::ApiRuntime runtime(runtimeOptions);
     q::api::EndpointOptions options;

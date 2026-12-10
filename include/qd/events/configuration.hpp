@@ -26,6 +26,8 @@ struct Configuration {
 
 /** Immutable exact-schema projection, independent of receiving version-state and codec execution. */
 class PreparedConfiguration {
+    friend struct detail::ProjectionFieldAccess;
+
     EventMapping mapping_;
     explicit PreparedConfiguration(EventMapping mapping);
 

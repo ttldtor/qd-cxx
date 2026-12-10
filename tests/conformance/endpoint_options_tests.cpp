@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: BSL-1.0
 // Internal CTest runner: explicit synthetic settings, no sockets or credential acquisition.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "../../src/client/funded_endpoint_options.hpp"
+#include "../../src/core/source_byte_domains.hpp"
 #include "qd/client/endpoint_options.hpp"
 #include "qd/events/quote.hpp"
 
@@ -200,4 +202,52 @@ TEST_CASE("native units arithmetic and handoff unsupported profiles are truthful
     CHECK_FALSE(d::EndpointOptions::create(local, input));
     CHECK_FALSE(d::controlledStreamSettings(0ms));
     CHECK(d::controlledStreamSettings(600000ms));
+}
+
+TEST_CASE("funded network settings retain the same immutable schema and release the source control") {
+    const auto metadata = c::detail::RecordByteBudget::metadataAllocationBytes();
+    auto domains = c::detail::SourceByteDomains::create(metadata + 65536, metadata);
+    REQUIRE(domains);
+    auto origin = std::make_shared<const c::LocalSchema>(schema());
+    const auto &input = domains->input();
+    using Pressure = c::detail::RecordBlockError;
+    auto pressure = Pressure::WRONG_CONTEXT;
+    std::size_t exact = 0;
+    auto config = settings();
+    c::detail::RecordByteReservation storage(input, 0);
+    {
+        auto occupied = c::detail::RecordByteReservation(input, input->capacity - input->used);
+        auto denied =
+            d::detail::FundedEndpointOptions::create(origin, std::move(config), std::move(storage), input, &pressure);
+        REQUIRE_FALSE(denied);
+        CHECK(denied.error().error == d::EndpointError::RESOURCE_LIMIT);
+        CHECK(pressure == Pressure::WOULD_BLOCK);
+        CHECK(config.host == "127.0.0.1");
+        CHECK(storage.belongsTo(input));
+    }
+    {
+        auto network =
+            d::detail::FundedEndpointOptions::create(origin, std::move(config), std::move(storage), input, &pressure);
+        REQUIRE(network);
+        CHECK(&network->schema() == origin.get());
+        CHECK(network->settings().host == "127.0.0.1");
+        CHECK(input->used > metadata);
+        exact = input->used.load();
+        REQUIRE(d::detail::FundedEndpointOptions::controlBytes());
+        CHECK(*d::detail::FundedEndpointOptions::controlBytes() == exact - metadata);
+        CHECK(domains->output()->used == metadata);
+    }
+    CHECK(input->used == metadata);
+
+    for (std::size_t missing : {0U, 1U}) {
+        auto test = c::detail::SourceByteDomains::create(exact - missing, metadata);
+        REQUIRE(test);
+        auto values = settings();
+        c::detail::RecordByteReservation owned(test->input(), 0);
+        pressure = Pressure::WRONG_CONTEXT;
+        auto network = d::detail::FundedEndpointOptions::create(origin, std::move(values), std::move(owned),
+                                                                test->input(), &pressure, metadata);
+        CHECK(network.has_value() == !missing);
+        CHECK(pressure == (missing ? Pressure::CAPACITY_EXCEEDED : Pressure::WRONG_CONTEXT));
+    }
 }

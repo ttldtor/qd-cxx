@@ -1,7 +1,15 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #include "qd/events/market_event_symbols.hpp"
+#include "market_event_symbols.hpp"
+#include <limits>
 #include <stdexcept>
+
+namespace org::ttldtor::qdcxx::events::detail::owned_fields {
+Profile buildProfile() noexcept {
+    return qdcxx::detail::storage_geometry::translationUnitProfile();
+}
+} // namespace org::ttldtor::qdcxx::events::detail::owned_fields
 
 namespace org::ttldtor::qdcxx::events::market_symbols {
 namespace {
@@ -48,66 +56,124 @@ char16_t getExchangeCode(std::optional<std::u16string_view> symbol) noexcept {
     return hasExchangeCode(symbol) ? (*symbol)[lengthWithoutAttributes(*symbol) - 1] : 0;
 }
 
-std::optional<std::u16string> getBaseSymbol(std::optional<std::u16string_view> symbol) {
-    if (!symbol) {
+namespace detail {
+std::optional<std::size_t> checkedSymbolUnits(std::size_t prefix, char16_t exchange, std::size_t tail) noexcept {
+    constexpr auto MAX_UNITS = std::numeric_limits<std::size_t>::max();
+    constexpr std::size_t EXCHANGE_UNITS = 2;
+    const auto suffix = exchange ? EXCHANGE_UNITS : 0;
+
+    if (prefix > MAX_UNITS - tail || prefix + tail > MAX_UNITS - suffix) {
         return std::nullopt;
     }
 
-    return std::u16string(symbol->substr(0, baseLength(*symbol, lengthWithoutAttributes(*symbol))));
+    return prefix + tail + suffix;
 }
 
-std::optional<std::u16string> changeExchangeCode(std::optional<std::u16string_view> symbol, char16_t exchangeCode) {
-    if (!symbol && exchangeCode == 0) {
-        return std::nullopt;
+std::optional<std::size_t> symbolAllocatorRequest(std::size_t units, SymbolBuilder builder) noexcept {
+    return fields::textRequest(fields::buildProfile(), units, builder);
+}
+
+BorrowedMarketSymbolConstruction::BorrowedMarketSymbolConstruction(std::optional<std::u16string_view> prefix,
+                                                                   char16_t exchange, std::u16string_view tail) noexcept
+    : prefix_(prefix), exchange_(exchange), tail_(tail),
+      units_(checkedSymbolUnits(prefix ? prefix->size() : 0, exchange, tail.size())) {
+}
+
+BorrowedMarketSymbolConstruction BorrowedMarketSymbolConstruction::regional(std::optional<std::u16string_view> symbol,
+                                                                            char16_t exchange) noexcept {
+    if (!symbol && !exchange) {
+        return literal(std::nullopt);
     }
 
     const auto input = symbol.value_or(u"");
     const auto length = lengthWithoutAttributes(input);
     const auto base = baseLength(input, length);
-    const auto keptUnits = base + (input.size() - length);
-    constexpr std::size_t EXCHANGE_SUFFIX_UNITS = 2;
-    const auto suffixUnits = exchangeCode != 0 ? EXCHANGE_SUFFIX_UNITS : 0;
+
+    if (!exchange && base == length) {
+        return literal(symbol);
+    }
+
+    return {input.substr(0, base), exchange, input.substr(length)};
+}
+
+BorrowedMarketSymbolConstruction
+BorrowedMarketSymbolConstruction::base(std::optional<std::u16string_view> symbol) noexcept {
+    if (!symbol) {
+        return literal(std::nullopt);
+    }
+
+    return literal(symbol->substr(0, baseLength(*symbol, lengthWithoutAttributes(*symbol))));
+}
+
+BorrowedMarketSymbolConstruction
+BorrowedMarketSymbolConstruction::replaceBase(std::optional<std::u16string_view> symbol,
+                                              std::optional<std::u16string_view> replacement) noexcept {
+    const auto input = symbol.value_or(u"");
+    const auto tail = input.substr(baseLength(input, lengthWithoutAttributes(input)));
+
+    if (tail.empty()) {
+        return literal(replacement);
+    }
+
+    return {replacement.value_or(u"null"), 0, tail};
+}
+
+std::optional<std::size_t> BorrowedMarketSymbolConstruction::allocatorRequest() const noexcept {
+    return units_ ? symbolAllocatorRequest(*units_, builder()) : std::nullopt;
+}
+
+std::u16string BorrowedMarketSymbolConstruction::materializeParts() const {
+    const auto prefix = prefix_.value_or(u"");
+
+    if (!units_) {
+        throw std::length_error("Market symbol exceeds string capacity");
+    }
+
     std::u16string result;
+    result.reserve(*units_);
+    result.append(prefix);
 
-    if (keptUnits > result.max_size() || suffixUnits > result.max_size() - keptUnits) {
-        throw std::length_error("Regional symbol exceeds string capacity");
-    }
-
-    // Reserve the complete result before copying; a growing prefix would overlap old and new text backing.
-    result.reserve(keptUnits + suffixUnits);
-    result.append(input.substr(0, base));
-
-    if (exchangeCode != 0) {
+    if (exchange_) {
         result.push_back(u'&');
-        result.push_back(exchangeCode);
+        result.push_back(exchange_);
     }
 
-    result.append(input.substr(length));
+    result.append(tail_);
 
     return result;
 }
 
+std::optional<std::u16string> BorrowedMarketSymbolConstruction::materializeOptional() const {
+    return prefix_ ? std::optional(materialize()) : std::nullopt;
+}
+} // namespace detail
+
+std::optional<std::u16string> getBaseSymbol(std::optional<std::u16string_view> symbol) {
+    return detail::BorrowedMarketSymbolConstruction::base(symbol).materializeOptional();
+}
+
+std::optional<std::u16string> changeExchangeCode(std::optional<std::u16string_view> symbol, char16_t exchangeCode) {
+    return detail::BorrowedMarketSymbolConstruction::regional(symbol, exchangeCode).materializeOptional();
+}
+
 std::optional<std::u16string> changeBaseSymbol(std::optional<std::u16string_view> symbol,
                                                std::optional<std::u16string_view> baseSymbol) {
-    const auto input = symbol.value_or(u"");
-    const auto length = lengthWithoutAttributes(input);
-    const auto suffix = input.substr(baseLength(input, length));
-
-    if (suffix.empty()) {
-        return baseSymbol ? std::optional<std::u16string>(*baseSymbol) : std::nullopt;
-    }
-
-    std::u16string result(baseSymbol.value_or(u"null"));
-    result.append(suffix);
-
-    return result;
+    return detail::BorrowedMarketSymbolConstruction::replaceBase(symbol, baseSymbol).materializeOptional();
 }
 
 bool hasAttributes(std::optional<std::u16string_view> symbol) noexcept {
     return symbol && lengthWithoutAttributes(*symbol) < symbol->size();
 }
 
-namespace {
+namespace detail {
+std::size_t attributeOffset(std::u16string_view symbol) noexcept {
+    return lengthWithoutAttributes(symbol);
+}
+
+std::u16string_view baseView(std::u16string_view symbol) noexcept {
+    return symbol.substr(0, baseLength(symbol, lengthWithoutAttributes(symbol)));
+}
+
 /** Locate the next attribute after an already found value separator.
  * Attribute scanning deliberately searches past commas for '=' as Java does.
  * @param symbol Borrowed exact UTF-16 input; no storage is retained.
@@ -120,25 +186,34 @@ std::size_t nextAttribute(std::u16string_view symbol, std::size_t equals) noexce
     return comma == std::u16string_view::npos ? symbol.size() : comma + 1;
 }
 
-/** Erase a scanned attribute and its adjoining separator, or the sole attribute block.
- * @param symbol Caller-owned mutable UTF-16 string; no reference is retained.
- * @param length Recognized opening-brace offset, preserved while removing attributes.
- * @param begin Scanned key offset, at least length + 1 and within symbol.
- * @param next Scanned next-key offset, at most symbol.size() and greater than begin.
- * @throws std::out_of_range A supplied erase offset is outside symbol; valid scanner offsets cannot cause this.
- */
-void dropAttribute(std::u16string &symbol, std::size_t length, std::size_t begin, std::size_t next) {
-    if (next == symbol.size()) {
-        if (begin == length + 1) {
-            symbol.resize(length);
-        } else {
-            symbol.erase(begin - 1, next - begin);
-        }
-    } else {
-        symbol.erase(begin, next - begin);
-    }
-}
+std::optional<std::u16string_view> attributeView(std::u16string_view symbol, std::u16string_view key) {
+    const auto offset = attributeOffset(symbol);
 
+    if (offset == symbol.size())
+        return std::nullopt;
+
+    auto position = offset + 1;
+
+    while (position < symbol.size()) {
+        const auto equals = symbol.find(u'=', position);
+
+        if (equals == symbol.npos)
+            break;
+
+        const auto next = nextAttribute(symbol, equals);
+
+        if (symbol.substr(position, equals - position) == key) {
+            return symbol.substr(equals + 1, next - equals - 2);
+        }
+
+        position = next;
+    }
+
+    return std::nullopt;
+}
+} // namespace detail
+
+namespace {
 /** Check key presence before inspecting a symbol or allocating its result.
  * @param key Optional borrowed UTF-16 key; empty is valid and nullopt is invalid.
  * @return Borrowed key view with the same lifetime as the caller's input; no storage is retained.
@@ -157,33 +232,7 @@ std::optional<std::u16string> getAttributeStringByKey(std::optional<std::u16stri
                                                       std::optional<std::u16string_view> key) {
     const auto requiredKey = requireKey(key);
 
-    if (!hasAttributes(symbol)) {
-        return std::nullopt;
-    }
-
-    auto position = lengthWithoutAttributes(*symbol) + 1;
-
-    while (position < symbol->size()) {
-        const auto equals = symbol->find(u'=', position);
-
-        if (equals == std::u16string_view::npos) {
-            break;
-        }
-
-        const auto next = nextAttribute(*symbol, equals);
-
-        if (symbol->substr(position, equals - position) == requiredKey) {
-            if (next - 1 < equals + 1) {
-                throw std::out_of_range("Invalid attribute value substring range");
-            }
-
-            return std::u16string(symbol->substr(equals + 1, next - equals - 2));
-        }
-
-        position = next;
-    }
-
-    return std::nullopt;
+    return detail::fields::ownNullableText(detail::attributeView(symbol.value_or(u""), requiredKey));
 }
 
 std::optional<std::u16string> changeAttributeStringByKey(std::optional<std::u16string_view> symbol,
@@ -196,55 +245,26 @@ std::optional<std::u16string> changeAttributeStringByKey(std::optional<std::u16s
     }
 
     std::u16string result(symbol.value_or(u""));
-    const auto length = lengthWithoutAttributes(result);
-
-    if (length == result.size()) {
-        if (value) {
-            result.append(u"{").append(requiredKey).append(u"=").append(*value).append(u"}");
-        }
-
-        return result;
-    }
-
-    auto position = length + 1;
-    bool added = false;
-
-    while (position < result.size()) {
-        const auto equals = result.find(u'=', position);
-
-        if (equals == std::u16string::npos) {
-            break;
-        }
-
-        const auto next = nextAttribute(result, equals);
-        const auto comparison = std::u16string_view(result).substr(position, equals - position).compare(requiredKey);
-
-        if (comparison == 0 && (!value || added)) {
-            dropAttribute(result, length, position, next);
-        } else if (value && (comparison == 0 || (comparison > 0 && !added))) {
-            std::u16string attribute(requiredKey);
-            attribute.append(u"=").append(*value);
-            const auto advance = attribute.size() + 1;
-
-            if (comparison == 0) {
-                result.replace(position, next - position - 1, attribute);
+    detail::editAttribute(
+        [&] {
+            return std::u16string_view(result);
+        },
+        [&](std::size_t at, std::size_t count, std::initializer_list<std::u16string_view> parts) {
+            if (parts.size() == 0) {
+                result.erase(at, count);
+            } else if (at == result.size()) {
+                for (const auto part : parts)
+                    result.append(part);
             } else {
-                attribute.push_back(u',');
-                result.insert(position, attribute);
+                std::u16string attribute;
+
+                for (const auto part : parts)
+                    attribute.append(part);
+
+                result.replace(at, count, attribute);
             }
-
-            added = true;
-            position += advance;
-        } else {
-            position = next;
-        }
-    }
-
-    if (value && !added) {
-        std::u16string attribute(u",");
-        attribute.append(requiredKey).append(u"=").append(*value);
-        result.insert(position - 1, attribute);
-    }
+        },
+        requiredKey, value);
 
     return result;
 }

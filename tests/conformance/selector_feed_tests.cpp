@@ -134,7 +134,6 @@ void check(const f::Scenario &scenario, bool reconnect, bool wrongMarker, Callba
     require(bool(registry), "Production selector registry refused");
     q::api::RuntimeOptions limits;
     limits.maximumSubscriptionsPerEndpoint = 3;
-    limits.maximumSymbolsPerSubscription = 4;
     limits.dnsServers.push_back({{127, 0, 0, 1}});
     q::api::ApiRuntime runtime(limits);
     q::api::EndpointOptions options;
@@ -214,12 +213,6 @@ void check(const f::Scenario &scenario, bool reconnect, bool wrongMarker, Callba
             mixed->addSelectors(std::span(&literalStar, 1));
         },
         q::api::ErrorCode::INVALID_ARGUMENT);
-    const std::array tooMany{all, all, all, all, all};
-    rejects(
-        [&] {
-            mixed->addSelectors(tooMany);
-        },
-        q::api::ErrorCode::RESOURCE_LIMIT);
 
     peer::PeerScript script;
     script.canonicalSymbols = script.describeAllRecords = true;
@@ -246,10 +239,21 @@ void check(const f::Scenario &scenario, bool reconnect, bool wrongMarker, Callba
 
     peer::Peer source(*schema, data, expected, 32, peer::PeerMode::HOLD, script);
     endpoint->connect("127.0.0.1:" + std::to_string(source.port()));
-    require(eventually([&] {
-                return observed->count.load() >= 14 || source.failed();
-            }),
-            "Initial selector delivery timed out");
+    const auto initialReady = eventually([&] {
+        return observed->count.load() >= 14 || source.failed();
+    });
+
+    if (!initialReady) {
+        const auto statistics = mixed->getStatistics();
+        std::cerr << "SELECTOR read=" << endpoint->getStatistics().connection.readDataRecords.value
+                  << " mixed=" << observed->count.load() << " typed=" << typedCount->load()
+                  << " admitted=" << statistics.admittedEvents.value << " pending=" << statistics.pendingEvents
+                  << " inFlight=" << statistics.inFlightEvents << " diagnostic=" << mixed->getDiagnostic().stage
+                  << " endpoint=" << endpoint->getDiagnostic().stage << " sent=" << source.initialDataSent()
+                  << " adds=" << source.adds() << '\n';
+    }
+
+    require(initialReady, "Initial selector delivery timed out");
     require(!source.failed() && observed->count.load() == 14, "Wildcard mixed selection duplicated or lost a record");
 
     if (reconnect) {
@@ -357,19 +361,12 @@ void check(const f::Scenario &scenario, bool reconnect, bool wrongMarker, Callba
                 "Explicit callback local ABORT history was lost or invented a data gap");
     }
 
-    bool expectedCutoffDiagnostic = closed.diagnostic.code == q::api::ErrorCode::NONE;
-#ifdef _WIN32
-    // The live frontier above precedes the explicit owner cutoff. Preserve the separately observed
-    // known native read-cancellation result without accepting an arbitrary transport failure.
-    expectedCutoffDiagnostic =
-        expectedCutoffDiagnostic || (closed.diagnostic.code == q::api::ErrorCode::TRANSPORT_FAILURE &&
-                                     closed.diagnostic.stage == "socket-read" && closed.diagnostic.nativeCode == 1236);
-#else
-    // In HOLD the peer closes only after the client's explicit cutoff/EOF, not a scripted server end.
-    expectedCutoffDiagnostic = expectedCutoffDiagnostic ||
-                               (closed.diagnostic.code == q::api::ErrorCode::TRANSPORT_FAILURE &&
-                                closed.diagnostic.stage == "recovery-peer-end" && closed.diagnostic.nativeCode == 0);
-#endif
+    // The healthy live frontier above precedes explicit cutoff. A clean native close may retain
+    // the same synthetic post-fence peer-end on either platform, without changing the drained prefix.
+    const bool expectedCutoffDiagnostic =
+        closed.diagnostic.code == q::api::ErrorCode::NONE ||
+        (closed.diagnostic.code == q::api::ErrorCode::TRANSPORT_FAILURE &&
+         closed.diagnostic.stage == "recovery-peer-end" && closed.diagnostic.nativeCode == 0);
     require(expectedCutoffDiagnostic, "Unexpected final diagnostic after explicit owner cutoff");
     require(mixed->getDiagnostic().code == q::api::ErrorCode::NONE, "Healthy selector subscription failed");
     std::lock_guard lock(observed->mutex);
@@ -426,7 +423,6 @@ void allFive(const f::Scenario &summary, const f::Scenario &trade, const f::Scen
     require(bool(registry), "Five-kind All registry refused");
     q::api::RuntimeOptions limits;
     limits.maximumSubscriptionsPerEndpoint = 1;
-    limits.maximumSymbolsPerSubscription = 1;
     limits.dnsServers.push_back({{127, 0, 0, 1}});
     q::api::ApiRuntime runtime(limits);
     q::api::EndpointOptions options;
@@ -518,6 +514,28 @@ void allFive(const f::Scenario &summary, const f::Scenario &trade, const f::Scen
     require(counts == std::array<std::size_t, 5>{1, 1, 2, 2, 2}, "All business type identity/membership differs");
 }
 
+/** Exercise only the explicit legacy raw-symbol argument bound, without changing ordinary network coverage. */
+void legacyCountSelectorBound() {
+    q::api::RuntimeOptions limits;
+    limits.maximumSymbolsPerSubscription = 4;
+    limits.dnsServers.push_back({{127, 0, 0, 1}});
+    q::api::ApiRuntime runtime(limits);
+    q::api::EndpointOptions options;
+    options.contract = q::api::DeliveryContract::STREAM;
+    options.enableWildcard = true;
+    options.receivingResourcePolicy = q::api::ReceivingLegacyCountPolicy{};
+    auto endpoint = runtime.createEndpoint(options);
+    auto subscription = endpoint->getFeed()->createSubscription<q::events::Quote>();
+    const auto all = Selector::all();
+    const std::array tooMany{all, all, all, all, all};
+    rejects(
+        [&] {
+            subscription->addSelectors(tooMany);
+        },
+        q::api::ErrorCode::RESOURCE_LIMIT);
+    runtime.closeAndAwaitTermination();
+}
+
 /** Exercise disabled permission and non-STREAM refusal without starting any native work. */
 void disabled() {
     q::api::RuntimeOptions limits;
@@ -553,6 +571,7 @@ int main(int argc, char **argv) {
 
     try {
         disabled();
+        legacyCountSelectorBound();
         const auto corpus = f::read(argv[1]);
         const auto summaries = summary_fixture::load(argv[2]);
         const auto trades = trade_fixture::load(argv[3]);

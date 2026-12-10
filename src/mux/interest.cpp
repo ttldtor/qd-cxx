@@ -1,10 +1,15 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
-#include "qd/mux/interest.hpp"
+#include "../core/funded_record_array.hpp"
+#include "../core/qualified_record_control.hpp"
+#include "interest_transaction.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <bit>
 #include <limits>
 #include <new>
+#include <numeric>
 #include <utility>
 
 namespace org::ttldtor::qdcxx::mux {
@@ -57,6 +62,105 @@ bool sameKey(const core::SubscriptionKey &left, const core::SubscriptionKey &rig
 }
 } // namespace
 
+namespace {
+/** Zero is reserved; max is the final usable activation. */
+constexpr std::optional<std::uint64_t> nextInterestIdentity(std::uint64_t previous) noexcept {
+    if (previous == std::numeric_limits<std::uint64_t>::max())
+        return {};
+
+    return previous + 1;
+}
+
+static_assert(nextInterestIdentity(0) == 1);
+static_assert(nextInterestIdentity(UINT64_MAX - 1) == UINT64_MAX);
+static_assert(!nextInterestIdentity(UINT64_MAX));
+
+/** Stop a byte-mode operation before the next unbudgeted visit, comparison or write. */
+struct InterestWork {
+    MuxWork &work;
+    bool ok = true;
+
+    bool take(std::size_t visits, std::size_t units = 0, std::size_t bytes = 0) noexcept {
+        ok = ok && charge(work.visits, visits) && charge(work.symbolUnits, units) && charge(work.bytes, bytes);
+
+        return ok;
+    }
+};
+
+/** In-place heap sort permits early work exhaustion without changing a comparator in flight. */
+template <class T, class Less> bool sortInterest(T *data, std::size_t count, InterestWork &meter, Less less) {
+    const auto sift = [&](std::size_t parent, std::size_t end) {
+        while (parent < end / 2 && meter.ok) {
+            auto child = parent * 2 + 1;
+
+            if (child + 1 < end && less(data[child], data[child + 1]))
+                ++child;
+
+            if (!meter.ok || !less(data[parent], data[child]) || !meter.take(1, 0, 3 * sizeof(T)))
+                break;
+
+            std::swap(data[parent], data[child]);
+            parent = child;
+        }
+    };
+
+    for (std::size_t n = count / 2; n && meter.ok; --n)
+        sift(n - 1, count);
+
+    for (std::size_t n = count; n > 1 && meter.take(1, 0, 3 * sizeof(T)); --n) {
+        std::swap(data[0], data[n - 1]);
+        sift(0, n - 1);
+    }
+
+    return meter.ok;
+}
+
+template <class T> using ByteResult = std::expected<T, MuxError>;
+using ByteLoan = core::detail::RecordByteReservation;
+
+struct InterestInput {
+    const MuxEntry *previous{};
+    bool first{};
+};
+
+struct InterestPlanRow {
+    const MuxEntry *previous{};
+    const core::SubscriptionRequest *replacement{};
+    std::size_t slot{}, leader{}, group{};
+
+    const core::SubscriptionKey &key() const noexcept {
+        return replacement ? replacement->key : previous->key;
+    }
+
+    core::SubscriptionRequest desired() const noexcept {
+        return replacement ? *replacement
+                           : core::SubscriptionRequest{previous->key, previous->historyBound, previous->projectionMask};
+    }
+};
+
+/** Paid lookup metadata belonging to one actual published or staged bank. */
+struct InterestByteBank {
+    core::detail::RecordByteReservation ranges;
+    core::detail::RecordByteReservation values;
+    std::unique_ptr<std::size_t[]> byKey;
+    std::unique_ptr<const MuxMembership *[]> byActivation;
+    std::size_t activationCount = 0;
+};
+
+/** The schema alias is already paid by the source; INDEX pays only this owner's actual objects and arrays. */
+struct InterestByteStorage {
+    core::detail::RecordByteReservation owner;
+    core::detail::RecordByteReservation clients;
+    std::array<InterestByteBank, 2> banks;
+    std::shared_ptr<const core::LocalSchema> schema;
+    std::shared_ptr<core::detail::RecordByteState> index;
+    std::optional<core::detail::RecordBlockError> pressure;
+    std::size_t fixedBytes = 0;
+    bool discarded = false;
+    std::size_t firstFree = 0;
+};
+} // namespace
+
 /** Complete fixed reservation; one bank is published and one is private scratch. */
 struct MuxState::State {
     /** Captured fixed provenance and explicit indexed-layout fact. */
@@ -88,6 +192,8 @@ struct MuxState::State {
         char16_t emptySymbol = 0;                               ///< Stable inline address for a zero-unit exact symbol.
     };
 
+    std::unique_ptr<InterestByteStorage> funding; ///< Empty for the original fixed-bank implementation.
+
     core::SubscriptionSelectorPolicy policy = core::SubscriptionSelectorPolicy::EXACT_ONLY; ///< Immutable profile.
     MuxLimits limits{};                                                 ///< Immutable finite capacities.
     core::SubscriptionFamily family = core::SubscriptionFamily::STREAM; ///< Fixed owner contract.
@@ -104,6 +210,219 @@ struct MuxState::State {
     std::uint64_t lastMembership = 0;  ///< Last issued key activation, never reused.
     std::uint64_t preparation = 0;     ///< Current inactive-bank write identity.
 
+    /** Grow only real client/range arrays. A smaller exact growth remains eligible when spare capacity cannot fit. */
+    std::expected<MuxClient, MuxError> byteClient(MuxWork &work, void *context = nullptr,
+                                                  detail::MuxStateAccess::BeforeClientPublish beforePublish = nullptr,
+                                                  std::size_t requiredIndexBytes = 0) {
+        using ByteError = core::detail::RecordBlockError;
+        using Loan = core::detail::RecordByteReservation;
+        auto &paid = *funding;
+        paid.pressure.reset();
+
+        const auto nextClient = nextInterestIdentity(lastClient);
+        const auto prospective = [&](std::size_t slot) {
+            MuxClient result;
+            result.identity_ = identity;
+            result.slot_ = slot;
+            result.activation_ = *nextClient;
+
+            return result;
+        };
+        const auto activate = [&](const MuxClient &result) {
+            clients[result.slot_].activation = result.activation_;
+            lastClient = result.activation_;
+            paid.firstFree = result.slot_ + 1;
+            ++revision;
+            releaseValues(1 - published);
+
+            return result;
+        };
+
+        if (!nextClient || revision == std::numeric_limits<std::uint64_t>::max())
+            return std::unexpected(MuxError::IDENTITY_EXHAUSTED);
+
+        auto required = ownBacking();
+
+        if (!accumulate(required, requiredIndexBytes)) {
+            paid.pressure = ByteError::SIZE_OVERFLOW;
+
+            return std::unexpected(MuxError::RESOURCE_LIMIT);
+        }
+
+        if (required > paid.index->capacity) {
+            paid.pressure = ByteError::CAPACITY_EXCEEDED;
+
+            return std::unexpected(MuxError::RESOURCE_LIMIT);
+        }
+
+        const auto openView = [&](const MuxClient &token) -> std::expected<void, MuxError> {
+            if (!beforePublish)
+                return {};
+
+            bool indexOccupied = false;
+            auto result = beforePublish(context, token, indexOccupied);
+
+            if (!result && indexOccupied) {
+                paid.pressure = ByteError::WOULD_BLOCK;
+
+                return std::unexpected(MuxError::RESOURCE_LIMIT);
+            }
+
+            return result;
+        };
+
+        for (std::size_t slot = paid.firstFree; slot < limits.clients; ++slot) {
+            if (!charge(work.visits, 1) || !charge(work.bytes, sizeof(Client)))
+                return std::unexpected(MuxError::WORK_LIMIT);
+
+            if (!clients[slot].activation) {
+                if (!charge(work.bytes, sizeof(MuxClient) + sizeof(Client) + 2 * sizeof(std::uint64_t)))
+                    return std::unexpected(MuxError::WORK_LIMIT);
+
+                const auto token = prospective(slot);
+
+                if (const auto ready = openView(token); !ready)
+                    return std::unexpected(ready.error());
+
+                return activate(token);
+            }
+        }
+
+        if (limits.clients == std::numeric_limits<std::size_t>::max())
+            return std::unexpected(MuxError::RESOURCE_LIMIT);
+
+        const auto exact = limits.clients + 1;
+        const auto preferred = limits.clients && limits.clients <= std::numeric_limits<std::size_t>::max() / 2
+                                   ? 2 * limits.clients
+                                   : exact;
+        const std::array capacities{preferred, exact};
+
+        try {
+            for (std::size_t attempt = 0; attempt < capacities.size(); ++attempt) {
+                if (!attempt && preferred == exact)
+                    continue;
+
+                const auto capacity = capacities[attempt];
+                const bool fallback = attempt + 1 < capacities.size();
+                const auto clientBytes = core::detail::recordArrayBytes<Client>(capacity);
+                const auto rangeBytes = core::detail::recordArrayBytes<Range>(capacity);
+                std::size_t nextBytes = clientBytes;
+                std::size_t intrinsic = required;
+                std::size_t visits = 1;
+                std::size_t byteWork = 0;
+                std::size_t oldArrays = paid.clients.size();
+                bool representable = accumulate(nextBytes, rangeBytes, 2) && accumulate(visits, limits.clients, 3) &&
+                                     accumulate(visits, capacity, 3) && accumulate(byteWork, nextBytes, 2);
+
+                for (const auto &bank : paid.banks) {
+                    representable = representable && accumulate(oldArrays, bank.ranges.size());
+                }
+
+                representable = representable && accumulate(byteWork, oldArrays, 2);
+
+                representable = representable && accumulate(intrinsic, nextBytes);
+
+                if (!representable || intrinsic > paid.index->capacity) {
+                    if (fallback)
+                        continue;
+
+                    paid.pressure = representable ? ByteError::CAPACITY_EXCEEDED : ByteError::SIZE_OVERFLOW;
+
+                    return std::unexpected(MuxError::RESOURCE_LIMIT);
+                }
+
+                if (fallback && requiredIndexBytes) {
+                    // Avoid spending this turn on spare slots when the exact view needs their credit.
+                    // Occupancy may change; array admission and the native view still acquire their own loans.
+                    const auto available = paid.index->capacity - paid.index->used.load(std::memory_order_relaxed);
+
+                    if (nextBytes + requiredIndexBytes > available)
+                        continue;
+                }
+
+                if (visits > work.visits || byteWork > work.bytes) {
+                    if (fallback)
+                        continue;
+
+                    return std::unexpected(MuxError::WORK_LIMIT);
+                }
+
+                auto backing = Loan::adopt(paid.index, 0);
+
+                if (auto admitted = backing.tryGrowTo(nextBytes); !admitted) {
+                    if (fallback)
+                        continue;
+
+                    paid.pressure = admitted.error();
+
+                    return std::unexpected(MuxError::RESOURCE_LIMIT);
+                }
+
+                work.visits -= visits;
+                work.bytes -= byteWork;
+                auto nextClients = core::detail::prepaidRecordArray<Client>(capacity, clientBytes);
+                auto nextFirst = core::detail::prepaidRecordArray<Range>(capacity, rangeBytes);
+                auto nextSecond = core::detail::prepaidRecordArray<Range>(capacity, rangeBytes);
+
+                for (std::size_t slot = 0; slot < limits.clients; ++slot) {
+                    nextClients[slot] = clients[slot];
+                    nextFirst[slot] = banks[0].ranges[slot];
+                    nextSecond[slot] = banks[1].ranges[slot];
+                }
+
+                const auto token = prospective(limits.clients);
+
+                if (const auto ready = openView(token); !ready) {
+                    if (fallback && paid.pressure == ByteError::WOULD_BLOCK) {
+                        // Candidate arrays are destroyed before their loan; both attempts consume work.
+                        paid.pressure.reset();
+                        continue;
+                    }
+
+                    return std::unexpected(ready.error());
+                }
+
+                // From here all transfers are no-fail; the exact split sum is the admitted request.
+                auto clientCredit = backing.split(clientBytes);
+                auto firstCredit = backing.split(rangeBytes);
+                auto secondCredit = backing.split(rangeBytes);
+                auto oldClients = std::move(paid.clients);
+                auto oldFirst = std::move(paid.banks[0].ranges);
+                auto oldSecond = std::move(paid.banks[1].ranges);
+                clients = std::move(nextClients);
+                banks[0].ranges = std::move(nextFirst);
+                banks[1].ranges = std::move(nextSecond);
+                paid.clients = std::move(*clientCredit);
+                paid.banks[0].ranges = std::move(*firstCredit);
+                paid.banks[1].ranges = std::move(*secondCredit);
+                limits.clients = capacity;
+
+                return activate(token);
+            }
+        } catch (ByteError error) {
+            paid.pressure = error;
+
+            return std::unexpected(MuxError::RESOURCE_LIMIT);
+        } catch (const std::bad_alloc &) {
+            return std::unexpected(MuxError::ALLOCATION_FAILURE);
+        }
+
+        return std::unexpected(MuxError::INVALID_STATE);
+    }
+
+    void releaseValues(std::size_t index) noexcept {
+        auto &bank = banks[index];
+        auto &paid = funding->banks[index];
+        paid.byActivation.reset();
+        paid.byKey.reset();
+        bank.aggregate.reset();
+        bank.entries.reset();
+        bank.symbols.reset();
+        paid.activationCount = 0;
+        bank.entryCount = bank.aggregateCount = bank.symbolCount = 0;
+        paid.values = {};
+    }
+
     /** Validate one client using only fixed metadata.
      * @param client Opaque token, possibly foreign or retired.
      * @return Whether owner identity, slot and activation all match.
@@ -111,6 +430,164 @@ struct MuxState::State {
     bool valid(const MuxClient &client) const noexcept {
         return client.identity_ == identity && client.activation_ != 0 && client.slot_ < limits.clients &&
                clients[client.slot_].activation == client.activation_;
+    }
+
+    std::size_t ownBacking() const noexcept {
+        const auto &paid = *funding;
+
+        return paid.fixedBytes + paid.clients.size() + paid.banks[0].ranges.size() + paid.banks[1].ranges.size() +
+               paid.banks[0].values.size() + paid.banks[1].values.size();
+    }
+
+    /** Include already retained sibling backing when classifying this transaction's intrinsic INDEX floor.
+     * @param bytes New allocation request, not yet charged to INDEX.
+     * @param scratch This preparation's already retained temporary backing.
+     * @param meter Remaining initialization and eventual cleanup work credits.
+     * @param intrinsicSiblingBytes Disjoint backing required on the same INDEX through commit or abandonment;
+     * it is already retained, so only the admission classification includes it.
+     * @return Owning reservation or typed permanent/temporary rejection preserving prior backing.
+     */
+    ByteResult<ByteLoan> acquireValues(std::size_t bytes, std::size_t scratch, InterestWork &meter,
+                                       std::size_t intrinsicSiblingBytes) {
+        auto intrinsic = ownBacking();
+
+        if (!accumulate(intrinsic, intrinsicSiblingBytes) || !accumulate(intrinsic, scratch) ||
+            !accumulate(intrinsic, bytes)) {
+            funding->pressure = core::detail::RecordBlockError::SIZE_OVERFLOW;
+
+            return std::unexpected(MuxError::RESOURCE_LIMIT);
+        }
+
+        if (intrinsic > funding->index->capacity) {
+            funding->pressure = core::detail::RecordBlockError::CAPACITY_EXCEEDED;
+
+            return std::unexpected(MuxError::RESOURCE_LIMIT);
+        }
+
+        // Charge initialization and eventual cleanup before constructing the array.
+        if (!meter.take(1, 0, bytes) || !meter.take(1, 0, bytes))
+            return std::unexpected(MuxError::WORK_LIMIT);
+
+        auto loan = ByteLoan::adopt(funding->index, 0);
+
+        if (auto ready = loan.tryGrowTo(bytes); !ready) {
+            funding->pressure = ready.error();
+
+            return std::unexpected(MuxError::RESOURCE_LIMIT);
+        }
+
+        return loan;
+    }
+
+    int compare(const core::SubscriptionKey &a, const core::SubscriptionKey &b, InterestWork &meter) const noexcept {
+        if (!meter.take(1))
+            return 0;
+
+        const auto left = std::pair{*funding->schema->recordId(a.context), a.selector};
+        const auto right = std::pair{*funding->schema->recordId(b.context), b.selector};
+
+        if (left != right)
+            return left < right ? -1 : 1;
+
+        if (!meter.take(0, std::min(a.symbol.size(), b.symbol.size())))
+            return 0;
+
+        return a.symbol.compare(b.symbol);
+    }
+
+    template <class KeyAt>
+    std::optional<std::size_t> search(const std::size_t *order, std::size_t size, const core::SubscriptionKey &key,
+                                      InterestWork &meter, KeyAt keyAt) const noexcept {
+        std::size_t first = 0;
+
+        while (first < size && meter.ok) {
+            const auto position = first + (size - first) / 2;
+            const auto result = compare(keyAt(order[position]), key, meter);
+
+            if (!result)
+                return order[position];
+
+            if (result < 0)
+                first = position + 1;
+            else
+                size = position;
+        }
+
+        return {};
+    }
+
+    const MuxEntry *lookup(std::size_t index, Range range, const core::SubscriptionKey &key,
+                           InterestWork &meter) const noexcept {
+        if (!range.count)
+            return nullptr;
+
+        const auto &bank = banks[index];
+        const auto found = search(funding->banks[index].byKey.get() + range.offset, range.count, key, meter,
+                                  [&](auto n) -> const auto & {
+                                      return bank.entries[n].key;
+                                  });
+
+        return found ? &bank.entries[*found] : nullptr;
+    }
+
+    using Matches = std::array<const MuxEntry *, 2>;
+
+    ByteResult<Matches> matchEntries(const MuxClient &client, const core::SubscriptionKey &key,
+                                     std::optional<std::int64_t> time, MuxWork &work) const noexcept {
+        InterestWork meter{work};
+
+        if (!charge(work.operations, 1))
+            return std::unexpected(MuxError::WORK_LIMIT);
+
+        if (!valid(client))
+            return std::unexpected(MuxError::INVALID_CLIENT);
+
+        if (!meter.take(
+                1, !key.symbol.empty() && policy != core::SubscriptionSelectorPolicy::CANONICAL_STREAM_ALL_V1 ? 1 : 0))
+            return std::unexpected(MuxError::WORK_LIMIT);
+
+        if (const auto error = validateKey(key, true))
+            return std::unexpected(*error);
+
+        if ((family == core::SubscriptionFamily::HISTORY) != time.has_value())
+            return std::unexpected(MuxError::INVALID_HISTORY);
+
+        const auto range = banks[published].ranges[client.slot_];
+        Matches result{lookup(published, range, key, meter), nullptr};
+
+        if (result[0] && time && *time < *result[0]->historyBound)
+            result[0] = nullptr;
+
+        if (policy == core::SubscriptionSelectorPolicy::CANONICAL_STREAM_ALL_V1)
+            result[1] = lookup(published, range, {key.context, u"", core::SubscriptionSelectorKind::ALL}, meter);
+
+        if (!meter.ok)
+            return std::unexpected(MuxError::WORK_LIMIT);
+
+        if (!result[0] || (result[1] && result[1] < result[0]))
+            std::swap(result[0], result[1]);
+
+        return result;
+    }
+
+    bool hasActivation(std::size_t bankIndex, std::uint64_t activation, InterestWork &meter) const noexcept {
+        const auto &paid = funding->banks[bankIndex];
+        std::size_t first = 0, end = paid.activationCount;
+
+        while (first < end && meter.take(1)) {
+            const auto mid = first + (end - first) / 2;
+            const auto observed = paid.byActivation[mid]->activation_;
+
+            if (observed == activation)
+                return true;
+
+            if (observed < activation)
+                first = mid + 1;
+            else
+                end = mid;
+        }
+
+        return false;
     }
 
     /** Reserve a conservative whole-operation bound before scanning or touching scratch.
@@ -164,13 +641,19 @@ struct MuxState::State {
         bool found = false;
         bool indexed = false;
 
-        for (std::size_t i = 0; i < recordCount; ++i) {
-            if (records[i].context.matches(key.context)) {
+        if (funding) {
+            if (const auto id = funding->schema->recordId(key.context)) {
                 found = true;
-                indexed = records[i].indexed;
-                break;
+                indexed = records[static_cast<std::size_t>(*id)].indexed;
             }
-        }
+        } else
+            for (std::size_t i = 0; i < recordCount; ++i) {
+                if (records[i].context.matches(key.context)) {
+                    found = true;
+                    indexed = records[i].indexed;
+                    break;
+                }
+            }
 
         if (!found) {
             return MuxError::INVALID_CONTEXT;
@@ -250,6 +733,374 @@ struct MuxState::State {
         return nullptr;
     }
 
+    struct CommandInputs {
+        std::span<const core::SubscriptionRequest> requests;
+        std::span<const core::SubscriptionKey> keys;
+        bool removing;
+
+        std::size_t size() const noexcept {
+            return removing ? keys.size() : requests.size();
+        }
+
+        const core::SubscriptionKey &operator()(std::size_t i) const noexcept {
+            return removing ? keys[i] : requests[i].key;
+        }
+    };
+
+    struct IndexedInputs {
+        ByteLoan credit;
+        std::unique_ptr<std::size_t[]> order;
+        std::unique_ptr<InterestInput[]> info;
+        std::size_t unique, existing;
+        bool changed;
+    };
+
+    struct PlannedRows {
+        ByteLoan credit;
+        std::unique_ptr<InterestPlanRow[]> rows;
+        std::unique_ptr<std::size_t[]> order;
+        std::size_t size, groups, units, activations;
+    };
+
+    /** Validate in input order and retain the first position for each consistent key. */
+    ByteResult<IndexedInputs> indexInputs(const CommandInputs &input, Range oldRange, InterestWork &meter,
+                                          std::size_t intrinsicSiblingBytes) {
+        using core::detail::prepaidRecordArray;
+        using core::detail::recordArrayBytes;
+        using core::detail::recordByteSum;
+        const auto removing = input.removing;
+        const auto &requests = input.requests;
+        const auto count = input.size();
+        const auto &keyAt = input;
+        std::optional<MuxError> invalid;
+        std::size_t validCount = 0;
+
+        for (; validCount < count; ++validCount) {
+            const auto &key = keyAt(validCount);
+
+            if (!meter.take(1, key.symbol.empty() ? 0 : 1))
+                return std::unexpected(MuxError::WORK_LIMIT);
+
+            invalid = validateKey(key);
+
+            if (!invalid && !removing) {
+                if ((family == core::SubscriptionFamily::HISTORY) != requests[validCount].historyBound.has_value())
+                    invalid = MuxError::INVALID_HISTORY;
+                else if (!core::validDeliveryProjectionMask(requests[validCount].projectionMask))
+                    invalid = MuxError::INVALID_SELECTOR;
+            }
+
+            if (invalid)
+                break;
+        }
+
+        const auto positionsBytes = recordArrayBytes<std::size_t>(validCount);
+        const auto inputBytes = recordArrayBytes<InterestInput>(validCount);
+        auto inputCredit = acquireValues(recordByteSum(positionsBytes, inputBytes), 0, meter, intrinsicSiblingBytes);
+
+        if (!inputCredit)
+            return std::unexpected(inputCredit.error());
+
+        auto order = prepaidRecordArray<std::size_t>(validCount, positionsBytes);
+        auto info = prepaidRecordArray<InterestInput>(validCount, inputBytes);
+
+        for (std::size_t i = 0; i < validCount; ++i)
+            order[i] = i;
+
+        if (!sortInterest(order.get(), validCount, meter, [&](auto a, auto b) {
+                const auto cmp = compare(keyAt(a), keyAt(b), meter);
+
+                return cmp < 0 || (!cmp && a < b);
+            }))
+            return std::unexpected(MuxError::WORK_LIMIT);
+
+        std::size_t unique = 0, existing = 0;
+        bool changed = false;
+
+        for (std::size_t i = 0; i < validCount;) {
+            const auto first = order[i++];
+            order[unique++] = first;
+            info[first].first = true;
+
+            while (i < validCount && compare(keyAt(first), keyAt(order[i]), meter) == 0 && meter.ok) {
+                const auto other = order[i++];
+
+                if (!removing && (requests[first].historyBound != requests[other].historyBound ||
+                                  requests[first].projectionMask != requests[other].projectionMask))
+                    return std::unexpected(MuxError::CONTRADICTORY_INPUT);
+            }
+
+            if (!meter.ok)
+                return std::unexpected(MuxError::WORK_LIMIT);
+
+            const auto *previous = lookup(published, oldRange, keyAt(first), meter);
+
+            if (!meter.ok)
+                return std::unexpected(MuxError::WORK_LIMIT);
+
+            info[first].previous = previous;
+            existing += previous != nullptr;
+
+            if (removing)
+                changed |= previous != nullptr;
+            else
+                changed |= !previous || previous->historyBound != requests[first].historyBound ||
+                           previous->projectionMask != requests[first].projectionMask;
+        }
+
+        if (invalid)
+            return std::unexpected(*invalid);
+
+        return IndexedInputs{std::move(*inputCredit), std::move(order), std::move(info), unique, existing, changed};
+    }
+
+    /** Preserve the published encounter order while grouping physical keys by a separately sorted index. */
+    ByteResult<PlannedRows> planRows(Command command, const MuxClient &client, const CommandInputs &input,
+                                     const IndexedInputs &indexed, std::size_t size, InterestWork &meter,
+                                     std::size_t intrinsicSiblingBytes) {
+        using core::detail::prepaidRecordArray;
+        using core::detail::recordArrayBytes;
+        using core::detail::recordByteSum;
+        const auto removing = input.removing;
+        const auto &requests = input.requests;
+        const auto count = input.size();
+        const auto &keyAt = input;
+        const auto next = 1 - published;
+        const auto &old = banks[published];
+        const auto rowBytes = recordArrayBytes<InterestPlanRow>(size);
+        const auto sortBytes = recordArrayBytes<std::size_t>(size);
+        auto planCredit =
+            acquireValues(recordByteSum(rowBytes, sortBytes), indexed.credit.size(), meter, intrinsicSiblingBytes);
+
+        if (!planCredit)
+            return std::unexpected(planCredit.error());
+
+        auto rows = prepaidRecordArray<InterestPlanRow>(size, rowBytes);
+        auto sorted = prepaidRecordArray<std::size_t>(size, sortBytes);
+        std::size_t length = 0, units = 0, activations = 0;
+        auto &bank = banks[next];
+        const auto push = [&](std::size_t slot, const MuxEntry *previous,
+                              const core::SubscriptionRequest *replacement) {
+            auto &row = rows[length];
+            row = {previous, replacement, slot};
+            sorted[length] = length;
+            ++length;
+            units = recordByteSum(units, row.key().symbol.size());
+            const auto mask = replacement ? replacement->projectionMask : previous->projectionMask;
+            activations = recordByteSum(activations, 1 + static_cast<std::size_t>(std::popcount(mask)));
+        };
+
+        for (std::size_t slot = 0; slot < limits.clients; ++slot) {
+            if (!meter.take(1, 0, sizeof(Range)))
+                return std::unexpected(MuxError::WORK_LIMIT);
+
+            bank.ranges[slot] = {length, 0};
+            const bool edited = slot == client.slot_;
+
+            if (!edited || command == Command::ADD || removing) {
+                const auto range = old.ranges[slot];
+
+                for (std::size_t i = 0; i < range.count; ++i) {
+                    if (!meter.take(1))
+                        return std::unexpected(MuxError::WORK_LIMIT);
+
+                    const auto &entry = old.entries[range.offset + i];
+                    const auto match =
+                        edited ? search(indexed.order.get(), indexed.unique, entry.key, meter, keyAt) : std::nullopt;
+
+                    if (!meter.ok)
+                        return std::unexpected(MuxError::WORK_LIMIT);
+
+                    if (!match || !removing)
+                        push(slot, &entry, match ? &requests[*match] : nullptr);
+                }
+            }
+
+            if (edited && (command == Command::ADD || command == Command::REPLACE)) {
+                if (!meter.take(count))
+                    return std::unexpected(MuxError::WORK_LIMIT);
+
+                for (std::size_t i = 0; i < count; ++i)
+                    if (indexed.info[i].first && (command != Command::ADD || !indexed.info[i].previous))
+                        push(slot, indexed.info[i].previous, &requests[i]);
+            }
+        }
+
+        if (!sortInterest(sorted.get(), size, meter, [&](auto a, auto b) {
+                const auto cmp = compare(rows[a].key(), rows[b].key(), meter);
+
+                return cmp < 0 || (!cmp && a < b);
+            }))
+            return std::unexpected(MuxError::WORK_LIMIT);
+
+        std::size_t groups = 0;
+
+        for (std::size_t i = 0; i < size;) {
+            const auto first = sorted[i++];
+            rows[first].leader = first;
+            ++groups;
+
+            while (i < size && compare(rows[first].key(), rows[sorted[i]].key(), meter) == 0 && meter.ok)
+                rows[sorted[i++]].leader = first;
+
+            if (!meter.ok)
+                return std::unexpected(MuxError::WORK_LIMIT);
+        }
+
+        return PlannedRows{
+            std::move(*planCredit), std::move(rows), std::move(sorted), size, groups, units, activations};
+    }
+
+    /** Admit the complete packed bank before allocating or constructing the first entry. */
+    ByteResult<void> materializeRows(PlannedRows &plan, std::size_t inputBytes, std::uint64_t &nextActivation,
+                                     InterestWork &meter, std::size_t intrinsicSiblingBytes) {
+        using core::detail::prepaidRecordArray;
+        using core::detail::recordArrayBytes;
+        using core::detail::recordByteSum;
+        const auto size = plan.size;
+        const auto groups = plan.groups;
+        const auto units = plan.units;
+        const auto activations = plan.activations;
+        const auto sortBytes = recordArrayBytes<std::size_t>(size);
+        const auto next = 1 - published;
+        auto &bank = banks[next];
+        auto &rows = plan.rows;
+        const auto &sorted = plan.order;
+        const auto entryBytes = recordArrayBytes<MuxEntry>(size);
+        const auto aggregateBytes = recordArrayBytes<core::SubscriptionRequest>(groups);
+        const auto textBytes = recordArrayBytes<char16_t>(units);
+        const auto activationBytes = recordArrayBytes<const MuxMembership *>(activations);
+        const auto bankBytes = recordByteSum(recordByteSum(entryBytes, aggregateBytes),
+                                             recordByteSum(recordByteSum(textBytes, activationBytes), sortBytes));
+        auto values =
+            acquireValues(bankBytes, recordByteSum(inputBytes, plan.credit.size()), meter, intrinsicSiblingBytes);
+
+        if (!values)
+            return std::unexpected(values.error());
+
+        auto &index = funding->banks[next];
+        index.values = std::move(*values);
+
+        struct Candidate {
+            State &state;
+            std::size_t index;
+            bool keep{};
+
+            ~Candidate() {
+                if (!keep)
+                    state.releaseValues(index);
+            }
+        } candidate{*this, next};
+
+        bank.entries = prepaidRecordArray<MuxEntry>(size, entryBytes);
+        bank.aggregate = prepaidRecordArray<core::SubscriptionRequest>(groups, aggregateBytes);
+        bank.symbols = prepaidRecordArray<char16_t>(units, textBytes);
+        index.byKey = prepaidRecordArray<std::size_t>(size, sortBytes);
+        index.byActivation = prepaidRecordArray<const MuxMembership *>(activations, activationBytes);
+
+        for (std::size_t i = 0; i < size; ++i) {
+            auto &row = rows[i];
+
+            if (!meter.take(1 + core::MAX_DELIVERY_PROJECTIONS, row.key().symbol.size()))
+                return std::unexpected(MuxError::WORK_LIMIT);
+
+            if (auto result =
+                    appendEntry(bank, row.desired(), row.previous, clients[row.slot].activation, nextActivation);
+                !result)
+                return std::unexpected(result.error());
+
+            auto &entry = bank.entries[i];
+
+            if (row.leader == i) {
+                row.group = bank.aggregateCount++;
+                bank.aggregate[row.group] = {entry.key, entry.historyBound};
+            } else if (family == core::SubscriptionFamily::HISTORY) {
+                auto &bound = bank.aggregate[rows[row.leader].group].historyBound;
+                bound = std::min(*bound, *entry.historyBound);
+            }
+
+            index.byActivation[index.activationCount++] = &entry.membership;
+
+            for (const auto &projection : entry.projectionMemberships)
+                if (projection.activation_)
+                    index.byActivation[index.activationCount++] = &projection;
+
+            const auto position = sorted[i];
+            auto &range = bank.ranges[rows[position].slot];
+            index.byKey[range.offset + range.count++] = position;
+        }
+
+        if (!sortInterest(index.byActivation.get(), index.activationCount, meter, [&](auto *a, auto *b) {
+                return meter.take(1) && a->activation_ < b->activation_;
+            }))
+            return std::unexpected(MuxError::WORK_LIMIT);
+
+        candidate.keep = true;
+
+        return {};
+    }
+
+    ByteResult<PreparedChange> prepareFunded(Command command, const MuxClient &client,
+                                             std::span<const core::SubscriptionRequest> requests,
+                                             std::span<const core::SubscriptionKey> keys, MuxWork &work,
+                                             std::size_t intrinsicSiblingBytes) {
+        InterestWork meter{work};
+        funding->pressure.reset();
+        const auto &old = banks[published];
+        const auto oldRange = old.ranges[client.slot_];
+        const CommandInputs input{requests, keys, command == Command::REMOVE};
+        auto indexed = indexInputs(input, oldRange, meter, intrinsicSiblingBytes);
+
+        if (!indexed)
+            return std::unexpected(indexed.error());
+
+        if (preparation == std::numeric_limits<std::uint64_t>::max())
+            return std::unexpected(MuxError::IDENTITY_EXHAUSTED);
+
+        ++preparation;
+        funding->discarded = true;
+        const auto next = 1 - published;
+        releaseValues(next);
+        std::size_t selected = indexed->unique;
+
+        if (command == Command::ADD)
+            selected = core::detail::recordByteSum(oldRange.count, indexed->unique - indexed->existing);
+
+        if (input.removing)
+            selected = oldRange.count - indexed->existing;
+
+        const bool changed = command == Command::REMOVE_CLIENT || indexed->changed || selected != oldRange.count;
+        auto nextActivation = lastMembership;
+        const auto token = [&] {
+            funding->discarded = false;
+
+            return PreparedChange{identity,
+                                  revision,
+                                  preparation,
+                                  nextActivation,
+                                  command == Command::REMOVE_CLIENT ? std::optional{client.slot_} : std::nullopt,
+                                  changed};
+        };
+
+        if (!changed)
+            return token();
+
+        if (revision == std::numeric_limits<std::uint64_t>::max())
+            return std::unexpected(MuxError::IDENTITY_EXHAUSTED);
+
+        const auto size = core::detail::recordByteSum(old.entryCount - oldRange.count, selected);
+        auto plan = planRows(command, client, input, *indexed, size, meter, intrinsicSiblingBytes);
+
+        if (!plan)
+            return std::unexpected(plan.error());
+
+        if (auto stored = materializeRows(*plan, indexed->credit.size(), nextActivation, meter, intrinsicSiblingBytes);
+            !stored)
+            return std::unexpected(stored.error());
+
+        return token();
+    }
+
     /** Append owned text, stable activation and exact aggregate demand to private scratch.
      * @param bank Non-published bank.
      * @param request Validated borrowed desired input.
@@ -258,8 +1109,9 @@ struct MuxState::State {
      * @param nextMembership Private candidate activation counter, published only on commit.
      * @return Success or resource/identity rejection; published bank remains untouched.
      */
-    std::expected<void, MuxError> append(Bank &bank, const core::SubscriptionRequest &request, const MuxEntry *previous,
-                                         std::uint64_t clientActivation, std::uint64_t &nextMembership) noexcept {
+    std::expected<void, MuxError> appendEntry(Bank &bank, const core::SubscriptionRequest &request,
+                                              const MuxEntry *previous, std::uint64_t clientActivation,
+                                              std::uint64_t &nextMembership) noexcept {
         if (bank.entryCount == limits.entries ||
             request.key.symbol.size() > limits.totalSymbolUnits - bank.symbolCount) {
             return std::unexpected(MuxError::RESOURCE_LIMIT);
@@ -270,13 +1122,15 @@ struct MuxState::State {
         if (previous && previous->historyBound == request.historyBound) {
             membership = previous->membership;
         } else {
-            if (nextMembership == std::numeric_limits<std::uint64_t>::max()) {
+            const auto issued = nextInterestIdentity(nextMembership);
+
+            if (!issued) {
                 return std::unexpected(MuxError::IDENTITY_EXHAUSTED);
             }
 
             membership.identity_ = identity;
             membership.clientActivation_ = clientActivation;
-            membership.activation_ = ++nextMembership;
+            membership.activation_ = nextMembership = *issued;
         }
 
         auto *text = request.key.symbol.empty() ? &bank.emptySymbol : bank.symbols.get() + bank.symbolCount;
@@ -299,16 +1153,28 @@ struct MuxState::State {
             if (previous && previous->historyBound == request.historyBound && (previous->projectionMask & bit)) {
                 entry.projectionMemberships[i] = previous->projectionMemberships[i];
             } else {
-                if (nextMembership == std::numeric_limits<std::uint64_t>::max()) {
+                const auto issued = nextInterestIdentity(nextMembership);
+
+                if (!issued) {
                     return std::unexpected(MuxError::IDENTITY_EXHAUSTED);
                 }
 
                 auto &projection = entry.projectionMemberships[i];
                 projection.identity_ = identity;
                 projection.clientActivation_ = clientActivation;
-                projection.activation_ = ++nextMembership;
+                projection.activation_ = nextMembership = *issued;
             }
         }
+
+        return {};
+    }
+
+    std::expected<void, MuxError> append(Bank &bank, const core::SubscriptionRequest &request, const MuxEntry *previous,
+                                         std::uint64_t clientActivation, std::uint64_t &nextMembership) noexcept {
+        if (auto added = appendEntry(bank, request, previous, clientActivation, nextMembership); !added)
+            return added;
+
+        const auto &entry = bank.entries[bank.entryCount - 1];
 
         for (std::size_t i = 0; i < bank.aggregateCount; ++i) {
             auto &aggregate = bank.aggregate[i];
@@ -335,15 +1201,198 @@ struct MuxState::State {
 MuxState::MuxState(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {
 }
 
-MuxState::~MuxState() = default;
+MuxState::~MuxState() {
+    if (state_ && state_->funding) {
+        // The raw State and funding wrapper must be deleted before their common reservation returns.
+        auto backing = std::move(state_->funding->owner);
+        state_.reset();
+    }
+}
+
 MuxState::MuxState(MuxState &&other) noexcept = default;
 
 MuxState &MuxState::operator=(MuxState &&other) noexcept {
     if (this != &other) {
+        auto backing =
+            state_ && state_->funding ? std::move(state_->funding->owner) : core::detail::RecordByteReservation{};
+        state_.reset();
         state_ = std::move(other.state_);
     }
 
     return *this;
+}
+
+std::expected<MuxState, MuxError>
+detail::MuxStateAccess::createFunded(std::shared_ptr<const core::LocalSchema> schema, core::SubscriptionFamily family,
+                                     std::shared_ptr<core::detail::RecordByteState> index, MuxWork &work,
+                                     core::SubscriptionSelectorPolicy policy,
+                                     core::detail::RecordBlockError *pressure) {
+    using NativeState = MuxState::State;
+    using ByteError = core::detail::RecordBlockError;
+    using Loan = core::detail::RecordByteReservation;
+
+    if (!charge(work.operations, 1))
+        return std::unexpected(MuxError::WORK_LIMIT);
+
+    if (!schema || !index || !schema->sharesIdentityWith(*schema))
+        return std::unexpected(MuxError::INVALID_CONFIGURATION);
+
+    if (family != core::SubscriptionFamily::STREAM && family != core::SubscriptionFamily::TICKER &&
+        family != core::SubscriptionFamily::HISTORY)
+        return std::unexpected(MuxError::INVALID_STATE);
+
+    if ((policy != core::SubscriptionSelectorPolicy::EXACT_ONLY &&
+         policy != core::SubscriptionSelectorPolicy::CANONICAL_EXACT_V1 &&
+         policy != core::SubscriptionSelectorPolicy::CANONICAL_STREAM_ALL_V1) ||
+        (policy == core::SubscriptionSelectorPolicy::CANONICAL_STREAM_ALL_V1 &&
+         family != core::SubscriptionFamily::STREAM))
+        return std::unexpected(MuxError::UNSUPPORTED_SELECTOR);
+
+    constexpr auto control = core::detail::qualifiedRecordControlBytes<detail::Identity>();
+
+    if (!control)
+        return std::unexpected(MuxError::INVALID_STATE);
+
+    try {
+        const auto records = schema->records();
+        const auto recordBytes = core::detail::recordArrayBytes<NativeState::Record>(records.size());
+        std::size_t total = sizeof(NativeState) + sizeof(InterestByteStorage);
+        std::size_t construction = 0;
+
+        if (!accumulate(total, recordBytes) || !accumulate(total, *control) || !accumulate(construction, total, 2)) {
+            if (pressure)
+                *pressure = ByteError::SIZE_OVERFLOW;
+
+            return std::unexpected(MuxError::RESOURCE_LIMIT);
+        }
+
+        if (!charge(work.visits, records.size() + 1) || !charge(work.bytes, construction))
+            return std::unexpected(MuxError::WORK_LIMIT);
+
+        auto backing = Loan::adopt(index, 0);
+
+        if (auto admitted = backing.tryGrowTo(total); !admitted) {
+            if (pressure)
+                *pressure = admitted.error();
+
+            return std::unexpected(MuxError::RESOURCE_LIMIT);
+        }
+
+        // Keep the whole raw-object reservation local until every fallible construction has succeeded.
+        auto state = std::make_unique<NativeState>();
+        state->funding = std::make_unique<InterestByteStorage>();
+        auto controlCredit = backing.transferToAllocator(*control);
+        state->identity = std::allocate_shared<detail::Identity>(
+            core::detail::RecordBlockAllocator<detail::Identity>{*controlCredit, false, true});
+        state->records = core::detail::prepaidRecordArray<NativeState::Record>(records.size(), recordBytes);
+        state->recordCount = records.size();
+        state->policy = policy;
+        state->family = family;
+        state->storageBytes = total;
+        const auto representable = std::numeric_limits<std::size_t>::max();
+        state->limits = {records.size(), 0, representable, representable, representable, representable, representable,
+                         index->capacity};
+
+        for (std::size_t i = 0; i < records.size(); ++i) {
+            state->records[i] = {schema->recordContext(static_cast<std::int32_t>(i)),
+                                 records[i].hasTime && records[i].indexedTimeLayout.has_value()};
+        }
+
+        state->funding->schema = std::move(schema);
+        state->funding->index = std::move(index);
+        state->funding->fixedBytes = total;
+        state->funding->owner = std::move(backing);
+
+        return MuxState(std::move(state));
+    } catch (ByteError error) {
+        if (pressure)
+            *pressure = error;
+
+        return std::unexpected(MuxError::RESOURCE_LIMIT);
+    } catch (const std::bad_alloc &) {
+        return std::unexpected(MuxError::ALLOCATION_FAILURE);
+    }
+}
+
+std::weak_ptr<const void> detail::MuxStateAccess::weakIdentity(const MuxState &owner) noexcept {
+    return owner.state_ ? std::weak_ptr<const void>{owner.state_->identity} : std::weak_ptr<const void>{};
+}
+
+std::expected<MuxClient, MuxError> detail::MuxStateAccess::createClient(MuxState &owner, MuxWork &work,
+                                                                        core::detail::RecordBlockError *pressure) {
+    if (owner.state_ && owner.state_->funding)
+        owner.state_->funding->pressure.reset();
+
+    auto result = owner.createClient(work);
+
+    if (!result && pressure && owner.state_ && owner.state_->funding && owner.state_->funding->pressure)
+        *pressure = *owner.state_->funding->pressure;
+
+    return result;
+}
+
+std::expected<MuxClient, MuxError> detail::MuxStateAccess::createClientWith(MuxState &owner, MuxWork &work,
+                                                                            void *context,
+                                                                            BeforeClientPublish beforePublish,
+                                                                            std::size_t requiredIndexBytes,
+                                                                            core::detail::RecordBlockError *pressure) {
+    if (!charge(work.operations, 1))
+        return std::unexpected(MuxError::WORK_LIMIT);
+
+    if (!owner.state_ || !owner.state_->funding || !beforePublish)
+        return std::unexpected(MuxError::INVALID_STATE);
+
+    auto result = owner.state_->byteClient(work, context, beforePublish, requiredIndexBytes);
+
+    if (!result && pressure && owner.state_->funding->pressure)
+        *pressure = *owner.state_->funding->pressure;
+
+    return result;
+}
+
+std::expected<detail::MuxStateAccess::PreparedReplace, MuxError>
+detail::MuxStateAccess::prepareReplace(MuxState &owner, const MuxClient &client,
+                                       std::span<const core::SubscriptionRequest> requests, MuxWork &work,
+                                       core::detail::RecordBlockError *pressure, std::size_t intrinsicSiblingBytes) {
+    return prepareCommand(owner, MuxState::Command::REPLACE, client, requests, {}, work, pressure,
+                          intrinsicSiblingBytes);
+}
+
+std::expected<detail::MuxStateAccess::PreparedReplace, MuxError>
+detail::MuxStateAccess::prepareAdd(MuxState &owner, const MuxClient &client,
+                                   std::span<const core::SubscriptionRequest> requests, MuxWork &work,
+                                   core::detail::RecordBlockError *pressure, std::size_t intrinsicSiblingBytes) {
+    return prepareCommand(owner, MuxState::Command::ADD, client, requests, {}, work, pressure, intrinsicSiblingBytes);
+}
+
+std::expected<detail::MuxStateAccess::PreparedReplace, MuxError>
+detail::MuxStateAccess::prepareRemove(MuxState &owner, const MuxClient &client,
+                                      std::span<const core::SubscriptionKey> keys, MuxWork &work,
+                                      core::detail::RecordBlockError *pressure, std::size_t intrinsicSiblingBytes) {
+    return prepareCommand(owner, MuxState::Command::REMOVE, client, {}, keys, work, pressure, intrinsicSiblingBytes);
+}
+
+std::expected<detail::MuxStateAccess::PreparedReplace, MuxError>
+detail::MuxStateAccess::prepareCommand(MuxState &owner, MuxState::Command command, const MuxClient &client,
+                                       std::span<const core::SubscriptionRequest> requests,
+                                       std::span<const core::SubscriptionKey> keys, MuxWork &work,
+                                       core::detail::RecordBlockError *pressure, std::size_t intrinsicSiblingBytes) {
+    if (owner.state_ && owner.state_->funding)
+        owner.state_->funding->pressure.reset();
+
+    auto result = owner.prepare(command, client, requests, keys, work, intrinsicSiblingBytes);
+
+    if (!result && pressure && owner.state_ && owner.state_->funding && owner.state_->funding->pressure)
+        *pressure = *owner.state_->funding->pressure;
+
+    return result;
+}
+
+void detail::MuxStateAccess::discard(MuxState &owner, const PreparedReplace &candidate) noexcept {
+    if (owner.current(candidate) && owner.state_->funding) {
+        owner.state_->releaseValues(1 - owner.state_->published);
+        owner.state_->funding->discarded = true;
+    }
 }
 
 std::expected<MuxState, MuxError> MuxState::create(const core::LocalSchema &schema, core::SubscriptionFamily family,
@@ -449,6 +1498,9 @@ std::expected<MuxClient, MuxError> MuxState::createClient(MuxWork &work) {
 
     auto &state = *state_;
 
+    if (state.funding)
+        return state.byteClient(work);
+
     if (!charge(work.visits, state.limits.clients) ||
         !charge(work.bytes, sizeof(State::Client) + sizeof(MuxClient) + 2 * sizeof(std::uint64_t))) {
         return std::unexpected(MuxError::WORK_LIMIT);
@@ -480,7 +1532,7 @@ std::expected<MuxClient, MuxError> MuxState::createClient(MuxWork &work) {
 std::expected<MuxState::PreparedChange, MuxError> MuxState::prepare(Command command, const MuxClient &client,
                                                                     std::span<const core::SubscriptionRequest> requests,
                                                                     std::span<const core::SubscriptionKey> keys,
-                                                                    MuxWork &work) {
+                                                                    MuxWork &work, std::size_t intrinsicSiblingBytes) {
     if (!charge(work.operations, 1)) {
         return std::unexpected(MuxError::WORK_LIMIT);
     }
@@ -493,6 +1545,18 @@ std::expected<MuxState::PreparedChange, MuxError> MuxState::prepare(Command comm
 
     if (!state.valid(client)) {
         return std::unexpected(MuxError::INVALID_CLIENT);
+    }
+
+    if (state.funding) {
+        try {
+            return state.prepareFunded(command, client, requests, keys, work, intrinsicSiblingBytes);
+        } catch (core::detail::RecordBlockError error) {
+            state.funding->pressure = error;
+
+            return std::unexpected(MuxError::RESOURCE_LIMIT);
+        } catch (const std::bad_alloc &) {
+            return std::unexpected(MuxError::ALLOCATION_FAILURE);
+        }
     }
 
     const auto inputCount = command == Command::REMOVE ? keys.size() : requests.size();
@@ -633,7 +1697,7 @@ std::expected<MuxState::PreparedChange, MuxError> MuxState::prepare(Command comm
 
 bool MuxState::current(const PreparedChange &candidate) const noexcept {
     return state_ && state_->identity == candidate.identity && state_->revision == candidate.baseRevision &&
-           state_->preparation == candidate.preparation;
+           state_->preparation == candidate.preparation && (!state_->funding || !state_->funding->discarded);
 }
 
 std::expected<std::span<const MuxEntry>, MuxError> MuxState::preparedEntries(const PreparedChange &candidate,
@@ -675,8 +1739,14 @@ std::expected<MuxChange, MuxError> MuxState::commit(const PreparedChange &candid
     state.published = 1 - state.published;
     state.lastMembership = candidate.membership;
 
+    if (state.funding)
+        state.releaseValues(1 - state.published);
+
     if (candidate.retiredSlot) {
         state.clients[*candidate.retiredSlot].activation = 0;
+
+        if (state.funding)
+            state.funding->firstFree = std::min(state.funding->firstFree, *candidate.retiredSlot);
     }
 
     ++state.revision;
@@ -752,6 +1822,23 @@ std::expected<std::optional<MuxMembership>, MuxError> MuxState::select(const Mux
                                                                        core::SubscriptionKey key,
                                                                        std::optional<std::int64_t> rawTime,
                                                                        MuxWork &work) const {
+    if (state_ && state_->funding) {
+        auto matches = state_->matchEntries(client, key, rawTime, work);
+
+        if (!matches)
+            return std::unexpected(matches.error());
+
+        if (!(*matches)[0])
+            return std::optional<MuxMembership>{};
+
+        auto selected = (*matches)[0]->membership;
+
+        if ((*matches)[1])
+            selected.alternateActivation_ = (*matches)[1]->membership.activation_;
+
+        return std::optional<MuxMembership>{std::move(selected)};
+    }
+
     if (!charge(work.operations, 1)) {
         return std::unexpected(MuxError::WORK_LIMIT);
     }
@@ -856,6 +1943,29 @@ std::expected<bool, MuxError> MuxState::isCurrentInBank(const MuxClient &client,
     }
 
     const auto &bank = state_->banks[inactive ? 1 - state_->published : state_->published];
+
+    if (state_->funding) {
+        InterestWork meter{work};
+
+        if (!meter.take(1))
+            return std::unexpected(MuxError::WORK_LIMIT);
+
+        if (membership.identity_ != state_->identity || membership.clientActivation_ != client.activation_ ||
+            membership.activation_ == 0)
+            return false;
+
+        const bool found = state_->hasActivation(inactive ? 1 - state_->published : state_->published,
+                                                 membership.activation_, meter) ||
+                           (membership.alternateActivation_ &&
+                            state_->hasActivation(inactive ? 1 - state_->published : state_->published,
+                                                  membership.alternateActivation_, meter));
+
+        if (!meter.ok)
+            return std::unexpected(MuxError::WORK_LIMIT);
+
+        return found;
+    }
+
     const auto range = bank.ranges[client.slot_];
 
     std::size_t visits = 1;
@@ -898,6 +2008,44 @@ std::expected<bool, MuxError> MuxState::isCurrentInBank(const MuxClient &client,
 std::expected<core::CapturedDeliveryProjections<MuxMembership>, MuxError>
 MuxState::selectProjections(const MuxClient &client, core::SubscriptionKey key, std::optional<std::int64_t> rawTime,
                             MuxWork &work) const {
+    if (state_ && state_->funding) {
+        const auto matches = state_->matchEntries(client, key, rawTime, work);
+
+        if (!matches)
+            return std::unexpected(matches.error());
+
+        core::CapturedDeliveryProjections<MuxMembership> result;
+
+        for (const auto *entry : *matches) {
+            if (!entry)
+                break;
+
+            if (!charge(work.visits, 1 + core::MAX_DELIVERY_PROJECTIONS))
+                return std::unexpected(MuxError::WORK_LIMIT);
+
+            if (!result.mask)
+                result.physical = entry->membership;
+            else
+                result.physical.alternateActivation_ = entry->membership.activation_;
+
+            for (std::size_t i = 0; i < core::MAX_DELIVERY_PROJECTIONS; ++i) {
+                const auto bit = core::DeliveryProjectionMask{1} << i;
+
+                if (!(entry->projectionMask & bit))
+                    continue;
+
+                if (result.mask & bit)
+                    result.memberships[i].alternateActivation_ = entry->projectionMemberships[i].activation_;
+                else
+                    result.memberships[i] = entry->projectionMemberships[i];
+            }
+
+            result.mask |= entry->projectionMask;
+        }
+
+        return result;
+    }
+
     const auto physical = select(client, key, rawTime, work);
 
     if (!physical) {
@@ -1006,6 +2154,6 @@ std::uint64_t MuxState::revision() const noexcept {
 }
 
 std::size_t MuxState::storageBytes() const noexcept {
-    return state_ ? state_->storageBytes : 0;
+    return state_ ? (state_->funding ? state_->ownBacking() : state_->storageBytes) : 0;
 }
 } // namespace org::ttldtor::qdcxx::mux

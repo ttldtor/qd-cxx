@@ -14,6 +14,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace org::ttldtor::qdcxx::api {
@@ -135,9 +136,10 @@ class PublisherPolicyChange {
 
 /** Logical row limits and complete admitted-publication capacity; excludes allocator bookkeeping. */
 struct PublisherRecordLimits {
-    static constexpr std::size_t MAX_FIELDS = 128;                    ///< Supported logical fields per submitted row.
-    static constexpr std::size_t MAX_ROW_BYTES = 16 * 1024;           ///< Largest configurable row reservation.
-    static constexpr std::size_t MAX_PENDING_BYTES = 8 * 1024 * 1024; ///< Largest configurable aggregate reservation.
+    static constexpr std::size_t MAX_FIELDS = 128;          ///< Supported logical fields per submitted row.
+    static constexpr std::size_t MAX_ROW_BYTES = 16 * 1024; ///< Largest configurable row reservation.
+    static constexpr std::size_t MAX_PENDING_BYTES =
+        8 * 1024 * 1024; ///< Legacy aggregate ceiling; byte policy checks sizing.
 
     std::size_t rowBytes = MAX_ROW_BYTES; ///< Maximum one row's field views, UTF-16 units and opaque bytes.
     std::size_t pendingBytes =
@@ -153,23 +155,60 @@ struct PublisherStreamByteLimits {
     std::size_t deliveryWindowBytes = 256 * 1024; ///< Detached record bytes selected per peer; one large row may pass.
 };
 
+/** Explicitly preserve the existing count-bounded source admission and diagnostics. */
+struct PublisherLegacyCountPolicy {};
+
+/** Opt-in local publication admission using the complete recordLimits.pendingBytes INPUT budget. */
+struct PublisherByteResourcePolicy {
+    std::size_t sourceWorkBytes = 0; ///< Positive soft source-service byte quantum; one complete row may exceed it.
+};
+
+/** Selected publisher resource contract; byte policy currently requires local mixed/catalog and streamBytes. */
+using PublisherResourcePolicy = std::variant<PublisherLegacyCountPolicy, PublisherByteResourcePolicy>;
+
+/** Actual component capacities of the explicit local STREAM byte profile; overlapping owners are not RSS. */
+struct PublisherStreamResourceCapacities {
+    std::size_t sourceMetadataBytes = 0;    ///< Allocated source-row scratch backing, separate from INPUT.
+    std::size_t sourceEventBytes = 0;       ///< Hard event capacity after the source epoch's fixed metadata/binding.
+    std::size_t peerFixedMetadataBytes = 0; ///< Per-peer client/control/command/result backing reservation.
+    std::size_t peerDataMetadataBytes = 0;  ///< Per-peer physical FIFO/range array capacity, excluding fixed control.
+    std::size_t peerRecordBytes = 0;        ///< Per-peer queued plus detached record/backing capacity.
+    std::size_t peerBatchBytes = 0;         ///< Per-peer detached batch/control/range/view metadata capacity.
+    std::size_t outgoingMetadataBytes =
+        0;                            ///< Allocated wire-row scratch backing; compact callbacks construct no views.
+    PublisherStreamByteLimits output; ///< Accepted independent soft delivery/wire target and hard frame limit.
+    std::size_t peerDeliveryMetadataBytes = 0; ///< Per-peer delivery control plus committed/candidate mask backing.
+};
+
+/** Detached effective selection and the complete finite INPUT capacity accepted at creation. */
+struct PublisherEffectiveResourcePolicy {
+    PublisherResourcePolicy selection; ///< Accepted explicit policy, or legacy policy when selection was omitted.
+    std::size_t inputByteCapacity = 0; ///< Binding plus complete publications; zero for a remote-only endpoint.
+    std::optional<PublisherStreamResourceCapacities>
+        stream{}; ///< Actual local STREAM byte capacities; empty for legacy/remote profiles.
+};
+
 /** Finite local or remote publishing profile. */
 struct PublisherOptions {
-    static constexpr std::size_t MAX_PEER_DEMAND_POLICIES = 32; ///< Maximum address overrides per endpoint.
-    static constexpr std::size_t MAX_STREAM_BATCH_RECORDS = 8;  ///< Maximum local STREAM rows in one batch.
+    static constexpr std::size_t MAX_PEER_DEMAND_POLICIES = 32;    ///< Maximum address overrides per endpoint.
+    static constexpr std::size_t MAX_STREAM_BATCH_RECORDS = 8;     ///< Maximum local STREAM rows in one batch.
+    static constexpr std::size_t DEFAULT_PENDING_QUOTES = 64;      ///< Neutral legacy row setting for byte selection.
+    static constexpr std::size_t DEFAULT_STREAM_BATCH_RECORDS = 1; ///< Neutral legacy batch setting for byte selection.
 
     transport::TcpListenerOptions listener{"127.0.0.1", 0, 16,
                                            4}; ///< Plain numeric bind; address is borrowed at create.
     std::size_t pendingQuotes =
-        64; ///< Maximum unconsumed source rows across enabled contracts, including detached input.
+        DEFAULT_PENDING_QUOTES; ///< Legacy maximum unconsumed source rows; must remain neutral with byte policy.
     std::optional<PublisherSourceOptions> source{}; ///< Remote upstream in place of local publication.
     bool mixed = false; ///< Enable Quote/TICKER, TimeAndSale/STREAM and default Order/HISTORY on each connection.
     std::optional<PublisherCatalogOptions> catalog{}; ///< Local record publisher or full relay. Requires mixed=false.
     PublisherDemandPolicy demand; ///< Default policy. Filters must be static and built before create.
     std::vector<PublisherPeerDemandPolicy> peerDemand; ///< Owned overrides, matched by numeric IP on connection.
     PublisherRecordLimits recordLimits;                ///< Pending storage limits for local record publication.
-    std::size_t streamBatchRecords = 1; ///< Enable batching in local mixed or catalog mode by setting 2 through 8.
-    std::optional<PublisherStreamByteLimits> streamBytes{}; ///< Enable byte-bounded local STREAM publication.
+    std::size_t streamBatchRecords = DEFAULT_STREAM_BATCH_RECORDS; ///< Legacy local STREAM batching, 1 through 8.
+    std::optional<PublisherStreamByteLimits> streamBytes{};        ///< Enable byte-bounded local STREAM publication.
+    std::optional<PublisherResourcePolicy>
+        resourcePolicy{}; ///< Omitted preserves legacy admission during qualification.
 };
 
 /** Raw controls for one indexed HISTORY publication. */
@@ -318,6 +357,10 @@ class PublisherEndpoint final {
      * @return Independent snapshot; counters retain their saturation state.
      */
     [[nodiscard]] PublisherStatistics getStatistics() const noexcept;
+    /** Observe the immutable accepted resource profile without borrowing endpoint configuration.
+     * @return Detached policy and full INPUT capacity; the selected byte policy includes its source work quantum.
+     */
+    [[nodiscard]] PublisherEffectiveResourcePolicy getResourcePolicy() const noexcept;
     /** Fence publication, stop socket and queue work, and join the worker. Safe to repeat. */
     void closeAndAwaitTermination() noexcept;
     /** @return First server terminal failure, or NONE. Individual peer failures remain isolated. */

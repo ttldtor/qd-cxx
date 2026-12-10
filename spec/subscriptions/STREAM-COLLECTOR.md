@@ -232,3 +232,26 @@ activations and offer the concrete record once. Canonical DATA star is ordinary 
 Whole-event domain/work preflight precedes moves, epoch pinning and state/offer changes;
 `UNSUPPORTED_SYMBOL_DOMAIN` preserves input. Removing/re-adding a selector never revives old eligibility.
 The default and existing example above remain legacy Exact; no wildcard text expansion is inferred.
+
+## Explicit byte storage profile
+
+Appending `StreamByteResourcePolicy{}` to `StreamLimits::resourcePolicy` selects byte storage;
+omitting it retains the existing count profile. In byte mode `frames` and `records` must be zero.
+`stagedBytes` is the independent capacity for complete admitted event owners. The remaining metadata
+capacity is `residentBytes - capacity().fixedBytes - stagedBytes`. Both subtractions are checked before
+allocation. The fixed value is the actual collector implementation request, not a guessed overhead.
+Each physical ring position pays for one complete Frame and Item representation; `frameSlots` and
+`recordSlots` report the resulting paired capacity, and `metadataBackingBytes` reports its actual arrays.
+Unused tail bytes are not promised to staged events. Desired-state/session limits remain separate.
+
+A homogeneous packed Item may describe many logical rows. It uses one physical Item position;
+partial consumption advances that Item until its final row, while mixed Items pay their real positions.
+Whole-event preflight still precedes moving the event or changing the epoch, counters and queue.
+The complete event reservation remains through its final source row or explicit discard. Logical row
+counts are observations rather than a second admission quota in this profile.
+
+The Mux implementation also uses a private partial acknowledgement contract. It preserves the already
+prepared suffix and owning Frames, consumes leading/trailing withdrawn source cells correctly, and
+funds a possible final owner release before mutation. A failed work debit leaves that suffix valid.
+Public `acknowledgeBatch()` retains its whole-offer contract and invalidation rules; public callers do
+not acquire an incremental acknowledgement API.
