@@ -91,6 +91,26 @@ struct AllocationTracking {
     }
 };
 
+/** Check unsupported control geometry before source-domain tests dereference qualified sizes.
+ * @return True for the qualified positive path; otherwise verify refusal without allocating a counter.
+ */
+bool sourceDomainsQualified() {
+    if (c::detail::qualifiedRecordControlBytes<c::detail::RecordByteState>())
+        return true;
+
+    auto refused = [] {
+        AllocationTracking tracking;
+
+        return c::detail::SourceByteDomains::create(std::numeric_limits<std::size_t>::max(),
+                                                    std::numeric_limits<std::size_t>::max());
+    }();
+    REQUIRE_FALSE(refused);
+    CHECK(refused.error() == c::detail::RecordBlockError::WRONG_CONTEXT);
+    CHECK(trackedRequests == 0);
+
+    return false;
+}
+
 /** Supply finite independent caller-turn credits.
  * @return Explicit generous test credits, never production defaults.
  */
@@ -2316,6 +2336,9 @@ TEST_CASE("stripe network slices retain one pure receive backing and original ge
 }
 
 TEST_CASE("source byte domains prepay both controls and share charges across tape epochs") {
+    if (!sourceDomainsQualified())
+        return;
+
     using Domains = c::detail::SourceByteDomains;
     using BlockError = c::detail::RecordBlockError;
 
@@ -2360,6 +2383,9 @@ TEST_CASE("source byte domains prepay both controls and share charges across tap
 }
 
 TEST_CASE("elastic physical framing retries the precise suffix and diagnoses intrinsic overlap") {
+    if (!sourceDomainsQualified())
+        return;
+
     using Domains = c::detail::SourceByteDomains;
     using Fault = c::detail::RecordBlockError;
     constexpr std::size_t BODY = 100;
@@ -2410,6 +2436,9 @@ TEST_CASE("elastic physical framing retries the precise suffix and diagnoses int
 }
 
 TEST_CASE("funded composer reserves actual output until last retained envelope even with input full") {
+    if (!sourceDomainsQualified())
+        return;
+
     using Credit = c::detail::RecordByteReservation;
     const auto metadata = c::detail::RecordByteBudget::metadataAllocationBytes();
     auto domains = c::detail::SourceByteDomains::create(metadata + 1, metadata + 10000);
@@ -2490,6 +2519,9 @@ TEST_CASE("input-only tape bridge checks the actual control profile before work 
 }
 
 TEST_CASE("funded OUTPUT distinguishes intrinsic, foreign and logical refusal at writer and pending allocations") {
+    if (!sourceDomainsQualified())
+        return;
+
     using Quota = p::detail::SourceWriter;
     using Failure = c::detail::RecordBlockError;
     using Credit = c::detail::RecordByteReservation;
@@ -2677,6 +2709,9 @@ TEST_CASE("funded OUTPUT distinguishes intrinsic, foreign and logical refusal at
 }
 
 TEST_CASE("funded live INPUT shares a physical root while detached origin follows its native session") {
+    if (!sourceDomainsQualified())
+        return;
+
     using Credit = c::detail::RecordByteReservation;
     auto bounds = limits();
     const auto control = c::detail::RecordByteBudget::metadataAllocationBytes();
@@ -3093,6 +3128,9 @@ TEST_CASE("the source cannot reuse event object bytes while its deallocator stil
 }
 
 TEST_CASE("two WHOLE_RETAINED bindings expose their independent catalogs and one shared schema identity") {
+    if (!sourceDomainsQualified())
+        return;
+
     namespace d = c::detail;
     using Edge = p::detail::RetainedBacking;
     using Access = p::detail::SharedRecordAccess;
@@ -3168,6 +3206,9 @@ TEST_CASE("two WHOLE_RETAINED bindings expose their independent catalogs and one
 }
 
 TEST_CASE("source OUTPUT keeps both SDK blueprint and epoch copy with exact separate declaration fees") {
+    if (!sourceDomainsQualified())
+        return;
+
     using Layouts = p::detail::SourceWriterLayouts;
     using Failure = p::detail::SourceLayoutError;
     const c::LocalRecord row{0,
