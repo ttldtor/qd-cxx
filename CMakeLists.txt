@@ -1213,6 +1213,10 @@ if(BUILD_TESTING)
             foreach(family ticker stream history mixed)
                 add_test(NAME worker_byte_catalog_default_${family} COMMAND qdcxx_worker_byte_catalog_tests --default ${family})
             endforeach()
+            if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+                # Exhaustive MIXED rollback repeats every allocation prefix under sanitizers.
+                set_tests_properties(worker_byte_catalog_default_mixed PROPERTIES TIMEOUT 600)
+            endif()
 
             add_executable(qdcxx_receiver_candle_allocation_tests tests/conformance/receiver_candle_allocation_tests.cpp)
             target_link_libraries(qdcxx_receiver_candle_allocation_tests PRIVATE qdcxx_feed qdcxx_candle)

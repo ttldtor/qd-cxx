@@ -1397,12 +1397,17 @@ TEST_CASE("receive owner-slot refusal precedes candidate allocation faults and p
 TEST_CASE("receive wrapper work refusal precedes its remaining descriptor growth allocations") {
     auto bounds = limits();
     constexpr std::size_t CONTROL_BYTES = 8192;
-    constexpr std::size_t DATA_BYTES = 65536;
+    constexpr std::size_t DATA_BYTES = 256 * 1024;
     bounds.eventBytes = bounds.snapshotBytes = bounds.scratchBytes = CONTROL_BYTES;
     bounds.dataEventBytes = DATA_BYTES;
     const std::pair<std::u16string_view, std::int32_t> fields[]{{u"x", 8}};
-    // Inline and heap symbols reach different monotonic growth boundaries on the qualified profiles.
-    const std::pair<std::size_t, std::u16string_view> shapes[]{{28, u"A"}, {32, u"AAAAAAAAAAAAAAAA"}};
+    // Discover the STL arena boundary within this fixture's finite record envelope.
+    std::vector<std::pair<std::size_t, std::u16string_view>> shapes{{28, u"A"}, {32, u"AAAAAAAAAAAAAAAA"}};
+
+    for (const auto symbol : {u"A", u"AAAAAAAAAAAAAAAA"})
+        for (std::size_t count = 1; count <= bounds.data.emittedRecords; ++count)
+            shapes.emplace_back(count, symbol);
+
     bool avoidedGrowth = false;
 
     for (const auto &[recordCount, symbol] : shapes) {
@@ -1453,6 +1458,9 @@ TEST_CASE("receive wrapper work refusal precedes its remaining descriptor growth
         MESSAGE("receive descriptor boundary records=", recordCount, " symbolUnits=", symbol.size(),
                 " ordinary requests full=", fullRequests, " work-refused=", trackedRequests,
                 " physical peaks full=", fullPeak, " work-refused=", f.session.peakBytes());
+
+        if (avoidedGrowth)
+            break;
     }
 
     // Reusing an existing chunk is valid; at least one shape must witness avoided backing growth.

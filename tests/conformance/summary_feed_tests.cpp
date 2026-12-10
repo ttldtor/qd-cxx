@@ -406,10 +406,37 @@ void check(const std::map<std::string, f::Scenario> &corpus, const trade_fixture
                 return source.removes() >= 1 || source.failed();
             }),
             "Composite Summary REMOVE timed out");
-    require(eventually([&] {
-                return probes->count.load(std::memory_order_acquire) == 1 || source.failed();
-            }),
-            "Late withdrawn Summary frame did not reach the causal marker");
+    const auto markerReady = eventually([&] {
+        return probes->count.load(std::memory_order_acquire) == 1 || source.failed();
+    });
+
+    if (!markerReady) {
+        const auto endpointError = endpoint->getDiagnostic();
+        const auto typedError = typed->getDiagnostic();
+        std::cerr << "MARKER_DETAIL case=" << name << " ticker=" << ticker << " callbackClose=" << callbackClose
+                  << " peerMs="
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+                                                                           peerStarted)
+                         .count()
+                  << " adds=" << source.adds() << " removes=" << source.removes() << " peerFailure=" << source.failed()
+                  << " initialSent=" << source.initialDataSent() << " afterRemoveSent=" << source.afterRemoveSent()
+                  << " probes=" << probes->count.load(std::memory_order_acquire)
+                  << " endpointState=" << static_cast<int>(endpoint->getState())
+                  << " endpointError=" << static_cast<int>(endpointError.code) << ':' << endpointError.stage << ':'
+                  << endpointError.nativeCode << ':' << endpointError.detailCode
+                  << " typedState=" << static_cast<int>(typed->getState())
+                  << " typed=" << typedValues->count.load(std::memory_order_acquire)
+                  << " typedError=" << static_cast<int>(typedError.code) << ':' << typedError.stage << ':'
+                  << typedError.nativeCode << ':' << typedError.detailCode;
+
+        for (std::size_t index = 0; index < mixed.size(); ++index) {
+            std::cerr << " mask" << index + 1 << '=' << values[index]->count.load(std::memory_order_acquire);
+        }
+
+        std::cerr << '\n';
+    }
+
+    require(markerReady, "Late withdrawn Summary frame did not reach the causal marker");
 
     if (callbackClose) {
         require(eventually([&] {

@@ -923,8 +923,18 @@ void certify(api::DeliveryContract family) {
     refusedDefault(family, *ceiling - 1, 0, d::ByteCatalogError::OVERSIZED);
     refusedDefault(family, *ceiling, 1, d::ByteCatalogError::OCCUPIED);
 
-    for (std::size_t i = 1; i <= warm.calls; ++i)
+    std::fprintf(stderr, "factory rollback family=%d ordinals=%zu\n", static_cast<int>(family), warm.calls);
+    std::fflush(stderr);
+
+    for (std::size_t i = 1; i <= warm.calls; ++i) {
         measureDefault(family, i);
+
+        if (i % 1024 == 0) {
+            std::fprintf(stderr, "factory rollback family=%d completed=%zu/%zu\n", static_cast<int>(family), i,
+                         warm.calls);
+            std::fflush(stderr);
+        }
+    }
 
     std::printf("family=%d cold=%zu warm=%zu retained=%zu rollback=%zu\n", static_cast<int>(family), cold.peak,
                 warm.peak, cold.retention, warm.calls);
