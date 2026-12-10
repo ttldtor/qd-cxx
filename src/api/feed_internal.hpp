@@ -28,6 +28,7 @@ struct ReceiverProjectionWork;
 
 namespace org::ttldtor::qdcxx::api::detail {
 struct RuntimeControl;
+struct EndpointReceivingBytes;
 
 /** Detached count of accepted and still selected callback boxes. */
 struct ListenerLedger {
@@ -233,12 +234,22 @@ struct SubscriptionPort {
     std::vector<EventType> eventTypes; ///< Immutable normalized actual validated subscription arguments.
     EventSelection eventSelection;     ///< Immutable normalized set, independent of explicit local record routes.
     std::optional<events::PreparedCandleRoutes> candleRoutes; ///< Immutable producer-side Candle validation.
+    std::shared_ptr<const events::PreparedCandleRoutes> byteCandleRoutes; ///< Alias retaining the paid byte catalog.
+
     EventDelivery
         eventDelivery; ///< Exact listener value shape, assigned together with the selection before publication.
     std::atomic<bool> closeRequested{false}; ///< Reserved monotonic control, independent of ordinary capacity.
     std::atomic<bool> retired{false};        ///< True only after callback/capture/registration retirement.
     SubscriptionState state = SubscriptionState::CONFIGURED; ///< Detached worker observation.
     Diagnostic diagnostic;                                   ///< First retained asynchronous failure.
+
+    /** Borrow immutable routes while this producer port retains their actual catalog owner. */
+    [[nodiscard]] const events::PreparedCandleRoutes *candleRouteView() const noexcept {
+        if (byteCandleRoutes)
+            return byteCandleRoutes.get();
+
+        return candleRoutes ? &*candleRoutes : nullptr;
+    }
 };
 
 /** One complete selected endpoint observation; storage is preallocated, including an executing lease. */
@@ -353,13 +364,16 @@ struct EndpointPort {
     std::thread::id owner;   ///< Creator/main await affinity remains available after runtime destruction.
     RuntimeOptions limits;   ///< Finite immutable limits and resolved DNS snapshot.
     EndpointOptions options; ///< Finite immutable endpoint policy.
-    std::shared_ptr<DesiredByteState> desiredBytes;  ///< One producer-side byte domain shared by all registrations.
+    std::shared_ptr<DesiredByteState> desiredBytes; ///< One producer-side byte domain shared by all registrations.
+    std::shared_ptr<const EndpointReceivingBytes>
+        receivingBytes;                              ///< Source and lane domains retained across reconnects.
     std::shared_ptr<CallbackExecutor> eventExecutor; ///< Explicit event-only default; null is SDK worker.
     transport::detail::CallbackRetirementFence
         callbackFence; ///< Embedded; native owner borrows, registry pins through retirement.
 
     std::optional<EndpointConfiguration> configuration; ///< Immutable data-only policy retained after retirement.
     bool receivingPolicyApplied = false; ///< The worker successfully activated the receiving component owners.
+    bool receivingPolicyDefault = false; ///< Omission selected bytes; its network OUTPUT is attached on first intent.
     std::optional<std::chrono::milliseconds> requestedAggregationPeriod; ///< Mutable coalesced local intent only.
     std::uint64_t requestedAggregationRevision = 0; ///< Checked local request commits, independent of reconnect.
     std::optional<transport::AggregationPeriodInfo> aggregationInfo; ///< Worker-published actual source report.
@@ -439,7 +453,9 @@ makeTypedRegistrationConsumer(const std::shared_ptr<SubscriptionPort> &port, cli
                               std::shared_ptr<client::detail::ReceiverPreOffer> &preparation, std::size_t fixedBytes,
                               const mux::QueueWork &queueQuantum);
 
-/** Minimum mandatory typed-consumer and receiver controls for all selected native lanes. */
+/** Typed consumer and receiver-adapter controls, excluding worker registration holders. */
+[[nodiscard]] std::size_t typedReceiverBytes(EventSelection selection, bool mixed, bool timeSeries);
+/** Minimum mandatory typed-consumer, receiver and worker-holder controls for the complete logical registration. */
 [[nodiscard]] std::size_t typedRegistrationBytes(EventSelection selection, bool mixed, bool timeSeries);
 /** Prepare the one logical typed generation, regardless of default/custom execution or lane count. */
 [[nodiscard]] client::detail::ReceiverGrants grantTypedRegistration(const RuntimeControl &control,

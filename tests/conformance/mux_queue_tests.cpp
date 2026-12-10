@@ -1,5 +1,6 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
+#include "mux_native_family_fixture.hpp"
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #ifdef ORG_TTLDTOR_QDCXX_MUX_QUEUE_HAS_FEED
 #    include "../../src/api/callback_execution.hpp"
@@ -15,6 +16,7 @@
 #include "../../src/mux/queue_schedule.hpp"
 #include "../../src/protocol/local_event_owner.hpp"
 #include "../../src/protocol/shared_record_access.hpp"
+#include "../../src/protocol/stripe_event_access.hpp"
 #include "mux_retained_escrow_fixture.hpp"
 #include "qd/encoding/compact.hpp"
 #include "qd/encoding/utf_char.hpp"
@@ -385,17 +387,18 @@ struct Fixture {
 /** Create an actual complete graph.
  * @param family Immutable contract.
  * @param bounds Aggregate queue maxima.
+ * @param sourceBounds Independent STREAM collector storage and resource policy.
  * @return Real source/actual collector/queue composition.
  */
-Fixture fixture(c::SubscriptionFamily family, m::QueueLimits bounds = queueLimits()) {
+Fixture fixture(c::SubscriptionFamily family, m::QueueLimits bounds = queueLimits(),
+                s::StreamLimits sourceBounds = {8, 256, 4 * 1024 * 1024, 8 * 1024 * 1024}) {
     auto local = schema();
     auto live = session(local);
     auto work = turn();
     std::expected<m::MuxQueue, m::QueueFailure> q = std::unexpected(m::QueueFailure{m::QueueError::INVALID_STATE, {}});
 
     if (family == c::SubscriptionFamily::STREAM)
-        q = m::MuxQueue::createStream(local, muxLimits(), desiredLimits(), {8, 256, 4 * 1024 * 1024, 8 * 1024 * 1024},
-                                      bounds, work);
+        q = m::MuxQueue::createStream(local, muxLimits(), desiredLimits(), sourceBounds, bounds, work);
     else if (family == c::SubscriptionFamily::TICKER)
         q = m::MuxQueue::createTicker(local, muxLimits(),
                                       {4, 32, 64, 4 * 1024 * 1024, 16 * 1024 * 1024, desiredLimits()}, {false, 100},
@@ -801,6 +804,14 @@ TEST_CASE("publisher delivery revokes held and unstarted TICKER and STREAM frame
             SUBCASE("partially written revoked frame requires retirement") {
                 partialWritten = true;
             }
+
+            if (family == c::SubscriptionFamily::STREAM) {
+                SUBCASE("partially written byte-bounded STREAM frame requires retirement") {
+                    streamBytes = a::PublisherStreamByteLimits{};
+                    partialWritten = true;
+                }
+            }
+
             std::vector<std::int64_t> delivered;
             std::vector<std::u16string> symbols;
             const auto writeWholeFrame = [&] {
@@ -845,6 +856,7 @@ TEST_CASE("publisher delivery revokes held and unstarted TICKER and STREAM frame
             if (partialWritten) {
                 REQUIRE(pending->consume(1));
                 const auto suffix = pending->pendingBytes().size();
+                REQUIRE(suffix > 0);
                 CHECK(a::detail::revokesPartialOutput(output, *delivery, outputFamily, revoked));
                 CHECK(pending->pendingBytes().size() == suffix);
                 CHECK_FALSE(delivery->suppressed.any());
@@ -1657,25 +1669,54 @@ TEST_CASE("compact legacy receive frames preserve values in split and heterogene
 
 TEST_CASE("flat local STREAM batch shares backing across split route groups and clients") {
     bool separateBinding = false;
+    bool boundRanges = false;
+    bool byteProfile = false;
     SUBCASE("whole retained binding") {
     }
     SUBCASE("binding reserved once by detached context") {
         separateBinding = true;
     }
     auto bounds = queueLimits();
+    SUBCASE("deferred bound rows retain provenance across separate route acknowledgements") {
+        separateBinding = true;
+        boundRanges = true;
+        bounds.routeRecords = 1;
+    }
     SUBCASE("independent route groups") {
         bounds.routeRecords = 1;
     }
     SUBCASE("one private run split into independent callback ranges") {
         bounds.routeRecords = 2;
     }
-    auto f = fixture(c::SubscriptionFamily::STREAM, bounds);
+    SUBCASE("byte resource policy resolves deferred rows across split acknowledgements") {
+        separateBinding = true;
+        boundRanges = true;
+        byteProfile = true;
+        bounds.sourceRecords = bounds.routeRecords = bounds.batchRecords = bounds.cleanupRecords = 0;
+        bounds.dataItems = bounds.batchOwners = 0;
+        bounds.resourcePolicy = m::QueueByteResourcePolicy{1, 512};
+    }
+
+    auto sourceBounds = s::StreamLimits{8, 256, 4 * 1024 * 1024, 8 * 1024 * 1024};
+
+    if (byteProfile) {
+        sourceBounds.frames = sourceBounds.records = 0;
+        sourceBounds.resourcePolicy = s::StreamByteResourcePolicy{};
+    }
+
+    auto f = fixture(c::SubscriptionFamily::STREAM, bounds, sourceBounds);
     auto first = std::make_shared<Recorder>();
     auto second = std::make_shared<Recorder>();
     first->retain = second->retain = true;
     auto limits = clientLimits();
     limits.compactRecordArena = true;
     limits.batchRecords = 1;
+
+    if (byteProfile) {
+        limits.dataItems = limits.batchOwners = limits.batchRecords = 0;
+        limits.metadataBytes = 256 * 1024;
+        limits.batchRecordBytes = 1;
+    }
 
     struct Row {
         std::u16string_view symbol;
@@ -1739,17 +1780,45 @@ TEST_CASE("flat local STREAM batch shares backing across split route groups and 
             values[i][2].raw = -1;
         }
 
-        auto event = source->stream(rows, work, true);
+        const std::array ranges{p::detail::BoundLocalRange{batch, 0, rows.size()}};
+        auto event = boundRanges ? source->boundStream(ranges, p::LiveDataMessage::STREAM_DATA, work)
+                                 : source->stream(rows, work, true);
         REQUIRE(event);
+
+        if (byteProfile) {
+            const auto deferred = p::detail::SharedRecordAccess::rows(*event);
+
+            REQUIRE(deferred.schema);
+            CHECK_FALSE(deferred.records.front().context.valid());
+        }
+
         auto queueWork = turn();
         REQUIRE(f.queue.admit(std::move(*event), queueWork));
     }
     batch.reset();
+
+    if (byteProfile) {
+        until(f, [&] {
+            return m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 1;
+        });
+        CHECK(m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 1);
+    }
+
     until(f, [&] {
         return first->retained.size() == 2 && second->retained.size() == 2;
     });
 
+    if (byteProfile) {
+        until(f, [&] {
+            return m::detail::QueueScheduleAccess::pendingRecords(f.queue) == 0;
+        });
+        CHECK(first->values == std::vector<std::int64_t>{40, 41});
+        CHECK(second->values == std::vector<std::int64_t>{40, 41});
+    }
+
     for (std::size_t i = 0; i < original.size(); ++i) {
+        CHECK(first->retained[i].records().front().context.matches(f.schema.recordContext(0)));
+        CHECK(second->retained[i].records().front().context.matches(f.schema.recordContext(0)));
         CHECK(first->retained[i].records().front().typedValues.data() == original[i]);
         CHECK(second->retained[i].records().front().typedValues.data() == original[i]);
         CHECK(first->retained[i].records().front().typedValues[2].raw == 40 + static_cast<std::int64_t>(i));
@@ -1773,10 +1842,12 @@ TEST_CASE("flat local STREAM batch shares backing across split route groups and 
     std::atomic<bool> valid{false};
     std::optional<m::MuxQueue> owner(std::move(f.queue));
     owner.reset();
-    std::thread release([held = std::move(second->retained.back()), &valid]() mutable {
-        valid = held.records().front().typedValues[2].raw == 41;
-        held = {};
-    });
+    std::thread release(
+        [held = std::move(second->retained.back()), expected = f.schema.recordContext(0), &valid]() mutable {
+            const auto &record = held.records().front();
+            valid = record.context.matches(expected) && record.typedValues[2].raw == 41;
+            held = {};
+        });
     release.join();
     CHECK(valid.load());
     CHECK(lifetime.expired());
@@ -9781,3 +9852,124 @@ void withEscrowSource(const std::function<void(EscrowSource &)> &run, bool share
     run(source);
 }
 } // namespace org::ttldtor::qdcxx::test
+
+#if defined(ORG_TTLDTOR_QDCXX_MUX_QUEUE_HAS_FEED)
+namespace org::ttldtor::qdcxx::test {
+std::pair<protocol::LiveEvent, protocol::LiveEvent> nativeHistoryPendingFrames(protocol::LiveSession &session) {
+    const Input first[]{{0, u"ALPHA", 0, 10, 4}, {0, u"BRAVO", 0, 20, 4}};
+    auto initial = ::admit(session, ::data(first, 20));
+    std::array<Input, 16> next;
+    next.fill({0, u"MISS", 1, 10, 0});
+    next.back() = {0, u"ALPHA", 0, 0, 2};
+    auto frame = ::admit(session, ::data(next, 20));
+    std::array<std::size_t, 16> positions{};
+
+    for (std::size_t i = 0; i < positions.size(); ++i) {
+        positions[i] = i;
+    }
+
+    auto work = ::liveTurn();
+    constexpr auto room = std::size_t{4} * 1024 * 1024;
+    auto slice = protocol::detail::StripeEventAccess::select(frame, positions, {room, room, room}, work);
+
+    if (!slice) {
+        throw std::runtime_error("HISTORY retained slice fixture");
+    }
+
+    return {std::move(initial), std::move(*slice)};
+}
+
+NativeFamilySource nativeFamilySource() {
+    auto local = ::schema();
+    auto live = ::session(local);
+
+    return {std::move(local), std::move(live), allocationFault, allocationAllowance, allocationRequests};
+}
+
+std::pair<mux::MuxQueue, mux::ClientLimits> nativeFamilyStream(const core::LocalSchema &schema,
+                                                               mux::ClientLimits limits, std::size_t rows) {
+    auto source = collectors::StreamLimits{0, 0, 4 * 1024 * 1024, 8 * 1024 * 1024};
+    source.resourcePolicy = collectors::StreamByteResourcePolicy{};
+    auto aggregate = ::queueLimits();
+    aggregate.sourceRecords = aggregate.routeRecords = aggregate.batchRecords = aggregate.cleanupRecords = 0;
+    aggregate.dataItems = aggregate.batchOwners = 0;
+    aggregate.resourcePolicy = mux::QueueByteResourcePolicy{65536, 512};
+    auto work = ::turn();
+    const auto interest = ::muxLimits();
+    auto queue = mux::MuxQueue::createStream(schema, interest, ::desiredLimits(), source, aggregate, work);
+
+    if (!queue) {
+        throw std::runtime_error("STREAM fixture creation failed");
+    }
+
+    const auto geometry = mux::detail::QueueScheduleAccess::clientStorageGeometry(schema.records().size(),
+                                                                                  interest.entries, limits, true);
+
+    if (!geometry) {
+        throw std::runtime_error("STREAM fixture geometry failed");
+    }
+
+    limits.metadataBytes = geometry->fixedControlBytes + rows * geometry->dataSlotBytes;
+
+    return {std::move(*queue), limits};
+}
+
+mux::QueueWork nativeFamilyWork() {
+    return ::turn();
+}
+
+mux::QueueSubmitWork nativeFamilySubmit() {
+    return ::submitTurn();
+}
+
+protocol::LiveEvent nativeBoundEvent(const core::LocalSchema &schema, core::SubscriptionFamily family, bool separate) {
+    core::detail::RecordByteBudget physical(1024 * 1024);
+    auto binding = core::detail::RecordBlockBinding::create(core::LocalSchema(schema), {37, 9}, physical);
+
+    if (!binding) {
+        throw std::runtime_error("bound source");
+    }
+
+    const std::array values{core::FieldValueView{core::SerialFieldType::COMPACT_INT, 0, {}, {}},
+                            core::FieldValueView{core::SerialFieldType::COMPACT_INT, 1, {}, {}},
+                            core::FieldValueView{core::SerialFieldType::COMPACT_INT, 81, {}, {}}};
+    std::array<core::detail::RecordBlockInput, 1> input{{{schema.recordContext(0), u"BOUND", values, {}}}};
+    input[0].metadata.flags = family == core::SubscriptionFamily::HISTORY ? 4 : 0;
+    auto block = core::detail::SharedRecordBlock::copy(*binding, input, physical,
+                                                       separate ? core::detail::RecordPayloadResidency::SEPARATE_BINDING
+                                                                : core::detail::RecordPayloadResidency::WHOLE_RETAINED);
+
+    if (!block) {
+        throw std::runtime_error("bound batch");
+    }
+
+    auto work = ::liveTurn();
+    auto owner = protocol::detail::LocalEventOwner::create(::liveLimits(), work, separate ? *binding : nullptr);
+
+    if (!owner) {
+        throw std::runtime_error("bound epoch");
+    }
+
+    const auto payload = core::detail::SharedRecordPayload::row(*block, 0);
+    const std::array<protocol::detail::LocalStreamRow, 1> row{
+        {{0, schema.recordContext(0), payload->symbol(), payload->fields(), payload, input[0].metadata.flags}}};
+    const auto type = family == core::SubscriptionFamily::HISTORY ? protocol::LiveDataMessage::HISTORY_DATA
+                                                                  : protocol::LiveDataMessage::TICKER_DATA;
+    auto event = owner->stream(row, work, true, type);
+
+    if (!event) {
+        throw std::runtime_error("bound frame");
+    }
+
+    return std::move(*event);
+}
+
+protocol::LiveEvent nativeFamilyEvent(protocol::LiveSession &source, core::SubscriptionFamily family,
+                                      std::u16string_view symbol, std::int64_t time, std::int32_t value,
+                                      std::int32_t flags) {
+    const Input row[]{{0, symbol, time, value, flags}};
+
+    return ::admit(source, ::data(row, family == core::SubscriptionFamily::HISTORY ? 20 : 10));
+}
+} // namespace org::ttldtor::qdcxx::test
+#endif

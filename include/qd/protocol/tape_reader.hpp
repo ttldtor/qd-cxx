@@ -174,6 +174,7 @@ class TapeReader {
     void fail(TapeError error, std::string_view stage, std::size_t detail = 0) noexcept;
     /** Dispatch one complete envelope.
      * @param result Owns the frame and receives completed data.
+     * @param metadata Optional prepaid binary-source metadata; null selects the reader's local metadata storage.
      */
     void dispatch(TapeFeedResult &result, detail::SourceTapeMetadata *metadata);
     /** Accept input once and transfer at most one complete envelope before any payload dispatch.

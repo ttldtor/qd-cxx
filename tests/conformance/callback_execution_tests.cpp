@@ -222,8 +222,9 @@ TEST_CASE("typed registration shares one MIXED grant and releases the registry r
     const auto selection = detail::EventSelection::ALL;
     const auto one = detail::typedRegistrationBytes(selection, false, false);
     const auto three = detail::typedRegistrationBytes(selection, true, false);
-    REQUIRE(three == 3 * one);
-    CHECK(detail::typedRegistrationBytes(selection, true, true) == one);
+    const auto mixedSingleLane = detail::typedRegistrationBytes(selection, true, true);
+    REQUIRE(mixedSingleLane > one);
+    REQUIRE(three == 3 * one + (mixedSingleLane - one));
     MESSAGE("MIXED fixed typed consumer and receiver bytes ", three, "; single lane ", one);
     api::ReceivingConsumerBytes limits{};
     limits.callbackBytes = three - 1;
@@ -244,7 +245,8 @@ TEST_CASE("typed registration shares one MIXED grant and releases the registry r
         planBytes +=
             qd::client::detail::registrationRouteBytes(profile.schema, profile.bindings[quotePlan.bindingIndices[i]]);
 
-    const auto nativeBytes = one + planBytes;
+    // This manual legacy open has no separately allocated NativeSubscription holder.
+    const auto nativeBytes = detail::typedReceiverBytes(selection, false, false) + planBytes;
     limits.callbackBytes = three + planBytes;
     closed->receivingGrants = detail::grantTypedRegistration(*runtime.control, limits, selection, true, false);
     CHECK_FALSE(closed->receivingGrants.retained);
@@ -1680,7 +1682,10 @@ TEST_CASE("actual serial owning batches resume once and resist concurrent repeat
     std::vector<std::u16string> symbols{u"IBM"};
     std::vector<qd::connect_tests::Record> records;
 
-    for (unsigned i = 1; i <= 8; ++i) {
+    constexpr unsigned RECORD_COUNT = 8;
+    constexpr std::size_t INITIAL_RECORDS = RECORD_COUNT / 2;
+
+    for (unsigned i = 1; i <= RECORD_COUNT; ++i) {
         auto fields = quoteFields(schema);
 
         for (auto &field : fields)
@@ -1692,7 +1697,9 @@ TEST_CASE("actual serial owning batches resume once and resist concurrent repeat
 
     qd::connect_tests::PeerScript script;
     script.canonicalSymbols = true;
-    qd::connect_tests::Peer peer(schema, records, symbols, 8192, qd::connect_tests::PeerMode::HOLD, script);
+    script.stagedData.emplace(records.begin() + INITIAL_RECORDS, records.end());
+    qd::connect_tests::Peer peer(schema, std::span(records).first(INITIAL_RECORDS), symbols, 8192,
+                                 qd::connect_tests::PeerMode::HOLD, script);
     auto endpoint = runtime.createEndpoint(endpointOptions());
     auto sub = endpoint->getFeed()->createSubscription<qd::events::Quote>();
     std::mutex mutex;
@@ -1702,7 +1709,7 @@ TEST_CASE("actual serial owning batches resume once and resist concurrent repeat
     bool entered = false, release = false;
     std::atomic<unsigned> active{0}, maximum{0}, calls{0}, posts{0};
     std::vector<std::int64_t> observed;
-    observed.reserve(8);
+    observed.reserve(RECORD_COUNT);
     auto policy = std::make_shared<Policy>();
     policy->action = [&](api::CallbackTask task) {
         std::lock_guard lock(mutex);
@@ -1758,6 +1765,9 @@ TEST_CASE("actual serial owning batches resume once and resist concurrent repeat
         CHECK(first->run() == api::CallbackTaskRunResult::CANCELLED);
     });
     duplicate.join();
+
+    // Later source data cannot belong to the already running owning packet.
+    peer.releaseStagedData();
     CHECK(posts.load() == 1);
     {
         std::lock_guard lock(mutex);
@@ -1765,25 +1775,40 @@ TEST_CASE("actual serial owning batches resume once and resist concurrent repeat
     }
     condition.notify_all();
     host.join();
-    std::optional<api::CallbackTask> second;
-    {
-        std::unique_lock lock(mutex);
-        REQUIRE(condition.wait_for(lock, 5s, [&] {
-            return !queue.empty();
-        }));
-        second.emplace(std::move(queue.front()));
-        queue.clear();
+    CHECK(calls.load() == 1);
+
+    // Byte service quanta may split either wire frame into several owning packets.
+    for (std::size_t packet = 1; packet < RECORD_COUNT && observed.size() < RECORD_COUNT; ++packet) {
+        std::optional<api::CallbackTask> next;
+        {
+            std::unique_lock lock(mutex);
+            REQUIRE(condition.wait_for(lock, 5s, [&] {
+                return !queue.empty();
+            }));
+            REQUIRE(queue.size() == 1);
+            next.emplace(std::move(queue.front()));
+            queue.clear();
+        }
+
+        const auto before = calls.load();
+        const auto deliveredBefore = observed.size();
+        CHECK(next->run() == api::CallbackTaskRunResult::COMPLETED);
+        CHECK(calls.load() == before + 1);
+        CHECK(observed.size() > deliveredBefore);
+        CHECK(next->run() == api::CallbackTaskRunResult::CANCELLED);
+        CHECK(calls.load() == before + 1);
     }
-    CHECK(second->run() == api::CallbackTaskRunResult::COMPLETED);
+
     CHECK(first->run() == api::CallbackTaskRunResult::CANCELLED);
-    REQUIRE(observed.size() == 8);
+    REQUIRE(observed.size() == RECORD_COUNT);
 
     for (std::size_t i = 0; i < observed.size(); ++i)
         CHECK(observed[i] == static_cast<std::int64_t>((i + 1) * 1000));
 
     CHECK(maximum.load() == 1);
-    CHECK(calls.load() == 2);
-    CHECK(sub->getStatistics().deliveredEvents.value == 8);
+    CHECK(calls.load() >= 2);
+    CHECK(calls.load() == posts.load());
+    CHECK(sub->getStatistics().deliveredEvents.value == RECORD_COUNT);
     runtime.closeAndAwaitTermination();
 }
 

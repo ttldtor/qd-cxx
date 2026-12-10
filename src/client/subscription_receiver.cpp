@@ -6,6 +6,7 @@
 #include "../events/derived_order_sources.hpp"
 #include "../events/order_index_coordinate.hpp"
 #include "../events/receiver_projection_fields.hpp"
+#include "../mux/queue_replace.hpp"
 #include "qd/events/candle_routes.hpp"
 #include "qd/events/event_flags.hpp"
 #include "subscription_receiver_observation.hpp"
@@ -1443,8 +1444,11 @@ std::expected<mux::MuxHandle, ReceiverFailure> detail::openObservedSubscriptionR
 
         const std::shared_ptr<mux::detail::QueuePreOffer> queuePreparation =
             preparation || adapter->retention() ? adapter : nullptr;
-        auto handle =
-            mux::detail::QueueScheduleAccess::openPrepared(queue, clientLimits, adapter, queuePreparation, queueWork);
+        auto handle = admission && admission->nativeSlice
+                          ? mux::detail::QueueReplaceAccess::openPrepared(queue, *admission->nativeSlice, adapter,
+                                                                          queueWork, queuePreparation)
+                          : mux::detail::QueueScheduleAccess::openPrepared(queue, clientLimits, adapter,
+                                                                           queuePreparation, queueWork);
 
         if (!handle)
             return std::unexpected(ReceiverFailure{handle.error(), {}});

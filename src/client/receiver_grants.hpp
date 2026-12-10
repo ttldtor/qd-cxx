@@ -7,6 +7,10 @@
 
 #include <array>
 
+namespace org::ttldtor::qdcxx::mux::detail {
+struct NativeOpenSlice;
+}
+
 namespace org::ttldtor::qdcxx::client::detail {
 /** Pure allowances for one logical registration. Native lanes share the same callback capacity. */
 struct ReceiverPreOffer;
@@ -70,13 +74,16 @@ class ReceiverFixedReservation {
  * @param selected Stable TICKER, STREAM and HISTORY selections.
  * @param present Whether this logical owner already holds the lane.
  * @param price Exact fixed/control and array backing for one selected lane.
+ * @param additionalAll Shared logical holder backing required alongside all selected lanes.
+ * @param additionalMissing Unconstructed part of that holder admitted in this attempt.
  */
 template <class Selection, class Present, class Price>
 std::size_t reserveMissingReceiverLanes(std::optional<ReceiverFixedReservation> &fixed,
                                         const std::shared_ptr<core::detail::RecordByteState> &child,
-                                        const std::array<Selection, 3> &selected, Present present, Price price) {
-    std::size_t allBytes = 0;
-    std::size_t missingBytes = 0;
+                                        const std::array<Selection, 3> &selected, Present present, Price price,
+                                        std::size_t additionalAll = 0, std::size_t additionalMissing = 0) {
+    std::size_t allBytes = additionalAll;
+    std::size_t missingBytes = additionalMissing;
 
     for (std::size_t family = 0; family < selected.size(); ++family) {
         if (!static_cast<bool>(selected[family]))
@@ -124,7 +131,8 @@ struct ReceiverGrantOpen {
     std::optional<core::detail::RecordBlockError> failure{};
     ReceiverFixedReservation *fixed = nullptr; ///< Borrowed for this synchronous open only.
 
-    std::shared_ptr<ReceiverPreOffer> preparation; ///< Same paid control as the typed consumer.
+    std::shared_ptr<ReceiverPreOffer> preparation;       ///< Same paid control as the typed consumer.
+    mux::detail::NativeOpenSlice *nativeSlice = nullptr; ///< Borrowed only through this synchronous native open.
 
     template <class T, class... Args> std::shared_ptr<T> allocate(Args &&...args) const {
         if (fixed)

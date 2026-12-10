@@ -1,8 +1,15 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#if defined(QDCXX_TEST_FUNDED_CATALOG)
+#    include "../../src/api/receiving_byte_catalog.hpp"
+#endif
 #include "../../src/collectors/ticker_transaction.hpp"
 #include "../../src/core/delivery_statistics.hpp"
+#include "../../src/core/qualified_record_control.hpp"
+#include "../../src/protocol/local_event_owner.hpp"
+#include "../../src/protocol/shared_record_access.hpp"
+#include "../../src/protocol/stripe_event_access.hpp"
 #include "qd/collectors/ticker.hpp"
 #include "qd/encoding/char_array.hpp"
 #include "qd/encoding/compact.hpp"
@@ -45,7 +52,34 @@ static_assert(std::is_same_v<decltype(&s::TickerCollector::openView), OriginalOp
 using OriginalFront = std::expected<std::optional<s::TickerDelivery>, s::TickerError> (s::TickerCollector::*)(
     const s::TickerViewToken &, s::TickerWork &);
 static_assert(std::is_same_v<decltype(&s::TickerCollector::front), OriginalFront>);
-bool failAllocations = false;         ///< Enabled only around an explicit production operation.
+bool failAllocations = false;        ///< Enabled only around an explicit production operation.
+std::size_t allocationBytes = 0;     ///< Actual ordinary requests inside the isolated allocation witness.
+std::size_t liveAllocationBytes = 0; ///< Requests from this witness still present at the end of its operation.
+std::uint64_t allocationEpoch = 0;
+
+struct CatalogRetirementProbe {
+    bool record = false;
+    void *last = nullptr;
+    void *target = nullptr;
+    std::weak_ptr<const void> identity;
+    bool observed = false;
+    bool catalogAlive = false;
+} catalogRetirement;
+
+struct RetirementObservation {
+    const c::detail::RecordByteState *resident = nullptr;
+    std::uint64_t epoch = 0;
+    std::size_t live = 0;
+    bool refundedBeforeFree = false;
+};
+
+RetirementObservation *retiring = nullptr;
+
+struct alignas(std::max_align_t) ObservedAllocation {
+    std::size_t bytes;
+    std::uint64_t epoch;
+};
+
 std::size_t allocationsRemaining = 0; ///< Successful ordinary allocation requests allowed before failure.
 
 /** Narrow allocation failure injection, disabled before any assertion executes. */
@@ -55,6 +89,8 @@ struct AllocationFault {
      */
     explicit AllocationFault(std::size_t count) {
         allocationsRemaining = count;
+        allocationBytes = liveAllocationBytes = 0;
+        ++allocationEpoch;
         failAllocations = true;
     }
 
@@ -329,6 +365,76 @@ Fixture fixture(bool storeEverything = false, s::TickerLimits bounds = limits(),
     return {std::move(local), std::move(live), std::move(*ticker)};
 }
 
+#if defined(QDCXX_TEST_FUNDED_CATALOG)
+/** Fund a real application-supplied registry through the same admission used by the endpoint. */
+s::detail::NativeFamilyCatalog fundedCatalog(const c::LocalSchema &local) {
+    namespace api = org::ttldtor::qdcxx::api;
+    constexpr std::size_t ROOM = 4 * 1024 * 1024;
+    api::EventRegistryWork work{};
+    auto registry = api::EventRegistry::create(local, {}, {}, work);
+    REQUIRE(registry);
+    c::detail::RecordByteBudget input(ROOM);
+    auto funded = api::detail::retainReceivingRegistry(*registry, input.state());
+    REQUIRE(funded);
+
+    return {api::detail::receivingSchemaOrigin(*funded), input.state()};
+}
+
+/** Build the real protocol and family on three caller-owned budgets. */
+Fixture nativeFixture(const s::detail::NativeCollectorDomains &domains, bool store = false, bool versioned = false,
+                      s::detail::NativeFamilyCatalog *receipt = nullptr) {
+    auto local = schema();
+    auto live = session(local);
+    const auto origin = fundedCatalog(local);
+
+    if (receipt) {
+        *receipt = origin;
+    }
+
+    const std::array bindings{s::TickerVersionBinding{origin.origin.schema->recordContext(0), 0, 2}};
+    auto work = turn();
+    auto collector = s::detail::TickerCollectorAccess::createBytes(
+        origin, domains,
+        {store, 100, c::SubscriptionSelectorPolicy::EXACT_ONLY,
+         versioned ? std::span<const s::TickerVersionBinding>(bindings) : std::span<const s::TickerVersionBinding>{}},
+        work);
+    REQUIRE(collector);
+
+    return {std::move(local), std::move(live), std::move(*collector)};
+}
+
+/** Independently enumerate the actual input graph. Each distinct physical allocation contributes once. */
+struct GraphSizes {
+    using Edge = p::detail::RetainedBacking;
+    std::map<std::pair<Edge::Kind, const void *>, std::size_t> edges;
+
+    static void add(void *context, const Edge &edge) {
+        static_cast<GraphSizes *>(context)->edges.emplace(std::pair{edge.kind, edge.identity}, edge.bytes);
+    }
+
+    void include(const p::LiveEvent &event) {
+        p::detail::SharedRecordAccess::visitRetainedBacking(event, this, add);
+    }
+
+    void include(const s::detail::NativeFamilyCatalog &catalog) {
+        p::detail::SharedRecordAccess::visitRetainedBacking(catalog.origin, catalog.input.get(), this, add);
+    }
+
+    std::size_t bytes(bool payloadOnly) const {
+        std::size_t total = 0;
+
+        for (const auto &[key, bytes] : edges) {
+            if (!payloadOnly || key.first == Edge::Kind::EVENT || key.first == Edge::Kind::BATCH) {
+                total += bytes;
+            }
+        }
+
+        return total;
+    }
+};
+
+#endif
+
 /** Open one reserved pure view.
  * @param f Complete serialized fixture.
  * @return Fresh origin-bound view token.
@@ -446,10 +552,25 @@ void *operator new(std::size_t bytes) {
         }
 
         --allocationsRemaining;
+        allocationBytes += bytes;
     }
 
-    if (auto *pointer = std::malloc(bytes == 0 ? 1 : bytes)) {
-        return pointer;
+    if (bytes <= std::numeric_limits<std::size_t>::max() - sizeof(ObservedAllocation)) {
+        if (auto *raw = std::malloc(sizeof(ObservedAllocation) + std::max<std::size_t>(1, bytes))) {
+            auto *header = ::new (raw) ObservedAllocation{bytes, failAllocations ? allocationEpoch : 0};
+
+            if (failAllocations) {
+                liveAllocationBytes += bytes;
+            }
+
+            auto *pointer = header + 1;
+
+            if (catalogRetirement.record) {
+                catalogRetirement.last = pointer;
+            }
+
+            return pointer;
+        }
     }
 
     throw std::bad_alloc{};
@@ -459,7 +580,25 @@ void *operator new(std::size_t bytes) {
  * @param pointer Previously allocated pointer.
  */
 void operator delete(void *pointer) noexcept {
-    std::free(pointer);
+    if (pointer && pointer == catalogRetirement.target) {
+        catalogRetirement.observed = true;
+        catalogRetirement.catalogAlive = !catalogRetirement.identity.expired();
+    }
+
+    if (pointer) {
+        auto *header = static_cast<ObservedAllocation *>(pointer) - 1;
+
+        if (retiring && header->epoch == retiring->epoch) {
+            retiring->refundedBeforeFree |= retiring->resident->used.load() < retiring->live;
+            retiring->live -= header->bytes;
+        }
+
+        if (failAllocations && header->epoch == allocationEpoch) {
+            liveAllocationBytes -= header->bytes;
+        }
+
+        std::free(header);
+    }
 }
 
 /** Release ordinary sized replacement allocation.
@@ -468,7 +607,7 @@ void operator delete(void *pointer) noexcept {
  */
 void operator delete(void *pointer, std::size_t bytes) noexcept {
     static_cast<void>(bytes);
-    std::free(pointer);
+    ::operator delete(pointer);
 }
 
 /** Keep array requests in the same narrow ordinary-allocation fault domain.
@@ -492,6 +631,42 @@ void operator delete[](void *pointer) noexcept {
  */
 void operator delete[](void *pointer, std::size_t bytes) noexcept {
     ::operator delete(pointer, bytes);
+}
+
+/** Route the nonthrowing allocation form through the same observed replaceable scalar allocator.
+ * @param count Actual request size.
+ * @param tag Standard nonthrowing allocation selection.
+ * @return Matching ordinary storage, or null when the observed allocator rejects the request.
+ */
+void *operator new(std::size_t count, const std::nothrow_t &tag) noexcept {
+    static_cast<void>(tag);
+    try {
+        return ::operator new(count);
+    } catch (const std::bad_alloc &) {
+        return nullptr;
+    }
+}
+
+/** Pair nonthrowing array allocation with this executable's ordinary array release. */
+void *operator new[](std::size_t count, const std::nothrow_t &tag) noexcept {
+    static_cast<void>(tag);
+    try {
+        return ::operator new[](count);
+    } catch (const std::bad_alloc &) {
+        return nullptr;
+    }
+}
+
+/** Match nonthrowing scalar allocation if element construction throws. */
+void operator delete(void *storage, const std::nothrow_t &tag) noexcept {
+    static_cast<void>(tag);
+    ::operator delete(storage);
+}
+
+/** Match nonthrowing array allocation if element construction throws. */
+void operator delete[](void *storage, const std::nothrow_t &tag) noexcept {
+    static_cast<void>(tag);
+    ::operator delete[](storage);
 }
 
 TEST_CASE("TICKER selected retention latest equality and late view share the actual cache") {
@@ -2300,3 +2475,536 @@ TEST_CASE("TICKER expansion replays the whole group and cannot conflate a transf
         CHECK(statistics->snapshot().pendingEvents == (transfer ? 1 : 0));
     }
 }
+
+#if defined(QDCXX_TEST_FUNDED_CATALOG)
+TEST_CASE("byte TICKER prices the distinct complete input graph and applies version and view semantics" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    constexpr std::size_t ROOM = 4 * 1024 * 1024;
+    c::detail::RecordByteBudget resident(ROOM), payload(ROOM), index(ROOM);
+    {
+        const auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+        s::detail::NativeFamilyCatalog alias;
+        auto f = nativeFixture(domains, false, true, &alias);
+        auto view = open(f);
+        add(f, view, u"ALPHA");
+        auto first = admit(f.live, ::data(std::array{Input{0, u"ALPHA", 1, -4}, Input{0, u"IGNORED", 1, 100}}));
+        GraphSizes source;
+        source.include(alias);
+        const auto paidSource = source.bytes(false);
+        source.include(first);
+        const auto fixed = resident.usedBytes();
+        auto work = turn();
+        auto result = [&] {
+            AllocationFault witness(std::numeric_limits<std::size_t>::max());
+
+            return f.ticker.stage(std::move(first), work);
+        }();
+        const auto metadata = liveAllocationBytes;
+        REQUIRE(result);
+        CHECK(result->changed == 1);
+        CHECK(result->ignored == 1);
+        CHECK(result->retained);
+        CHECK(payload.usedBytes() == source.bytes(true));
+        CHECK(resident.usedBytes() == fixed + source.bytes(false) - paidSource + metadata);
+        REQUIRE(source.bytes(false) > source.bytes(true));
+        auto replay = drain(f, view);
+        REQUIRE(replay.size() == 1);
+        CHECK(replay.front().value == 0);
+        auto late = open(f);
+        add(f, late, u"ALPHA");
+        CHECK(drain(f, late).front().value == 0);
+        const std::array updates{Input{0, u"ALPHA", 2, 5}, Input{0, u"ALPHA", 7, 3}, Input{0, u"ALPHA", 3, 5},
+                                 Input{0, u"ALPHA", 3, 5}};
+        auto updated = stage(f, updates);
+        CHECK(updated.changed == 2);
+        CHECK(updated.equal == 1);
+        CHECK(updated.ignored == 1);
+        CHECK(f.ticker.cachedKeys() == 1);
+        CHECK(f.ticker.cachedFrames() == 1);
+        CHECK(drain(f, view).front().time == 3);
+        CHECK(drain(f, late).front().time == 3);
+        auto reset = f.ticker.reset(work);
+        REQUIRE(reset);
+        REQUIRE(f.ticker.acknowledgeReset(reset->sequence, work));
+        CHECK(payload.usedBytes() == 0);
+        CHECK(f.ticker.cachedKeys() == 0);
+    }
+    CHECK(index.usedBytes() == 0);
+    CHECK(resident.usedBytes() == 0);
+    CHECK(payload.usedBytes() == 0);
+}
+
+TEST_CASE("byte TICKER preserves input and prior offer at every allocation ordinal of a growing replacement" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    constexpr std::size_t ROOM = 4 * 1024 * 1024;
+    constexpr auto NO_FAULT = std::numeric_limits<std::size_t>::max();
+    auto run = [&](std::size_t ordinal) {
+        c::detail::RecordByteBudget resident(ROOM), payload(ROOM), index(ROOM);
+        auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+        auto f = nativeFixture(domains, true, true);
+        auto view = open(f);
+        add(f, view, u"ALPHA");
+        stage(f, std::array{Input{0, u"ALPHA", 1, -1}});
+        auto work = turn();
+        auto old = f.ticker.front(view, work);
+        REQUIRE(old);
+        REQUIRE(*old);
+        const auto *address = (**old).value.sourceRecord;
+        auto next = admit(f.live, ::data(std::array{Input{0, u"ALPHA", 2, 8}, Input{0, u"BRAVO", 1, 2}}));
+        const auto previous = resident.usedBytes();
+        const auto cache = payload.usedBytes();
+        auto changed = [&] {
+            AllocationFault fault(ordinal);
+
+            return f.ticker.stage(std::move(next), work);
+        }();
+        const auto observed = ordinal - allocationsRemaining;
+
+        if (ordinal == NO_FAULT) {
+            REQUIRE(changed);
+            CHECK(changed->changed == 2);
+
+            return observed;
+        }
+
+        REQUIRE_FALSE(changed);
+        CHECK(changed.error() == Error::ALLOCATION_FAILURE);
+        CHECK(next.residentBytes() != 0);
+        CHECK(resident.usedBytes() == previous);
+        CHECK(payload.usedBytes() == cache);
+        CHECK(f.ticker.state() == s::TickerState::CURRENT);
+        CHECK(f.ticker.cachedKeys() == 1);
+        CHECK(address->typedValues[2].raw == 0);
+        REQUIRE(f.ticker.pop(view, work));
+        work = turn();
+        REQUIRE(f.ticker.stage(std::move(next), work));
+        CHECK(drain(f, view).front().value == 8);
+
+        return observed;
+    };
+    const auto count = run(NO_FAULT);
+    REQUIRE(count > 0);
+
+    for (std::size_t ordinal = 0; ordinal < count; ++ordinal) {
+        CAPTURE(ordinal);
+        run(ordinal);
+    }
+}
+
+TEST_CASE("byte TICKER classifies permanent overlap versus removable foreign pressure and counts projections" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    using Reason = c::detail::RecordBlockError;
+    constexpr std::size_t ROOM = 4 * 1024 * 1024;
+    const auto attempt = [&](std::size_t capacity, bool foreign, bool permanent) {
+        c::detail::RecordByteBudget resident(ROOM), payload(capacity), index(ROOM);
+        auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+        auto f = nativeFixture(domains, false, true);
+        auto work = turn();
+        auto stats = std::make_shared<c::detail::DeliveryStatisticsState>();
+        auto view = f.ticker.openObservedView(work, stats);
+        REQUIRE(view);
+        auto sub = command();
+        REQUIRE(f.ticker.add(*view, std::array{c::SubscriptionRequest{{f.schema.recordContext(0), u"ALPHA"}, {}, 3}},
+                             sub, work));
+        auto first = admit(f.live, ::data(std::array{Input{0, u"ALPHA", 1, 4}}));
+        auto next = admit(
+            f.live, ::data(std::array{Input{0, u"ALPHA", 2, 5}, Input{0, u"ALPHA", 1, 2}, Input{0, u"ALPHA", 2, 5}}));
+        GraphSizes graph;
+        graph.include(first);
+        graph.include(next);
+        REQUIRE(f.ticker.stage(std::move(first), work));
+        auto old = f.ticker.front(*view, work);
+        REQUIRE(old);
+        REQUIRE(*old);
+        c::detail::RecordByteReservation loan;
+
+        if (foreign) {
+            loan = c::detail::RecordByteReservation(payload.state(), 1);
+        }
+
+        Reason reason{};
+        auto changed = s::detail::TickerCollectorAccess::stage(f.ticker, std::move(next), work, &reason);
+
+        if (permanent || foreign) {
+            REQUIRE_FALSE(changed);
+            CHECK(changed.error() == Error::RESOURCE_LIMIT);
+            CHECK(next.residentBytes() != 0);
+
+            if (permanent) {
+                CHECK(reason == Reason::CAPACITY_EXCEEDED);
+                CHECK(f.ticker.state() == s::TickerState::STALE);
+                CHECK(stats->snapshot().rejectedOverflowEvents.value == 2);
+                CHECK(stats->snapshot().droppedEvents.value == 2);
+            } else {
+                CHECK(reason == Reason::WOULD_BLOCK);
+                CHECK(f.ticker.state() == s::TickerState::CURRENT);
+                CHECK(stats->snapshot().rejectedOverflowEvents.value == 0);
+                REQUIRE(f.ticker.pop(*view, work));
+                loan = {};
+                work = turn();
+                REQUIRE(f.ticker.stage(std::move(next), work));
+            }
+        } else {
+            REQUIRE(changed);
+            CHECK(changed->changed == 1);
+            CHECK(changed->equal == 1);
+            CHECK(changed->ignored == 1);
+        }
+
+        return graph.bytes(true);
+    };
+    const auto exact = attempt(ROOM, false, false);
+    attempt(exact, false, false);
+    attempt(exact - 1, false, true);
+    attempt(exact, true, false);
+}
+
+TEST_CASE("byte TICKER retains exactly the pure epoch graph for ignored input and charges no payload" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    constexpr std::size_t ROOM = 4 * 1024 * 1024;
+    constexpr auto NO_FAULT = std::numeric_limits<std::size_t>::max();
+    c::detail::RecordByteBudget resident(ROOM), payload(0), index(ROOM);
+    auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+    auto f = nativeFixture(domains);
+    const auto before = resident.usedBytes();
+    auto event = admit(f.live, ::data(std::array{Input{0, u"MISS", 1, 1}}));
+    auto identity = event.snapshot().identity();
+    GraphSizes graph;
+    p::detail::SharedRecordAccess::visitRetainedBacking(
+        identity, &graph, [](void *context, const GraphSizes::Edge &edge) {
+            static_cast<GraphSizes *>(context)->edges.emplace(std::pair{edge.kind, edge.identity}, edge.bytes);
+        });
+    REQUIRE(graph.bytes(false) > 0);
+    REQUIRE(graph.bytes(true) == 0);
+    auto work = turn();
+    auto first = [&] {
+        AllocationFault witness(NO_FAULT);
+
+        return f.ticker.stage(std::move(event), work);
+    }();
+    const auto metadata = allocationBytes;
+    REQUIRE(first);
+    CHECK(first->ignored == 1);
+    CHECK_FALSE(first->retained);
+    CHECK(event.residentBytes() > 0);
+    CHECK(resident.usedBytes() - before == graph.bytes(false) + metadata);
+    CHECK(payload.usedBytes() == 0);
+    const auto epochOnly = resident.usedBytes();
+    auto next = f.ticker.stage(std::move(event), work);
+    REQUIRE(next);
+    CHECK(resident.usedBytes() == epochOnly);
+    REQUIRE(f.ticker.reset(work));
+    CHECK(resident.usedBytes() == before);
+}
+
+TEST_CASE("byte TICKER resident boundary includes real growth overlap and detached generation pressure retries" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    constexpr std::size_t ROOM = 4 * 1024 * 1024;
+    using Reason = c::detail::RecordBlockError;
+    const auto run = [&](std::size_t limit, bool permanent, bool detached) {
+        c::detail::RecordByteBudget resident(limit), payload(ROOM), index(ROOM);
+        auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+        s::TickerEpochToken retired;
+
+        if (detached) {
+            auto prior = nativeFixture(domains);
+            auto work = turn();
+            auto reset = prior.ticker.reset(work);
+            REQUIRE(reset);
+            retired = reset->nextEpoch;
+        }
+
+        auto f = nativeFixture(domains, true);
+        auto a = admit(f.live, ::data(std::array{Input{0, u"ALPHA", 1, 4}}));
+        auto b = admit(f.live, ::data(std::array{Input{0, u"BRAVO", 2, 5}}));
+        auto work = turn();
+        REQUIRE(f.ticker.stage(std::move(a), work));
+        Reason reason{};
+        auto grown = s::detail::TickerCollectorAccess::stage(f.ticker, std::move(b), work, &reason);
+
+        if (permanent || detached) {
+            REQUIRE_FALSE(grown);
+            CHECK(grown.error() == Error::RESOURCE_LIMIT);
+            CHECK(b.residentBytes() != 0);
+            CHECK(f.ticker.cachedKeys() == 1);
+
+            if (permanent) {
+                CHECK(reason == Reason::CAPACITY_EXCEEDED);
+                CHECK(f.ticker.state() == s::TickerState::STALE);
+            } else {
+                CHECK(reason == Reason::WOULD_BLOCK);
+                CHECK(f.ticker.state() == s::TickerState::CURRENT);
+                retired = {};
+                work = turn();
+                REQUIRE(f.ticker.stage(std::move(b), work));
+                CHECK(f.ticker.cachedKeys() == 2);
+            }
+        } else {
+            REQUIRE(grown);
+            CHECK(f.ticker.cachedKeys() == 2);
+            CHECK(resident.state()->peak.load() > resident.usedBytes());
+        }
+
+        return resident.state()->peak.load();
+    };
+    const auto peak = run(ROOM, false, false);
+    run(peak, false, false);
+    run(peak - 1, true, false);
+    run(peak, false, true);
+}
+
+TEST_CASE("byte TICKER shares backing across collector generations and exceeds the count profile" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    constexpr std::size_t ROOM = 4 * 1024 * 1024;
+    c::detail::RecordByteBudget resident(ROOM), payload(ROOM), index(ROOM);
+    auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+    s::detail::NativeFamilyCatalog alias;
+    auto f = nativeFixture(domains, true, false, &alias);
+    auto work = turn();
+    auto second = s::detail::TickerCollectorAccess::createBytes(alias, domains, {true, 100}, work);
+    REQUIRE(second);
+    auto event = admit(f.live, ::data(std::array{Input{0, u"ALPHA", 1, 1}}));
+    auto sharedWork = liveTurn();
+    const std::array<std::size_t, 1> selected{0};
+    auto slice = p::detail::StripeEventAccess::select(event, selected, {ROOM, ROOM, ROOM}, sharedWork);
+    REQUIRE(slice);
+    GraphSizes graph;
+    graph.include(alias);
+    const auto paidSource = graph.bytes(false);
+    graph.include(event);
+    const auto firstPayload = graph.bytes(true);
+    graph.include(*slice);
+    const auto base = resident.usedBytes();
+    std::size_t allocations = 0;
+    auto staged = [&] {
+        AllocationFault witness(std::numeric_limits<std::size_t>::max());
+
+        return f.ticker.stage(std::move(event), work);
+    }();
+    allocations += allocationBytes;
+    REQUIRE(staged);
+    CHECK(payload.usedBytes() == firstPayload);
+    work = turn();
+    auto again = [&] {
+        AllocationFault witness(std::numeric_limits<std::size_t>::max());
+
+        return second->stage(std::move(*slice), work);
+    }();
+    allocations += allocationBytes;
+    REQUIRE(again);
+    CHECK(payload.usedBytes() == graph.bytes(true));
+    CHECK(resident.usedBytes() == base + graph.bytes(false) - paidSource + allocations);
+    work = turn();
+    REQUIRE(second->reset(work));
+    CHECK(payload.usedBytes() == firstPayload);
+
+    for (std::size_t i = 0; i < limits().cacheKeys + 2; ++i) {
+        const std::u16string symbol{u'X', static_cast<char16_t>(u'A' + i)};
+        stage(f, std::array{Input{0, symbol, 1, 9}});
+    }
+
+    CHECK(f.ticker.cachedKeys() > limits().cacheKeys);
+    CHECK(f.ticker.cachedFrames() > limits().cachedFrames);
+}
+
+TEST_CASE("byte TICKER construction prices version tables and releases detached identity independently" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    using Access = s::detail::TickerCollectorAccess;
+    using Error = c::detail::RecordBlockError;
+    const auto local = fundedCatalog(schema());
+    const std::array bindings{s::TickerVersionBinding{local.origin.schema->recordContext(0), 0, 2}};
+    GraphSizes catalog;
+    p::detail::SharedRecordAccess::visitRetainedBacking(
+        local.origin, local.input.get(), &catalog, [](void *ctx, const GraphSizes::Edge &edge) {
+            static_cast<GraphSizes *>(ctx)->edges.emplace(std::pair{edge.kind, edge.identity}, edge.bytes);
+        });
+    const s::TickerOptions options{true, 100, c::SubscriptionSelectorPolicy::EXACT_ONLY, bindings};
+    constexpr std::size_t ROOM = 2 * 1024 * 1024;
+    constexpr auto NO_FAULT = std::numeric_limits<std::size_t>::max();
+    c::detail::RecordByteBudget index(ROOM);
+    c::detail::RecordByteBudget payload(ROOM);
+    const auto create = [&](const c::detail::RecordByteBudget &resident, Error *reason = nullptr) {
+        auto work = turn();
+        try {
+            auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+
+            return Access::createBytes(local, domains, options, work, reason);
+        } catch (Error error) {
+            if (reason) {
+                *reason = error;
+            }
+
+            return std::expected<s::TickerCollector, s::TickerError>{std::unexpected(s::TickerError::RESOURCE_LIMIT)};
+        } catch (const std::bad_alloc &) {
+            return std::expected<s::TickerCollector, s::TickerError>{
+                std::unexpected(s::TickerError::ALLOCATION_FAILURE)};
+        }
+    };
+
+    c::detail::RecordByteBudget probe(ROOM);
+    std::size_t bytes = 0;
+    std::size_t ordinals = 0;
+    s::TickerEpochToken token;
+    {
+        auto collector = [&] {
+            AllocationFault witness(NO_FAULT);
+
+            return create(probe);
+        }();
+        bytes = allocationBytes + catalog.bytes(false);
+        ordinals = NO_FAULT - allocationsRemaining;
+        REQUIRE(collector);
+        REQUIRE(collector->schema() == local.origin.schema.get());
+        REQUIRE(probe.usedBytes() == bytes);
+        REQUIRE(collector->residentBytes() == bytes);
+        auto work = turn();
+        auto reset = collector->reset(work);
+        REQUIRE(reset);
+        token = reset->nextEpoch;
+    }
+    REQUIRE(probe.usedBytes() > 0);
+    CHECK(probe.usedBytes() < bytes);
+    token = {};
+    CHECK(probe.usedBytes() == 0);
+    CHECK(index.usedBytes() == 0);
+    CHECK(payload.usedBytes() == 0);
+
+    for (std::size_t i = 0; i < ordinals; ++i) {
+        auto failed = [&] {
+            AllocationFault fault(i);
+
+            return create(probe);
+        }();
+        REQUIRE_FALSE(failed);
+        CHECK(failed.error() == s::TickerError::ALLOCATION_FAILURE);
+        CHECK(probe.usedBytes() == 0);
+    }
+
+    c::detail::RecordByteBudget exact(bytes);
+    REQUIRE(create(exact));
+    CHECK(exact.usedBytes() == 0);
+    c::detail::RecordByteBudget shortOne(bytes - 1);
+    Error reason{};
+    REQUIRE_FALSE(create(shortOne, &reason));
+    CHECK(reason == Error::CAPACITY_EXCEEDED);
+    CHECK(shortOne.usedBytes() == 0);
+}
+
+TEST_CASE("byte TICKER grants cover live allocations through direct owner destruction" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    constexpr std::size_t COUNT = 1024;
+    constexpr std::size_t ROOM = 8 * 1024 * 1024;
+    c::detail::RecordByteBudget resident(ROOM), payload(ROOM), index(ROOM);
+    auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+    RetirementObservation observation{resident.state().get()};
+    {
+        struct ResetObservation {
+            ~ResetObservation() {
+                retiring = nullptr;
+            }
+        } reset;
+
+        auto f = nativeFixture(domains, true);
+        auto sourceWork = liveTurn();
+        auto limits = liveLimits();
+        limits.eventBytes = ROOM / 2;
+        auto source = p::detail::LocalEventOwner::create(limits, sourceWork);
+        REQUIRE(source);
+        std::vector<std::array<char16_t, 2>> symbols(COUNT);
+        std::vector<p::detail::LocalStreamRow> rows(COUNT);
+
+        for (std::size_t i = 0; i < COUNT; ++i) {
+            symbols[i] = {u'S', static_cast<char16_t>(i + 1)};
+            rows[i] = {0, f.schema.recordContext(0), {symbols[i].data(), 2}, {}};
+        }
+
+        auto event = source->stream(rows, sourceWork, true, p::LiveDataMessage::TICKER_DATA);
+        REQUIRE(event);
+        auto work = turn();
+        const auto result = [&] {
+            AllocationFault capture(std::numeric_limits<std::size_t>::max());
+
+            return f.ticker.stage(std::move(*event), work);
+        }();
+        REQUIRE(result);
+        REQUIRE(result->changed == COUNT);
+        observation.epoch = allocationEpoch;
+        observation.live = liveAllocationBytes;
+        REQUIRE(observation.live > COUNT);
+        retiring = &observation;
+    }
+    CHECK(observation.live == 0);
+    CHECK_FALSE(observation.refundedBeforeFree);
+}
+
+TEST_CASE("byte TICKER adds actual view slots and refunds the final closed table" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    using Access = s::detail::TickerCollectorAccess;
+    const auto local = fundedCatalog(schema());
+    constexpr std::size_t ROOM = 2 * 1024 * 1024;
+    c::detail::RecordByteBudget index(ROOM);
+    c::detail::RecordByteBudget resident(ROOM);
+    c::detail::RecordByteBudget payload(ROOM);
+    auto work = turn();
+    auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+    auto collector = Access::createBytes(local, domains, {false, 100}, work);
+    REQUIRE(collector);
+    const auto fixed = resident.usedBytes();
+    std::array<s::TickerViewToken, 19> views;
+
+    for (auto &view : views) {
+        work = turn();
+        auto opened = collector->openView(work);
+        REQUIRE(opened);
+        view = std::move(*opened);
+    }
+
+    CHECK(resident.usedBytes() == collector->residentBytes());
+    CHECK(resident.usedBytes() > fixed);
+    CHECK(index.usedBytes() > 0);
+
+    for (auto &view : views) {
+        work = turn();
+        REQUIRE(collector->closeView(view, work));
+    }
+
+    CHECK(index.usedBytes() == 0);
+    CHECK(resident.usedBytes() == fixed);
+    CHECK(payload.usedBytes() == 0);
+}
+
+TEST_CASE("native TICKER catalog outlives the last desired RecordContext array" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    std::optional<c::LocalSchema> local(schema());
+    auto catalog = fundedCatalog(*local);
+    c::detail::RecordByteBudget index(4 * 1024 * 1024), resident(4 * 1024 * 1024), payload(4 * 1024 * 1024);
+    const auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+    auto work = turn();
+    auto created = s::detail::TickerCollectorAccess::createBytes(catalog, domains, {false, 100}, work);
+    REQUIRE(created);
+    std::optional<s::TickerCollector> owner(std::move(*created));
+    auto first = owner->openView(work);
+    auto second = owner->openView(work);
+    REQUIRE(first);
+    REQUIRE(second);
+    REQUIRE(owner->closeView(*first, work));
+
+    // Reuse slot zero after growth: its final allocation is the funded desired record array, destroyed last.
+    catalogRetirement = {};
+    catalogRetirement.identity = c::detail::FundedSchemaFactory::weakIdentity(*local);
+    catalogRetirement.record = true;
+    auto replacement = owner->openView(work);
+    catalogRetirement.record = false;
+    REQUIRE(replacement);
+    REQUIRE(catalogRetirement.last);
+    catalogRetirement.target = catalogRetirement.last;
+    catalog = {};
+    local.reset();
+    owner.reset();
+    catalogRetirement.target = nullptr;
+    CHECK(catalogRetirement.observed);
+    CHECK(catalogRetirement.catalogAlive);
+    CHECK(catalogRetirement.identity.expired());
+    catalogRetirement = {};
+}
+#endif

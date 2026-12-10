@@ -87,6 +87,8 @@ src/api/receiving_byte_catalog.cpp
 src/api/receiving_byte_catalog.hpp
 src/api/receiving_profile.cpp
 src/api/receiving_profile.hpp
+src/api/receiving_plan_view.hpp
+src/api/receiving_schema.hpp
 src/api/selector_storage.hpp
 src/client/receiver_grants.hpp
 src/core/funded_schema_copy.hpp

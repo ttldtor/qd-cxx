@@ -17,6 +17,7 @@
 #include "event_registry_defaults.hpp"
 #include "history_order_input.hpp"
 #include "receiver_plan_storage_probe.hpp"
+#include "receiving_byte_endpoint_fixture.hpp"
 #include "receiving_profile.hpp"
 #include "recovery_test_peer.hpp"
 #include "recovery_test_support.hpp"
@@ -305,6 +306,22 @@ api::EndpointOptions endpointOptions(api::DeliveryContract contract = api::Deliv
     return result;
 }
 
+/** Select the retained count contract only for scenarios asserting its finite count boundaries.
+ * @param contract Collector family exercised by that legacy scenario.
+ * @return Existing controlled deadlines with explicit legacy count receiving.
+ */
+api::EndpointOptions legacyEndpointOptions(api::DeliveryContract contract = api::DeliveryContract::TICKER) {
+    auto options = endpointOptions(contract);
+    options.receivingResourcePolicy = api::ReceivingLegacyCountPolicy{};
+
+    return options;
+}
+
+/** Independent byte domains for controlled loopback receiving; no record-count scheduling overrides. */
+api::EndpointOptions byteEndpointOptions(api::DeliveryContract contract) {
+    return receiving_byte_endpoint_test::byteEndpointOptions(contract);
+}
+
 /** Observe a bounded asynchronous condition without driving any SDK work.
  * @tparam Predicate Test-owned observation callable.
  * @param predicate Atomic or locked detached observation.
@@ -520,27 +537,72 @@ void checkStateOrder(const std::vector<std::pair<State, State>> &changes, State 
 } // namespace
 
 TEST_CASE("subscription statistics reconcile overlap listener fanout failure and absent listeners") {
+    /** Hold one owning packet until the test has admitted its later queued event. */
+    struct ManualExecutor final : api::CallbackExecutor {
+        std::mutex mutex;
+        std::optional<api::CallbackTask> task;
+
+        /** Keep the selected task without invoking application listeners.
+         * @param next Owning packet transferred from the SDK worker.
+         * @return ACCEPTED after storage, or REJECTED if an earlier packet is still held.
+         */
+        api::CallbackPostResult post(api::CallbackTask next) override {
+            std::lock_guard lock(mutex);
+
+            if (task)
+                return api::CallbackPostResult::REJECTED;
+
+            task.emplace(std::move(next));
+
+            return api::CallbackPostResult::ACCEPTED;
+        }
+
+        /** @return Whether the first packet is held without reading its contents. */
+        bool ready() {
+            std::lock_guard lock(mutex);
+
+            return task.has_value();
+        }
+
+        /** @return The held owning task, leaving the executor empty. */
+        std::optional<api::CallbackTask> take() {
+            std::lock_guard lock(mutex);
+            auto result = std::move(task);
+            task.reset();
+
+            return result;
+        }
+    };
+
     api::ApiRuntime runtime(runtimeOptions());
     auto schema = standardSchema();
     const std::vector<std::u16string> symbols{u"IBM"};
     const std::vector<peer::Record> records{{u"IBM", standardValues(schema)}, {u"IBM", standardValues(schema)}};
-    peer::Peer source(schema, records, symbols, 8192, peer::PeerMode::HOLD,
-                      script(core::SubscriptionFamily::STREAM, true));
+    auto peerScript = script(core::SubscriptionFamily::STREAM, true);
+    peerScript.stagedData = std::vector<peer::Record>{records.back()};
+    peer::Peer source(schema, std::span(records).first(1), symbols, 8192, peer::PeerMode::HOLD, peerScript);
     auto endpoint = runtime.createEndpoint(endpointOptions(api::DeliveryContract::STREAM));
     auto healthy = endpoint->getFeed()->createSubscription<events::Quote>();
     auto broken = endpoint->getFeed()->createSubscription<events::Quote>();
     auto silent = endpoint->getFeed()->createSubscription<events::Quote>();
+    auto executor = std::make_shared<ManualExecutor>();
+    broken->setEventExecutor(executor);
     CHECK(healthy->getStatistics().callbackDurationTotal.availability == core::StatisticAvailability::NO_SAMPLE);
-    std::atomic<unsigned> seen{0};
+    std::atomic<unsigned> seen{0}, healthyCalls{0}, brokenCalls{0}, brokenExceptions{0};
     healthy->addEventListener([&](auto batch) {
+        ++healthyCalls;
         seen += static_cast<unsigned>(batch.size());
     });
     healthy->addEventListener([&](auto batch) {
+        ++healthyCalls;
         seen += static_cast<unsigned>(batch.size());
     });
-    broken->addEventListener([](auto) {
+    broken->addEventListener([&](auto) {
+        ++brokenCalls;
     });
-    broken->addEventListener([](auto) {
+    broken->addEventListener([&](auto) {
+        ++brokenCalls;
+        ++brokenExceptions;
         throw std::runtime_error("second selected event listener");
     });
     healthy->addSymbols("IBM");
@@ -551,6 +613,16 @@ TEST_CASE("subscription statistics reconcile overlap listener fanout failure and
     CHECK_FALSE(healthy->getStatistics().activeDesiredRevision);
     std::atomic<bool> coherent{true};
     std::atomic<unsigned> observations{0};
+
+    /** Retire SDK callbacks before the captured listener counters can leave this scope. */
+    struct RuntimeJoin {
+        api::ApiRuntime &runtime;
+
+        ~RuntimeJoin() {
+            runtime.closeAndAwaitTermination();
+        }
+    } join{runtime};
+
     std::jthread reader([&](std::stop_token stop) {
         auto previous = healthy->getStatistics();
 
@@ -591,10 +663,36 @@ TEST_CASE("subscription statistics reconcile overlap listener fanout failure and
     }));
     source.releaseData();
     REQUIRE(eventually([&] {
-        return seen == 4 && healthy->getStatistics().deliveredEvents.value == 2 &&
-               broken->getStatistics().callbackFailedEvents.value == 2 &&
-               silent->getStatistics().discardedEvents.value == 2;
+        return executor->ready() && broken->getStatistics().inFlightEvents == 1;
     }));
+
+    // The later source event must enter the queue before the selected listener is allowed to fail.
+    source.releaseStagedData();
+    REQUIRE(eventually([&] {
+        return broken->getStatistics().admittedEvents.value == 2;
+    }));
+    const auto queued = broken->getStatistics();
+    CHECK(queued.pendingEvents == 1);
+    CHECK(queued.inFlightEvents == 1);
+    CHECK(brokenExceptions.load() == 0);
+    auto failedTask = executor->take();
+    REQUIRE(failedTask);
+    CHECK(failedTask->run() == api::CallbackTaskRunResult::COMPLETED);
+
+    const auto completed = eventually([&] {
+        const auto failed = broken->getStatistics();
+
+        return seen == 4 && healthy->getStatistics().deliveredEvents.value == 2 &&
+               failed.callbackFailedEvents.value >= 1 &&
+               failed.callbackFailedEvents.value + failed.discardedEvents.value == 2 &&
+               failed.deliveredEvents.value == 0 && brokenExceptions.load() == 1 &&
+               silent->getStatistics().discardedEvents.value == 2;
+    });
+    INFO("healthy listener calls=", healthyCalls.load(), "; failed listener calls=", brokenCalls.load(),
+         "; exceptions=", brokenExceptions.load(),
+         "; failed events=", broken->getStatistics().callbackFailedEvents.value,
+         "; discarded events=", broken->getStatistics().discardedEvents.value);
+    REQUIRE(completed);
     const auto active = healthy->getStatistics();
     CHECK(active.activeSelectors == 1);
     CHECK(active.activeDesiredRevision == active.desiredRevision);
@@ -621,15 +719,22 @@ TEST_CASE("subscription statistics reconcile overlap listener fanout failure and
     const auto delivered = healthy->getStatistics();
     const auto failed = broken->getStatistics();
     const auto discarded = silent->getStatistics();
-    CHECK(delivered.callbackCalls.value == 2);
+    CHECK(delivered.deliveredEvents.value == 2);
+    CHECK(delivered.callbackCalls.value == healthyCalls.load());
     CHECK(delivered.callbackFailures.value == 0);
-    CHECK(delivered.callbackDurationSamples.value == 2);
+    CHECK(delivered.callbackDurationSamples.value == healthyCalls.load());
     CHECK(delivered.callbackDurationTotal.availability == core::StatisticAvailability::AVAILABLE);
     CHECK(delivered.callbackDurationTotal.value >= delivered.callbackDurationMaximum.value);
-    CHECK(failed.callbackCalls.value == 2);
-    CHECK(failed.callbackFailures.value == 1);
-    CHECK(failed.callbackDurationSamples.value == 2);
+    CHECK(failed.callbackCalls.value == brokenCalls.load());
+    CHECK(brokenExceptions.load() == 1);
+    CHECK(failed.callbackFailures.value == brokenExceptions.load());
+    CHECK(failed.callbackDurationSamples.value == brokenCalls.load());
+    CHECK(failed.callbackFailedEvents.value == queued.inFlightEvents);
+    CHECK(failed.discardedEvents.value == queued.pendingEvents);
+    CHECK(failed.callbackFailedEvents.value >= 1);
+    CHECK(failed.callbackFailedEvents.value + failed.discardedEvents.value == 2);
     CHECK(failed.deliveredEvents.value == 0);
+    CHECK(discarded.discardedEvents.value == 2);
     CHECK(discarded.callbackCalls.value == 0);
     CHECK(discarded.callbackDurationMaximum.availability == core::StatisticAvailability::NO_SAMPLE);
     CHECK(delivered.ownerIdentity != failed.ownerIdentity);
@@ -644,7 +749,7 @@ TEST_CASE("public feed bounds atomic desired sets listeners and inactive retirem
     options.maximumSymbolsPerSubscription = 2;
     options.maximumListenersPerSubscription = 1;
     api::ApiRuntime runtime(options);
-    auto endpoint = runtime.createEndpoint(endpointOptions());
+    auto endpoint = runtime.createEndpoint(legacyEndpointOptions());
     auto subscription = endpoint->getFeed()->createSubscription<events::Quote>();
     std::atomic<unsigned> calls{0};
     const auto id = subscription->addEventListener([&](std::span<const events::Quote>) {
@@ -671,7 +776,7 @@ TEST_CASE("public feed bounds atomic desired sets listeners and inactive retirem
               static_cast<void>(endpoint->getFeed()->createSubscription<events::Profile>());
           }) == api::ErrorCode::RESOURCE_LIMIT);
     CHECK(errorCode([&] {
-              static_cast<void>(runtime.createEndpoint());
+              static_cast<void>(runtime.createEndpoint(legacyEndpointOptions()));
           }) == api::ErrorCode::RESOURCE_LIMIT);
     const auto closed = endpoint->closeAndAwaitTermination();
     CHECK(closed.drained);
@@ -680,7 +785,7 @@ TEST_CASE("public feed bounds atomic desired sets listeners and inactive retirem
     CHECK(errorCode([&] {
               subscription->clearSymbols();
           }) == api::ErrorCode::CLOSED);
-    auto replacement = runtime.createEndpoint(endpointOptions());
+    auto replacement = runtime.createEndpoint(legacyEndpointOptions());
     CHECK(replacement->getState() == api::EndpointState::NOT_CONNECTED);
     runtime.closeAndAwaitTermination();
 }
@@ -3304,7 +3409,7 @@ TEST_CASE("public feed uses canonical Candle object identity in its atomic desir
     auto options = runtimeOptions();
     options.maximumSymbolsPerSubscription = 1;
     api::ApiRuntime runtime(options);
-    auto endpoint = runtime.createEndpoint(endpointOptions());
+    auto endpoint = runtime.createEndpoint(legacyEndpointOptions());
     auto subscription = endpoint->getFeed()->createSubscription<events::Quote>();
     auto first = events::CandleSymbol::valueOf(u"AAPL&Q{=15Minutes,price=BID}");
     auto equivalent = events::CandleSymbol::valueOf(u"AAPL&Q{=15m,price=bid}");
@@ -3701,7 +3806,7 @@ TEST_CASE("endpoint statistics final waits for subscription observer and capture
 }
 
 TEST_CASE("Feed batch and record limits preserve STREAM records and expose overload by contract") {
-    auto options = endpointOptions();
+    auto options = legacyEndpointOptions();
     options.batchRecords = 1;
     options.pendingRecords = 8;
     bool overflow = false;
@@ -3789,6 +3894,7 @@ TEST_CASE("Feed batch and record limits preserve STREAM records and expose overl
 
 TEST_CASE("Feed rejects unqualified batch and pending record limits before endpoint creation") {
     api::EndpointOptions options;
+    options.receivingResourcePolicy = api::ReceivingLegacyCountPolicy{};
     options.batchRecords = 0;
     CHECK_THROWS_AS(static_cast<void>(api::EndpointConfiguration::create(options)), api::Error);
     options.batchRecords = api::EndpointOptions::MAXIMUM_BATCH_RECORDS + 1;
@@ -4218,7 +4324,7 @@ TEST_CASE("latest event batch validates every argument before claiming its endpo
     auto limits = runtimeOptions();
     limits.maximumSymbolsPerSubscription = 3;
     api::ApiRuntime runtime(limits);
-    const auto endpoint = runtime.createEndpoint(endpointOptions());
+    const auto endpoint = runtime.createEndpoint(legacyEndpointOptions());
     const auto feed = endpoint->getFeed();
     const auto deadline = std::chrono::steady_clock::now() + 3s;
 
@@ -4381,7 +4487,7 @@ TEST_CASE("latest event batch clear and reconnect fence only unfinished children
 }
 
 TEST_CASE("local aggregation composes periods and holds TICKER updates until the running interval ends") {
-    auto options = endpointOptions();
+    auto options = legacyEndpointOptions();
     options.aggregationPeriod = 250ms;
     options.pendingRecords = 1;
     options.batchRecords = 1;
@@ -4580,7 +4686,7 @@ TEST_CASE("network STREAM admits complete large DATA frames and rejects a malfor
 }
 
 TEST_CASE("local aggregation does not postpone graceful STREAM drain") {
-    auto options = endpointOptions();
+    auto options = legacyEndpointOptions();
     options.contract = api::DeliveryContract::STREAM;
     options.aggregationPeriod = 5s;
     options.batchRecords = 1;
@@ -4690,7 +4796,7 @@ TEST_CASE("local aggregation preserves custom executor ownership and conflates w
         }
     };
 
-    auto options = endpointOptions();
+    auto options = legacyEndpointOptions();
     options.aggregationPeriod = 0ms;
     options.batchRecords = 1;
     options.pendingRecords = 1;
@@ -5761,7 +5867,7 @@ TEST_CASE("public count-mode duplicate input releases parsing storage before the
     options.maximumSymbolsPerSubscription = 16;
     options.maximumSymbolUnits = 1;
     api::ApiRuntime runtime(options);
-    auto endpoint = runtime.createEndpoint();
+    auto endpoint = runtime.createEndpoint(legacyEndpointOptions());
     auto subscription = endpoint->getFeed()->createSubscription<events::Quote>();
     subscription->setSymbols({"A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O"});
     const auto old = subscription->getSnapshot();
@@ -6031,6 +6137,13 @@ TEST_CASE("live fromTime observer allocation refusal preserves the accepted prop
 }
 
 TEST_CASE("mixed Feed publishes one full-catalog desired revision on one QTP connection") {
+    bool receivingBytes = false;
+    SUBCASE("count compatibility") {
+    }
+    SUBCASE("receiving bytes") {
+        receivingBytes = true;
+    }
+
     struct Executor final : api::CallbackExecutor {
         std::mutex mutex;
         std::optional<api::CallbackTask> task;
@@ -6112,8 +6225,16 @@ TEST_CASE("mixed Feed publishes one full-catalog desired revision on one QTP con
     root::test::OwnedTcpPeer source(std::move(config));
     REQUIRE(source.port() != 0);
 
-    api::ApiRuntime runtime(runtimeOptions());
-    auto options = endpointOptions(api::DeliveryContract::MIXED);
+    auto runtimeSettings = runtimeOptions();
+
+    if (receivingBytes) {
+        runtimeSettings.maximumRetainedBytes = 16 * 1024 * 1024;
+        runtimeSettings.maximumCallbackBytes = 16 * 1024 * 1024;
+    }
+
+    api::ApiRuntime runtime(runtimeSettings);
+    auto options = receivingBytes ? byteEndpointOptions(api::DeliveryContract::MIXED)
+                                  : legacyEndpointOptions(api::DeliveryContract::MIXED);
     options.readTimeout = 10s;
     options.drainTimeout = api::EndpointOptions{}.drainTimeout;
     auto endpoint = runtime.createEndpoint(options);
@@ -6644,7 +6765,7 @@ TEST_CASE("MIXED registers all three byte-funded lanes before publishing a singl
         d::prepareCombinedReceivingProfiles(options, endpoint->options, endpoint->host, endpoint->port, *registries);
     const auto split = d::splitMixedEventSelection(port->eventSelection, false);
     const auto laneBytes = [](const d::ReceivingProfile &profile, d::EventSelection selection) {
-        auto bytes = d::typedRegistrationBytes(selection, false, false);
+        auto bytes = d::typedReceiverBytes(selection, false, false);
         const auto &selected = d::receivingEventPlan(profile, selection);
 
         for (std::size_t i = 0; i < selected.bindingCount; ++i)
@@ -6997,7 +7118,9 @@ TEST_CASE("HISTORY early obsolete onBatch requests replay before any Invocation 
     const std::array source{root::connect_tests::Record{u"IBM", std::move(fields), 12}};
     const std::array<std::u16string, 1> symbols{u"IBM"};
     root::connect_tests::Peer peer(schema, source, symbols, 8192, root::connect_tests::PeerMode::HOLD, script);
-    auto endpoint = runtime.createEndpoint(endpointOptions(api::DeliveryContract::HISTORY));
+    // This regression covers legacy post-selection onBatch/BEGIN fencing.
+    // Byte pre-offer can roll back before consume; its transaction boundary is covered separately.
+    auto endpoint = runtime.createEndpoint(legacyEndpointOptions(api::DeliveryContract::HISTORY));
     auto sub = endpoint->getFeed()->createSubscription<events::Order>();
     const auto ibmSelector = api::SubscriptionSelector::indexed(u"IBM", events::OrderSource::DEFAULT.indexedSource());
     const auto msftSelector = api::SubscriptionSelector::indexed(u"MSFT", events::OrderSource::DEFAULT.indexedSource());
@@ -7010,7 +7133,9 @@ TEST_CASE("HISTORY early obsolete onBatch requests replay before any Invocation 
     sub->addSelectors(std::array{ibmSelector});
     allocation_probe::WorkerPause gate{runtime};
     gate.ready = [&] {
-        return sub->getStatistics().pendingEvents == 1;
+        const auto cut = sub->getStatistics();
+
+        return cut.pendingEvents == 1 && cut.inFlightEvents == 0;
     };
     allocation_probe::pause.store(&gate, std::memory_order_release);
     endpoint->connect("127.0.0.1:" + std::to_string(peer.port()));

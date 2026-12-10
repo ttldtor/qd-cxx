@@ -9,6 +9,7 @@
 #include "../mux/queue_replace.hpp"
 #include "../mux/queue_schedule.hpp"
 #include "../protocol/local_event_owner.hpp"
+#include "../protocol/shared_record_access.hpp"
 #include "../transport/raw_byte_owner.hpp"
 #include "qd/events/event_flags.hpp"
 #include "qd/events/short_string.hpp"
@@ -187,7 +188,7 @@ std::size_t deliveryWindowRows(const PublisherOptions &options) noexcept {
 /** Bound each temporary source copy by its mailbox and by the room provable at a ready peer. */
 std::size_t sourceWindowRows(const PublisherOptions &options) noexcept {
     if (const auto *policy = byteResourcePolicy(options))
-        return std::max<std::size_t>(1, policy->sourceWorkBytes / sizeof(protocol::detail::LocalStreamRow));
+        return std::max<std::size_t>(1, policy->sourceWorkBytes / sizeof(protocol::detail::BoundLocalRange));
 
     if (!options.streamBytes)
         return options.streamBatchRecords;
@@ -993,7 +994,7 @@ std::size_t publicationPhysicalCapacity(const PublisherOptions &options) {
         const auto rows = limits.recordBytes / sizeof(mux::detail::PublisherStreamRow);
         bytes = recordByteSum(
             bytes, publicationProduct(options.listener.maxConnections, detail::Delivery::allocationBytes(rows)));
-        bytes = recordByteSum(bytes, publicationProduct(sourceRows, sizeof(protocol::detail::LocalStreamRow)));
+        bytes = recordByteSum(bytes, publicationProduct(sourceRows, sizeof(protocol::detail::BoundLocalRange)));
         bytes =
             recordByteSum(bytes, publicationProduct(deliveryWindowRows(options), sizeof(protocol::LiveDataRecordView)));
     }
@@ -1677,8 +1678,9 @@ class PublisherServer {
     const std::optional<PublisherStreamByteLimits> streamBytes_;
     const bool byteResources_; ///< Explicit source/queue byte profile; omitted selection preserves legacy scheduling.
     const std::shared_ptr<core::detail::RecordByteState> physical_; ///< Retained allocation credit for peer masks.
-    std::vector<protocol::detail::LocalStreamRow, core::detail::RecordBlockAllocator<protocol::detail::LocalStreamRow>>
-        sourceViews_;
+    std::vector<protocol::detail::BoundLocalRange,
+                core::detail::RecordBlockAllocator<protocol::detail::BoundLocalRange>>
+        sourceRanges_;
     std::vector<protocol::LiveDataRecordView, core::detail::RecordBlockAllocator<protocol::LiveDataRecordView>>
         outgoingViews_;
     QueueSet queues_;
@@ -2093,6 +2095,9 @@ class PublisherServer {
         if (!peer.output->consume(written->bytes))
             return false;
 
+        // A positive short write can continue on the next turn without waiting for a new publication.
+        streamAdvanced |= peer.outputKind == OutputKind::DATA && streamBytes_ && peer.outputFamily == STREAM_FAMILY;
+
         if (!peer.output->pendingBytes().empty())
             return true;
 
@@ -2111,7 +2116,6 @@ class PublisherServer {
             stats.sentFrames.add(1);
             stats.maxSentFrameRecords = std::max(stats.maxSentFrameRecords, peer.outputRecordCount);
             stats.maxSentFrameBytes = std::max(stats.maxSentFrameBytes, frameBytes);
-            streamAdvanced |= streamBytes_ && peer.outputFamily == STREAM_FAMILY;
 
             if (FAMILIES[peer.outputFamily] == Family::HISTORY) {
                 try {
@@ -2728,6 +2732,7 @@ class PublisherServer {
         auto charged = std::size_t{2 * EVENT_OWNER_ALLOWANCE};
         LocalSourceTotals totals;
         const auto capacity = source_->streamCapacity();
+        std::size_t rangeCount = 0;
         const auto select = [&](const detail::Publication &publication, std::size_t first, std::size_t remainingRows,
                                 std::size_t offset) {
             const auto remainingBytes = charged < window ? window - charged : 0;
@@ -2740,19 +2745,7 @@ class PublisherServer {
                 return std::size_t{0};
             }
 
-            for (std::size_t i = 0; i < selected->count; ++i) {
-                const auto index = selected->first + i;
-                const auto &payload = selected->block->rows[index];
-                const auto &metadata = selected->block->metadata[index];
-                sourceViews_[offset + i] = {metadata.localId,
-                                            schema_.recordContext(metadata.localId),
-                                            payload.symbol(),
-                                            metadata.source.removalTime ? std::span<const core::FieldValueView>{}
-                                                                        : payload.fields(),
-                                            core::detail::SharedRecordPayload::row(selected->block, index),
-                                            metadata.source.flags,
-                                            metadata.source.removalTime};
-            }
+            sourceRanges_[rangeCount++] = {std::move(selected->block), selected->first, selected->count};
 
             charged = core::detail::recordByteSum(charged, selected->charge);
 
@@ -2767,10 +2760,10 @@ class PublisherServer {
         }
 
         auto work = liveTurn(true);
-        auto event = source_->stream(std::span(sourceViews_).first(count), work, true, DATA_MESSAGES[family]);
+        auto event = source_->boundStream(std::span(sourceRanges_).first(rangeCount), DATA_MESSAGES[family], work);
 
-        for (std::size_t i = 0; i < count; ++i) {
-            sourceViews_[i] = {};
+        for (std::size_t i = 0; i < rangeCount; ++i) {
+            sourceRanges_[i] = {};
         }
 
         if (!event) {
@@ -2803,7 +2796,7 @@ class PublisherServer {
         if (streamOnly && family != STREAM_FAMILY)
             return 0;
 
-        const auto records = pendingSource_->records().size();
+        const auto records = protocol::detail::SharedRecordAccess::rows(*pendingSource_).records.size();
         const auto admitted = queues_[family]->admit(std::move(*pendingSource_), work[family]);
 
         if (!admitted) {
@@ -2994,9 +2987,9 @@ class PublisherServer {
           streamSourceRows_(sourceWindowRows(options)), streamDeliveryRows_(deliveryWindowRows(options)),
           streamBytes_(options.streamBytes), byteResources_(byteResourcePolicy(options) != nullptr),
           physical_(byteResources_ ? physical.state() : nullptr),
-          sourceViews_(options.source ? 0 : streamSourceRows_,
-                       core::detail::RecordBlockAllocator<protocol::detail::LocalStreamRow>{
-                           byteResources_ ? physical.state() : nullptr}),
+          sourceRanges_(options.source ? 0 : streamSourceRows_,
+                        core::detail::RecordBlockAllocator<protocol::detail::BoundLocalRange>{
+                            byteResources_ ? physical.state() : nullptr}),
           outgoingViews_(streamDeliveryRows_,
                          core::detail::RecordBlockAllocator<protocol::LiveDataRecordView>{
                              byteResources_ ? physical.state() : nullptr}),
@@ -3080,7 +3073,7 @@ class PublisherServer {
             throw Error(queueDiagnostic(geometry.error(), "publisher-stream-metadata"));
 
         return PublisherStreamResourceCapacities{
-            sourceViews_.capacity() * sizeof(protocol::detail::LocalStreamRow),
+            sourceRanges_.capacity() * sizeof(protocol::detail::BoundLocalRange),
             source_->streamCapacity().capacityBytes,
             geometry->fixedControlBytes,
             streamClientLimits_.metadataBytes - geometry->fixedControlBytes,

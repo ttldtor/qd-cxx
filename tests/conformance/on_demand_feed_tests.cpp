@@ -2,11 +2,17 @@
 // SPDX-License-Identifier: BSL-1.0
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "../../src/api/on_demand_playback_clock.hpp"
+#include "../../src/api/on_demand_source.hpp"
+#include "../../src/api/receiving_byte_catalog.hpp"
+#include "../../src/protocol/shared_record_access.hpp"
+#include "../../src/transport/bootstrap_lease.hpp"
 #include "../fixtures/ondemand/fixture.hpp"
 #include "connect_peer.hpp"
 #include "qd/api/feed.hpp"
 #include "qd/protocol/subscription_writer.hpp"
+#include "receiving_byte_endpoint_fixture.hpp"
 #include "recovery_test_peer.hpp"
+#include "source_allocation_fault.hpp"
 
 #include <algorithm>
 #include <array>
@@ -865,4 +871,436 @@ TEST_CASE("OnDemand pre-activation clear settles playback and an expired resume 
     REQUIRE(playback.size() == 1);
     CHECK(playback.front().previous.active);
     CHECK(playback.front().current == *snapshot);
+}
+
+namespace {
+namespace pd = q::protocol::detail;
+namespace cd = q::core::detail;
+using Physical = cd::RecordBlockError;
+constexpr std::size_t SOURCE_CAPACITY = 4U * 1024 * 1024;
+constexpr std::size_t SOURCE_FRAME = 64U * 1024;
+
+q::protocol::LiveWork sourceWork() {
+    return {10000, 100000000, 100000000, 100000000};
+}
+
+q::transport::TcpWork nativeWork() {
+    return {1000, 10000, 10000000, 10000, 10000, 10000000, 10000000};
+}
+
+struct SourceFixture {
+    cd::SourceByteDomains domains;
+    std::shared_ptr<const q::core::LocalSchema> schema;
+    q::client::EndpointSettings settings;
+    api::EndpointOptions options;
+
+    SourceFixture(std::size_t input = SOURCE_CAPACITY, std::size_t output = SOURCE_CAPACITY)
+        : domains(std::move(*cd::SourceByteDomains::create(input, output))), schema([] {
+              auto value = q::events::defaultQuoteSchema({16, 128, 256, 128, 16384});
+              REQUIRE(value);
+
+              return std::make_shared<const q::core::LocalSchema>(std::move(*value));
+          }()),
+          settings([] {
+              auto value = q::client::controlledStreamSettings();
+              REQUIRE(value);
+
+              return std::move(*value);
+          }()) {
+        options.contract = api::DeliveryContract::TICKER;
+        options.pollInterval = 1ms;
+        options.readTimeout = options.writeTimeout = 5s;
+    }
+
+    std::expected<api::detail::OnDemandSource, api::Diagnostic>
+    prepare(const q::transport::detail::BootstrapLease &bootstrap, const api::detail::OnDemandRequest &request,
+            Physical &pressure, bool exposePressure = true) {
+        auto work = sourceWork();
+
+        return api::detail::OnDemandSource::createForSource(request, schema->recordContext(0), {schema}, domains,
+                                                            *cd::qualifiedRecordControlBytes<cd::RecordByteState>(),
+                                                            SOURCE_FRAME, options, settings, bootstrap, work,
+                                                            exposePressure ? &pressure : nullptr);
+    }
+};
+} // namespace
+
+TEST_CASE("funded OnDemand cold preflight separates exact windows from foreign input and output") {
+    if (!cd::qualifiedRecordControlBytes<cd::RecordByteState>())
+        return;
+
+    auto bootstrap = q::transport::RuntimeBootstrap::create();
+    REQUIRE(bootstrap);
+    auto lease = q::transport::detail::BootstrapLease::acquire(*bootstrap);
+    REQUIRE(lease);
+    const api::detail::OnDemandRequest request(u"MOCK", START, 1);
+    std::size_t input = 0, output = 0;
+    {
+        SourceFixture baseline;
+        auto pressure = Physical::INVALID_RANGE;
+        auto source = baseline.prepare(*lease, request, pressure);
+        REQUIRE(source);
+        input = baseline.domains.inputBudget().usedBytes();
+        output = baseline.domains.outputBudget().usedBytes();
+        CHECK(input == source->fixedInputBytes());
+        CHECK(output ==
+              *cd::qualifiedRecordControlBytes<cd::RecordByteState>() + api::detail::ON_DEMAND_MAXIMUM_REQUEST);
+    }
+
+    for (bool shortInput : {true, false}) {
+        SourceFixture fixture(input - (shortInput ? 1 : 0), output - (shortInput ? 0 : 1));
+        const auto initialInput = fixture.domains.inputBudget().usedBytes();
+        cd::RecordByteReservation occupiedInput(fixture.domains.input(), 1);
+        auto pressure = Physical::INVALID_RANGE;
+        auto refused = [&] {
+            source_allocation_test::Fault beforeAnyOwner(0);
+
+            return fixture.prepare(*lease, request, pressure);
+        }();
+        REQUIRE_FALSE(refused);
+        CHECK(refused.error().code == api::ErrorCode::RESOURCE_LIMIT);
+        CHECK(pressure == Physical::CAPACITY_EXCEEDED);
+        REQUIRE(refused.error().receivingResource);
+        CHECK(refused.error().receivingResource->domain ==
+              (shortInput ? api::ReceivingResourceDomain::INPUT : api::ReceivingResourceDomain::OUTPUT));
+        CHECK(refused.error().receivingResource->cause == api::ReceivingResourceCause::OVERSIZED);
+        CHECK(fixture.domains.inputBudget().usedBytes() == initialInput + 1);
+    }
+
+    for (bool occupyInput : {true, false}) {
+        SourceFixture exact(input, output);
+        const auto initialInput = exact.domains.inputBudget().usedBytes();
+        const auto initialOutput = exact.domains.outputBudget().usedBytes();
+        {
+            cd::RecordByteReservation foreign(occupyInput ? exact.domains.input() : exact.domains.output(), 1);
+            auto pressure = Physical::INVALID_RANGE;
+            auto refused = exact.prepare(*lease, request, pressure);
+            REQUIRE_FALSE(refused);
+            CHECK(refused.error().code == api::ErrorCode::RESOURCE_LIMIT);
+            CHECK(pressure == Physical::WOULD_BLOCK);
+            REQUIRE(refused.error().receivingResource);
+            CHECK(refused.error().receivingResource->domain ==
+                  (occupyInput ? api::ReceivingResourceDomain::INPUT : api::ReceivingResourceDomain::OUTPUT));
+            CHECK(refused.error().receivingResource->cause == api::ReceivingResourceCause::OCCUPIED);
+            auto detached = exact.prepare(*lease, request, pressure, false);
+            REQUIRE_FALSE(detached);
+            REQUIRE(detached.error().receivingResource);
+            CHECK(detached.error().receivingResource->domain == refused.error().receivingResource->domain);
+            CHECK(detached.error().receivingResource->cause == api::ReceivingResourceCause::OCCUPIED);
+            CHECK(exact.domains.inputBudget().usedBytes() == initialInput + (occupyInput ? 1 : 0));
+            CHECK(exact.domains.outputBudget().usedBytes() == initialOutput + (occupyInput ? 0 : 1));
+        }
+        auto pressure = Physical::INVALID_RANGE;
+        auto accepted = exact.prepare(*lease, request, pressure);
+        REQUIRE(accepted);
+        CHECK(exact.domains.inputBudget().usedBytes() == input);
+        CHECK(exact.domains.outputBudget().usedBytes() == output);
+    }
+}
+
+TEST_CASE("funded OnDemand releases real HTTP owners and retries an occupied Quote without cursor advance") {
+    if (!cd::qualifiedRecordControlBytes<cd::RecordByteState>())
+        return;
+
+    auto body = unhex(fixture::RESPONSE_750MS);
+    const std::array marker{std::byte{4}, std::byte{'M'}, std::byte{'O'}, std::byte{'C'}, std::byte{'K'}};
+    const auto at = std::ranges::search(body, marker).begin();
+    REQUIRE(at != body.end());
+    const auto offset = static_cast<std::size_t>(at - body.begin());
+    constexpr auto EXTRA = api::detail::ON_DEMAND_MAXIMUM_SYMBOL - 4;
+
+    for (const auto index : {std::size_t{0}, offset - 3, offset - 2})
+        body[index] = static_cast<std::byte>(std::to_integer<unsigned>(body[index]) + EXTRA);
+
+    body[offset] = static_cast<std::byte>(api::detail::ON_DEMAND_MAXIMUM_SYMBOL);
+    body.insert(body.begin() + static_cast<std::ptrdiff_t>(offset + marker.size()), EXTRA, std::byte{'K'});
+    const auto header = std::string("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ") +
+                        std::to_string(body.size()) + "\r\n\r\n";
+    auto reply = response(header, std::move(body));
+    auto script = peerConfig({});
+    auto &session = script.sessions.front();
+    session.clientBytesToRead += EXTRA;
+    session.replyBytes.assign(reply.begin(), reply.begin() + 32);
+    session.stagedBytes.emplace_back(reply.begin() + 32, reply.begin() + static_cast<std::ptrdiff_t>(header.size()));
+    session.stagedBytes.emplace_back(reply.begin() + static_cast<std::ptrdiff_t>(header.size()), reply.end());
+    q::test::OwnedTcpPeer peer(std::move(script));
+    REQUIRE(peer.port());
+    auto bootstrap = q::transport::RuntimeBootstrap::create();
+    REQUIRE(bootstrap);
+    auto lease = q::transport::detail::BootstrapLease::acquire(*bootstrap);
+    REQUIRE(lease);
+    SourceFixture fixture;
+    const api::detail::OnDemandRequest request(u"MOCKKKKKKKKKKKKK", START, peer.port());
+    auto pressure = Physical::INVALID_RANGE;
+    auto source = fixture.prepare(*lease, request, pressure);
+    REQUIRE(source);
+    const auto fixedBeforeCoverage = source->fixedInputBytes();
+    const auto pump = [&] {
+        auto native = nativeWork();
+        auto work = sourceWork();
+        REQUIRE(source->progressNetwork(native, work, std::chrono::steady_clock::now()));
+        std::this_thread::sleep_for(1ms);
+    };
+    REQUIRE(eventually([&] {
+        pump();
+
+        return peer.snapshot().sessions[0].replyBytesWritten == 32;
+    }));
+
+    for (std::size_t turn = 0; turn != 16; ++turn)
+        pump();
+
+    CHECK_FALSE(source->covered());
+    peer.allowStages(0, 1);
+
+    for (std::size_t turn = 0; turn != 16; ++turn)
+        pump();
+
+    CHECK_FALSE(source->covered());
+    peer.allowStages(0, 2);
+    REQUIRE(eventually([&] {
+        pump();
+
+        return source->covered() && source->retired();
+    }));
+    CHECK(source->fixedInputBytes() < fixedBeforeCoverage);
+    CHECK(fixture.domains.inputBudget().usedBytes() == source->fixedInputBytes());
+    CHECK(fixture.domains.outputBudget().usedBytes() == *cd::qualifiedRecordControlBytes<cd::RecordByteState>());
+    const auto now = std::chrono::steady_clock::now();
+    source->beginPlayback(now);
+    static_cast<void>(source->playback(1, now));
+    static_cast<void>(source->playback(1, now + 2s));
+    {
+        cd::RecordByteReservation foreign(fixture.domains.input(), fixture.domains.input()->capacity -
+                                                                       fixture.domains.inputBudget().usedBytes());
+        auto work = sourceWork();
+        pressure = Physical::INVALID_RANGE;
+        auto refused = source->next(work, &pressure);
+        REQUIRE_FALSE(refused);
+        CHECK(refused.error().code == api::ErrorCode::RESOURCE_LIMIT);
+        CHECK(pressure == Physical::WOULD_BLOCK);
+        REQUIRE(refused.error().receivingResource);
+        CHECK(refused.error().receivingResource->domain == api::ReceivingResourceDomain::INPUT);
+        CHECK(refused.error().receivingResource->cause == api::ReceivingResourceCause::OCCUPIED);
+        CHECK_FALSE(source->finished());
+    }
+    auto depleted = sourceWork();
+    depleted.visits = 0;
+    const auto exhausted = source->next(depleted);
+    REQUIRE_FALSE(exhausted);
+    CHECK(exhausted.error().code == api::ErrorCode::WORK_LIMIT);
+    REQUIRE(exhausted.error().receivingResource);
+    CHECK(exhausted.error().receivingResource->domain == api::ReceivingResourceDomain::INPUT);
+    CHECK(exhausted.error().receivingResource->cause == api::ReceivingResourceCause::WORK_EXHAUSTED);
+    auto work = sourceWork();
+    auto first = source->next(work, &pressure);
+    REQUIRE(first);
+    REQUIRE(*first);
+    CHECK((**first).records()[0].symbol == request.symbol());
+    REQUIRE((**first).records()[0].fieldTime);
+    CHECK((**first).records()[0].fieldTime->sourceOrdinal == 0);
+    auto second = source->next(work, &pressure);
+    REQUIRE(second);
+    REQUIRE(*second);
+    REQUIRE((**second).records()[0].fieldTime);
+    CHECK((**second).records()[0].fieldTime->sourceOrdinal == 1);
+    CHECK(source->finished());
+    const auto encoded = api::detail::encodeOnDemandRequest(request);
+    REQUIRE(encoded);
+    REQUIRE(eventually([&] {
+        return peer.snapshot().sessions[0].completed;
+    }));
+    const auto captured = peer.snapshot().sessions[0].received;
+    CHECK(std::ranges::equal(captured, std::span(encoded->bytes).first(encoded->size)));
+    source = std::unexpected(api::Diagnostic{});
+    CHECK(fixture.domains.inputBudget().usedBytes() > *cd::qualifiedRecordControlBytes<cd::RecordByteState>());
+    CHECK((**first).records()[0].symbol == request.symbol());
+    first = std::unexpected(api::Diagnostic{});
+    second = std::unexpected(api::Diagnostic{});
+    CHECK(fixture.domains.inputBudget().usedBytes() == *cd::qualifiedRecordControlBytes<cd::RecordByteState>());
+    peer.stop();
+}
+
+TEST_CASE("funded OnDemand factory rolls back every real allocation before publication") {
+    if (!cd::qualifiedRecordControlBytes<cd::RecordByteState>())
+        return;
+
+    auto bootstrap = q::transport::RuntimeBootstrap::create();
+    REQUIRE(bootstrap);
+    auto lease = q::transport::detail::BootstrapLease::acquire(*bootstrap);
+    REQUIRE(lease);
+    const api::detail::OnDemandRequest request(u"MOCK", START, 1);
+    SourceFixture fixture;
+    const auto input = fixture.domains.inputBudget().usedBytes();
+    const auto output = fixture.domains.outputBudget().usedBytes();
+    std::size_t ordinal = 0;
+
+    for (;; ++ordinal) {
+        bool completed = false;
+        {
+            auto pressure = Physical::INVALID_RANGE;
+            auto source = [&] {
+                source_allocation_test::Fault failure(ordinal);
+
+                return fixture.prepare(*lease, request, pressure);
+            }();
+            completed = source.has_value();
+
+            if (!completed) {
+                INFO("OnDemand allocation ordinal=", ordinal);
+                REQUIRE(source.error().code == api::ErrorCode::ALLOCATION_FAILURE);
+                CHECK_FALSE(source.error().receivingResource);
+            }
+        }
+        CHECK(fixture.domains.inputBudget().usedBytes() == input);
+        CHECK(fixture.domains.outputBudget().usedBytes() == output);
+
+        if (completed)
+            break;
+
+        REQUIRE(ordinal < 64);
+    }
+
+    CHECK(ordinal > 6);
+}
+
+TEST_CASE("a local source Quote pins the paid external registry until its final held row release") {
+    if (!cd::qualifiedRecordControlBytes<cd::RecordByteState>())
+        return;
+
+    auto domains = cd::SourceByteDomains::create(SOURCE_CAPACITY, SOURCE_CAPACITY);
+    REQUIRE(domains);
+    const auto counter = *cd::qualifiedRecordControlBytes<cd::RecordByteState>();
+    std::weak_ptr<const api::detail::FundedReceivingRegistry> wrapper;
+    std::optional<q::protocol::LiveEvent> held;
+    std::size_t registryBytes = 0;
+
+    struct Graph {
+        const void *wrapper{};
+        const void *registry{};
+        bool wrapperSeen = false;
+        bool registrySeen = false;
+    } graph;
+
+    {
+        auto schema = q::events::defaultQuoteSchema({16, 128, 256, 128, 16384});
+        REQUIRE(schema);
+        api::EventRegistryWork registryWork;
+        auto registry = api::EventRegistry::create(*schema, {}, {}, registryWork);
+        REQUIRE(registry);
+        auto paid = api::detail::retainReceivingRegistry(*registry, domains->input(), counter);
+        REQUIRE(paid);
+        wrapper = *paid;
+        registryBytes = (*paid)->ownerBytes;
+        auto origin = api::detail::receivingSchemaOrigin(*paid);
+        graph.wrapper = origin.wrapperKey;
+        graph.registry = origin.schema.get();
+        auto work = sourceWork();
+        q::protocol::LiveLimits limits{};
+        limits.owners = 1024;
+        limits.eventBytes = SOURCE_FRAME;
+        limits.residentBytes = SOURCE_CAPACITY;
+        auto owner = pd::LocalEventOwner::createForSource(
+            origin, domains->inputBudget(), domains->inputBudget().usedBytes(), SOURCE_FRAME, limits, work);
+        REQUIRE(owner);
+        std::array<q::core::FieldValueView, 8> fields{};
+        const auto &declarations = origin.schema->records().front().fields;
+        REQUIRE(declarations.size() == fields.size());
+
+        for (std::size_t i = 0; i != fields.size(); ++i)
+            fields[i].type = {static_cast<q::core::SerialFieldType>(declarations[i].serialTypeId)};
+
+        auto event = owner->quoteForSource(0, origin.schema->recordContext(0), u"MOCK", fields, {}, work);
+        REQUIRE(event);
+        held = std::move(*event);
+    }
+    CHECK_FALSE(wrapper.expired());
+    CHECK(domains->inputBudget().usedBytes() >= counter + registryBytes);
+    CHECK(held->records()[0].symbol == u"MOCK");
+    pd::SharedRecordAccess::visitRetainedBacking(*held, &graph, [](void *opaque, const pd::RetainedBacking &edge) {
+        auto &observed = *static_cast<Graph *>(opaque);
+        observed.wrapperSeen = observed.wrapperSeen || edge.identity == observed.wrapper;
+        observed.registrySeen = observed.registrySeen || edge.identity == observed.registry;
+    });
+    CHECK(graph.wrapperSeen);
+    CHECK(graph.registrySeen);
+    held.reset();
+    CHECK(wrapper.expired());
+    // The test's weak observer itself retains the shared control allocation until it is reset.
+    wrapper.reset();
+    CHECK(domains->inputBudget().usedBytes() == counter);
+}
+
+TEST_CASE("explicit receiving bytes deliver public OnDemand Quotes only after complete HTTP coverage") {
+    const auto bytes = binaryResponse(fixture::RESPONSE_750MS);
+    constexpr std::size_t HEADER_PREFIX = 22;
+    const auto incompleteBody = bytes.size() - 1;
+    auto config = peerConfig({});
+    auto &wire = config.sessions.front();
+    wire.replyBytes.assign(bytes.begin(), bytes.begin() + HEADER_PREFIX);
+    wire.stagedBytes.emplace_back(bytes.begin() + HEADER_PREFIX, bytes.begin() + incompleteBody);
+    wire.stagedBytes.emplace_back(bytes.begin() + incompleteBody, bytes.end());
+    q::test::OwnedTcpPeer peer(std::move(config));
+    REQUIRE(peer.port() != 0);
+    std::vector<q::events::Quote> arrivals;
+    std::atomic<unsigned> callbacks{0};
+    api::ApiRuntime runtime(receiving_byte_endpoint_test::runtimeOptions());
+    auto options = receiving_byte_endpoint_test::byteEndpointOptions(api::DeliveryContract::TICKER);
+    options.dnsTimeout = 1s;
+    options.connectTimeout = 1s;
+    options.readTimeout = 3s;
+    options.writeTimeout = 2s;
+    options.pollInterval = 1ms;
+    const auto endpoint = runtime.createEndpoint(options);
+    const auto subscription = endpoint->getFeed()->createSubscription<q::events::Quote>();
+    subscription->addSymbols("MOCK");
+    subscription->addEventListener([&](std::span<const q::events::Quote> batch) {
+        arrivals.insert(arrivals.end(), batch.begin(), batch.end());
+        callbacks.fetch_add(1);
+    });
+    endpoint->connectOnDemand(peer.port(), u"MOCK", START, 1);
+    REQUIRE(eventually([&] {
+        return peer.snapshot().sessions.front().replyBytesWritten == HEADER_PREFIX;
+    }));
+    CHECK(endpoint->getState() == api::EndpointState::CONNECTING);
+    CHECK(callbacks.load() == 0);
+    CHECK_FALSE(endpoint->getStatistics().connection.sourceEpoch);
+    peer.allowStages(0, 1);
+    REQUIRE(eventually([&] {
+        return peer.snapshot().sessions.front().stagedBytesWritten == incompleteBody - HEADER_PREFIX;
+    }));
+    CHECK(callbacks.load() == 0);
+    CHECK_FALSE(endpoint->getStatistics().connection.sourceEpoch);
+    REQUIRE(endpoint->getOnDemandPlayback());
+    CHECK_FALSE(endpoint->getOnDemandPlayback()->covered);
+    peer.allowStages(0, 2);
+    const auto completed = endpoint->awaitState(api::EndpointState::CLOSED, std::chrono::steady_clock::now() + WAIT);
+    INFO(completed.diagnostic.stage);
+    REQUIRE(completed.status == api::WaitStatus::REACHED);
+    const auto closed = endpoint->closeAndAwaitTermination();
+    CHECK(closed.drained);
+    CHECK(closed.diagnostic.code == api::ErrorCode::NONE);
+    REQUIRE(arrivals.size() == 2);
+    CHECK(arrivals[0].symbol == u"MOCK");
+    CHECK(arrivals[1].symbol == u"MOCK");
+    CHECK(arrivals[0].eventTime == START.time_since_epoch().count());
+    CHECK(arrivals[1].eventTime == START.time_since_epoch().count() + 750);
+    CHECK(arrivals[0].getBidPrice() == 12.25);
+    CHECK(arrivals[0].getAskPrice() == 12.50);
+    CHECK(arrivals[0].getBidSizeAsDouble() == 10);
+    CHECK(arrivals[0].getAskSizeAsDouble() == 20);
+    CHECK(arrivals[0].bidExchangeCode == u'Q');
+    CHECK(arrivals[1].getBidPrice() == 13.25);
+    CHECK(arrivals[1].getAskPrice() == 13.50);
+    CHECK(endpoint->getStatistics().connection.sourceEpoch);
+    REQUIRE(eventually([&] {
+        return peer.snapshot().finished;
+    }));
+    const auto observed = peer.snapshot();
+    CHECK(observed.error == q::test::TcpPeerError::NONE);
+    REQUIRE(observed.sessions.size() == 1);
+    const api::detail::OnDemandRequest request(u"MOCK", START, peer.port());
+    const auto encoded = api::detail::encodeOnDemandRequest(request);
+    REQUIRE(encoded);
+    CHECK(std::ranges::equal(observed.sessions.front().received, std::span(encoded->bytes).first(encoded->size)));
 }

@@ -193,8 +193,9 @@ bool validOnDemandRequest(const OnDemandRequest &request) noexcept {
     const auto time = request.from.time_since_epoch().count();
 
     return request.port != 0 && time >= MILLISECONDS_PER_SECOND && time / MILLISECONDS_PER_SECOND <= MAXIMUM_SECONDS &&
-           !request.symbol.empty() && request.symbol.size() <= ON_DEMAND_MAXIMUM_SYMBOL &&
-           std::ranges::any_of(request.symbol, asciiLetter) && std::ranges::all_of(request.symbol, [](char16_t value) {
+           !request.symbol().empty() && request.symbol().size() <= ON_DEMAND_MAXIMUM_SYMBOL &&
+           std::ranges::any_of(request.symbol(), asciiLetter) &&
+           std::ranges::all_of(request.symbol(), [](char16_t value) {
                return asciiLetter(value) || (value >= u'0' && value <= u'9') || value == u'.';
            });
 }
@@ -224,7 +225,7 @@ std::expected<OnDemandWireRequest, Diagnostic> encodeOnDemandRequest(const OnDem
     std::array<std::byte, ON_DEMAND_MAXIMUM_SYMBOL + 5> keyBytes{};
     Writer key(keyBytes);
 
-    if (!key.text(request.symbol) || !key.character(0) || !key.character('Q'))
+    if (!key.text(request.symbol()) || !key.character(0) || !key.character('Q'))
         return std::unexpected(LIMIT);
 
     std::array<std::byte, ON_DEMAND_MAXIMUM_REQUEST> bodyBytes{};
@@ -399,7 +400,7 @@ std::expected<OnDemandResponse, Diagnostic> decodeOnDemandResponse(std::span<con
     if (version != 0)
         return std::unexpected(UNSUPPORTED_COMPRESSION);
 
-    if (!block.text(symbol) || symbol != request.symbol || !block.character(exchange) || exchange != 0 ||
+    if (!block.text(symbol) || symbol != request.symbol() || !block.character(exchange) || exchange != 0 ||
         !block.character(type) || type != 'Q' || !block.number(start) || start <= 0 || start > MAXIMUM_SECONDS ||
         !block.number(duration) || duration <= 0 || duration > MAXIMUM_SECONDS - start)
         return std::unexpected(INVALID_RESPONSE);

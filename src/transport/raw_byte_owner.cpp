@@ -52,6 +52,36 @@ RawByteOwner::create(const BootstrapLease &bootstrap, TcpOptions options, RawByt
     return createImpl(nullptr, &bootstrap, options, limits, work, std::move(engine));
 }
 
+std::expected<void, TcpDiagnostic> RawByteOwner::preflightForSource(const BootstrapLease &bootstrap,
+                                                                    const SourceRawAdmission &source,
+                                                                    TcpOptions options, RawByteLimits limits,
+                                                                    protocol::LiveWork &work,
+                                                                    core::detail::RecordBlockError *pressure) {
+    if (!source.valid() || !limits.inputBytes || !limits.outputBytes)
+        return std::unexpected(TcpDiagnostic{TcpError::INVALID_CONFIGURATION, "raw-source-profile"});
+
+    if (auto shape = source.check({sizeof(RawByteOwner), limits.inputBytes}, limits.outputBytes, pressure); !shape)
+        return std::unexpected(shape.error());
+
+    constexpr auto MAXIMUM = std::numeric_limits<std::size_t>::max();
+    const auto input = sizeof(RawByteOwner) + limits.inputBytes;
+
+    if (limits.outputBytes > MAXIMUM - input)
+        return std::unexpected(TcpDiagnostic{TcpError::WORK_LIMIT, "raw-preparation-work"});
+
+    const auto priced =
+        RuntimeCore::prepareRaw(bootstrap.state(), input + limits.outputBytes, options, work, true, pressure);
+
+    if (!priced)
+        return std::unexpected(priced.error());
+
+    return source.check({input, priced->nativeBytes, priced->resolverBytes}, limits.outputBytes, pressure);
+}
+
+std::size_t RawByteOwner::fixedInputBytes() const noexcept {
+    return inputBacking_.size() + (core_ ? core_->adapterBacking.size() : 0);
+}
+
 std::expected<std::unique_ptr<RawByteOwner>, TcpDiagnostic>
 RawByteOwner::createForSource(const BootstrapLease &bootstrap, const SourceRawAdmission &source, TcpOptions options,
                               RawByteLimits limits, protocol::LiveWork &work,

@@ -32,7 +32,7 @@ Result run(const q::api::detail::ReceivingProfile &profile, std::span<const std:
     auto writer =
         p::SubscriptionWriter::create(profile.schema, profile.blueprint, budgets.layout, budgets.writer, writerWork);
     REQUIRE(writer);
-    auto copy = profile.schema;
+    auto copy = profile.schema.get();
     auto initialization = budgets.protocolTurn;
     auto session = p::LiveSession::create(std::move(copy), std::move(*writer), budgets.session, initialization);
     REQUIRE(session);
@@ -210,7 +210,9 @@ TEST_CASE("full twenty-output callback packet has exact pre-admission byte credi
         options.maximumCallbackBytes = exact - (below ? 1 : 0);
         options.dnsServers.push_back({{127, 0, 0, 1}});
         q::api::ApiRuntime runtime(options);
-        auto endpoint = runtime.createEndpoint();
+        q::api::EndpointOptions endpointOptions;
+        endpointOptions.receivingResourcePolicy = q::api::ReceivingLegacyCountPolicy{};
+        auto endpoint = runtime.createEndpoint(endpointOptions);
         auto first = endpoint->getFeed()->createSubscription({q::api::EventType::QUOTE, q::api::EventType::ORDER});
         auto second = endpoint->getFeed()->createSubscription<q::events::Order>();
         auto executor = std::make_shared<Executor>();

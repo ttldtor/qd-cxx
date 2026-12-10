@@ -55,11 +55,23 @@ struct SubscriptionMembership::Identity::Funding final : SubscriptionMembership:
     void finishIndexes(std::span<const SubscriptionEntry> entries, std::span<DesiredInputSlot> input,
                        bool firstPublication, SubscriptionWork &work) const;
 
+    /** Admit one desired allocation without misclassifying mandatory transaction overlap as foreign occupancy.
+     * @param bytes New allocation request, not yet charged to INDEX.
+     * @param scratch This preparation's already retained temporary backing.
+     * @param intrinsicSiblingBytes Disjoint sibling backing already retained on the same INDEX until commit
+     * or abandonment. These bytes classify the intrinsic floor and must not be reserved a second time.
+     * @return Owning reservation or precise intrinsic/temporary byte refusal, preserving all prior backing.
+     */
     std::expected<detail::RecordByteReservation, detail::RecordBlockError>
-    reserve(std::size_t bytes, std::size_t scratch = 0) const noexcept {
+    reserve(std::size_t bytes, std::size_t scratch = 0, std::size_t intrinsicSiblingBytes = 0) const noexcept {
         const auto available = index->capacity - baseBytes - published.size();
 
-        if (scratch > available || bytes > available - scratch)
+        if (intrinsicSiblingBytes > available)
+            return std::unexpected(detail::RecordBlockError::CAPACITY_EXCEEDED);
+
+        const auto remaining = available - intrinsicSiblingBytes;
+
+        if (scratch > remaining || bytes > remaining - scratch)
             return std::unexpected(detail::RecordBlockError::CAPACITY_EXCEEDED);
 
         auto loan = detail::RecordByteReservation::adopt(index, 0);
@@ -602,7 +614,7 @@ SubscriptionState::createImpl(const LocalSchema &schema, SubscriptionFamily fami
 std::expected<SubscriptionState::Candidate, SubscriptionError>
 SubscriptionState::prepare(Command command, std::span<const SubscriptionRequest> requests,
                            std::span<const SubscriptionKey> keys, SubscriptionWork &work,
-                           detail::RecordBlockError *pressure) {
+                           detail::RecordBlockError *pressure, std::size_t intrinsicSiblingBytes) {
     try {
         charge(work.commands, 1);
 
@@ -735,7 +747,7 @@ SubscriptionState::prepare(Command command, std::span<const SubscriptionRequest>
         if (funding) {
             if (validated > 1) {
                 auto bytes = detail::recordArrayBytes<DesiredInputSlot>(validated);
-                auto admitted = funding->reserve(bytes);
+                auto admitted = funding->reserve(bytes, 0, intrinsicSiblingBytes);
 
                 if (!admitted) {
                     if (pressure)
@@ -906,7 +918,7 @@ SubscriptionState::prepare(Command command, std::span<const SubscriptionRequest>
             const auto active = detail::recordArrayBytes<std::uint64_t>(lookupActivations);
             const auto bytes =
                 detail::recordByteSum(detail::recordByteSum(entries, symbols), detail::recordByteSum(order, active));
-            auto admitted = funding->reserve(bytes, scratch.size());
+            auto admitted = funding->reserve(bytes, scratch.size(), intrinsicSiblingBytes);
 
             if (!admitted) {
                 if (pressure)

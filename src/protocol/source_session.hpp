@@ -31,6 +31,8 @@ struct SourceSession {
     [[nodiscard]] std::expected<LiveSession, LiveError> create(LiveLimits limits, LiveWork &work);
     [[nodiscard]] static SourceOutputQuota *outputQuota(LiveSession &session) noexcept;
     [[nodiscard]] static bool retryInput(const LiveSession &session) noexcept;
+    /** @return This epoch's absolute mandatory INPUT floor, excluding other owners and the current frame body. */
+    [[nodiscard]] static std::size_t fixedInputBytes(const LiveSession &session) noexcept;
 };
 
 } // namespace org::ttldtor::qdcxx::protocol::detail

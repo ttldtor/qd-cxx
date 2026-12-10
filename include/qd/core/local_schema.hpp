@@ -158,6 +158,7 @@ class LocalSchema {
     /** Copy a fully validated input.
      * @param records Borrowed validated records, copied into this object.
      * @param profile Validated exact-type policy retained with the schema.
+     * @param prepaid Optional identity-allocation credit transferred to its allocator; null uses ordinary allocation.
      */
     explicit LocalSchema(std::span<const LocalRecord> records, LocalProfile profile,
                          detail::RecordByteReservation *prepaid = nullptr);

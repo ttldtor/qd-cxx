@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: BSL-1.0
 // Internal CTest runner: real TICKER/HISTORY recovery, detached batches and exact reset ACKs.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "../../src/client/funded_endpoint_options.hpp"
+#include "../../src/transport/tcp_recovery_factory.hpp"
 #include "recovery_history_status_support.hpp"
 #include "recovery_test_peer.hpp"
 #include "recovery_test_support.hpp"
 
 #include "qd/events/quote.hpp"
+#include "qd/protocol/incoming_subscription.hpp"
 
 #include <algorithm>
 #include <exception>
@@ -24,6 +27,7 @@ using namespace std::chrono_literals;
 constexpr auto RETRY_DELAY = 2s;
 constexpr auto COMMAND_DEADLINE = 1500ms;
 constexpr auto OBSERVATION_DEADLINE = 6s;
+constexpr std::size_t MAXIMUM_FRAME_PREFIX_BYTES = 9;
 static_assert(COMMAND_DEADLINE < RETRY_DELAY);
 
 /** Retain only detached application data, never callback borrows or live protocol owners. */
@@ -76,11 +80,21 @@ std::vector<p::OutgoingRecord> quoteBlueprint(const c::LocalSchema &local) {
 /** Construct one actual compatible source with finite collector, desired-map and delivery budgets.
  * @param local Exact schema provenance.
  * @param family Selected immutable source family.
+ * @param largeCommands Optional command and map entry capacity for the bulk replay fixture.
+ * @param symbolUnits Maximum exact symbol length in UTF-16 units.
  * @return Pristine source owner; no test event has been admitted directly.
  */
-m::MuxQueue sourceQueue(const c::LocalSchema &local, c::SubscriptionFamily family) {
-    const m::MuxLimits interests{16, 4, 32, 32, 128, 4096, 64, 4 * 1024 * 1024};
-    const c::SubscriptionLimits desired{16, 32, 128, 4096, 64, 8192, 64};
+m::MuxQueue sourceQueue(const c::LocalSchema &local, c::SubscriptionFamily family, std::size_t largeCommands = 0,
+                        std::size_t symbolUnits = 128) {
+    m::MuxLimits interests{16, 4, 32, 32, symbolUnits, 4096, 64, 4 * 1024 * 1024};
+    c::SubscriptionLimits desired{16, 32, symbolUnits, 4096, 64, 8192, 64};
+
+    if (largeCommands) {
+        interests.entries = interests.aggregateEntries = interests.commandEntries = largeCommands;
+        desired.entries = desired.commandEntries = largeCommands;
+        desired.peakEntries = largeCommands * 2;
+    }
+
     const m::QueueLimits delivery{
         4, 128, 16, 4, 16, 256, 4 * 1024 * 1024, 64, 1024 * 1024, 32, 64, 8, 16 * 1024 * 1024};
     auto work = r::queueWork();
@@ -111,10 +125,12 @@ m::MuxQueue sourceQueue(const c::LocalSchema &local, c::SubscriptionFamily famil
  * @param recorder Application-owned callback.
  * @return Handle independent of the moved queue facade.
  */
-m::MuxHandle open(m::MuxQueue &queue, const std::shared_ptr<Recorder> &recorder) {
+m::MuxHandle open(m::MuxQueue &queue, const std::shared_ptr<Recorder> &recorder, bool compact = false,
+                  std::size_t commandEntries = 64) {
     auto work = r::queueWork();
     auto handle =
-        queue.open({32, 512 * 1024, 8, 128 * 1024, 4, 128, 128, 1024, 4096, 8192, 4, 8, 64, 4096}, recorder, work);
+        queue.open({32, 512 * 1024, 8, 128 * 1024, 4, 128, 128, 1024, 4096, 8192, 4, 8, commandEntries, 4096, compact},
+                   recorder, work);
     REQUIRE(handle);
 
     return std::move(*handle);
@@ -172,6 +188,7 @@ void until(t::TcpRecovery &owner, const root::test::OwnedTcpPeer &peer, Predicat
          " transportError=", static_cast<int>(status.first.transport.error),
          " protocolError=", static_cast<int>(status.first.transport.protocolError),
          " peerError=", static_cast<int>(snapshot.error), " nativeCode=", snapshot.nativeCode,
+         " written subscriptions=", owner.statistics().writtenSubscriptionRecords.value,
          " first captured bytes=", snapshot.sessions.empty() ? 0 : snapshot.sessions[0].received.size(),
          " first matched=", !snapshot.sessions.empty() && snapshot.sessions[0].matched,
          " second accepted=", snapshot.sessions.size() > 1 && snapshot.sessions[1].accepted,
@@ -362,6 +379,66 @@ std::vector<std::byte> addFrame(const WireFamily &family, std::u16string_view ke
         r::number(payload, *bound);
 
     return r::frame(family.data + 1, payload);
+}
+
+/** Compare exact replay tuples independently of subscription frame grouping or symbol compression.
+ * @param received Synchronized owning peer capture, possibly ending within an incomplete frame.
+ * @param prefix Independently encoded protocol and record declarations.
+ * @param local Immutable schema used to validate outgoing record identity.
+ * @param requests Complete expected STREAM_ADD tuples in wire order.
+ * @param maximumBodyBytes Explicit type-plus-payload bound for every subscription frame.
+ * @return True only for the complete exact prefix and all tuples, with no trailing or partial bytes.
+ */
+bool matchesStreamReplay(std::span<const std::byte> received, std::span<const std::byte> prefix,
+                         const c::LocalSchema &local, std::span<const c::SubscriptionRequest> requests,
+                         std::size_t maximumBodyBytes) {
+    if (received.size() < prefix.size() || !std::ranges::equal(received.first(prefix.size()), prefix)) {
+        return false;
+    }
+
+    received = received.subspan(prefix.size());
+    p::FrameReader reader({maximumBodyBytes, maximumBodyBytes + MAXIMUM_FRAME_PREFIX_BYTES});
+    constexpr std::array<p::IncomingSubscriptionRecord, 1> MAPPING{{{71, 0}}};
+    std::size_t largest = 0, units = 0, matched = 0;
+
+    for (const auto &request : requests) {
+        largest = std::max(largest, request.key.symbol.size());
+        units += request.key.symbol.size();
+    }
+
+    while (!received.empty()) {
+        const auto next = reader.feed(received);
+
+        if (next.status != p::FrameStatus::FRAME_READY || next.accepted == 0 || !next.frame) {
+            return false;
+        }
+
+        const p::IncomingSubscriptionLimits limits{
+            maximumBodyBytes, local.records().size(), MAPPING.size(), requests.size(), largest, units};
+        p::IncomingSubscriptionWork work{1, maximumBodyBytes, 1000000, 1000000};
+        const auto decoded = p::decodeIncomingSubscription(*next.frame, local, MAPPING, limits, work);
+
+        if (!decoded || decoded->message != p::SubscriptionMessage::STREAM_ADD || decoded->entries.empty()) {
+            return false;
+        }
+
+        for (const auto &entry : decoded->entries) {
+            if (matched == requests.size()) {
+                return false;
+            }
+
+            const auto &expected = requests[matched++];
+
+            if (entry.senderId != 71 || !entry.context.matches(expected.key.context) ||
+                entry.symbol != expected.key.symbol || entry.historyBound != expected.historyBound) {
+                return false;
+            }
+        }
+
+        received = received.subspan(next.accepted);
+    }
+
+    return matched == requests.size() && reader.finish() == p::FrameStatus::FINISHED;
 }
 
 /** Verify complete peer bytes while allowing the scheduler to choose the first lane.
@@ -655,6 +732,43 @@ TEST_CASE("HISTORY recovery exposes interruption and replays current signed raw 
     CHECK(record(*recorder, 1, u"A", 7).typedValues[2].raw == 202);
 }
 
+namespace {
+std::expected<t::TcpRecovery, t::RecoveryDiagnostic>
+fundedRecovery(t::RuntimeBootstrap &bootstrap, const c::detail::SourceByteDomains &domains,
+               const std::shared_ptr<const c::LocalSchema> &origin, root::client::EndpointSettings input,
+               t::RecoveryQueues &&queues, t::RecoveryOptions options, t::RecoveryPreparationWork preparation,
+               std::size_t outputFrameBytes = 64U * 1024) {
+    // The loopback fixture supplies its own immutable schema and short host. The endpoint snapshot,
+    // persistent outgoing layout and both epochs allocate from the production source domains.
+    const auto rootBytes = domains.outputBudget().usedBytes();
+    auto settingsBacking = c::detail::RecordByteReservation::adopt(domains.input(), 0);
+    auto created = root::client::detail::FundedEndpointOptions::create(origin, std::move(input),
+                                                                       std::move(settingsBacking), domains.input());
+    REQUIRE(created);
+    auto layouts =
+        p::detail::SourceWriterLayouts::copy(r::blueprint(), domains.output(), rootBytes, preparation.writer);
+    REQUIRE(layouts);
+    auto blueprint = std::allocate_shared<p::detail::SourceWriterLayouts>(
+        c::detail::RecordBlockAllocator<p::detail::SourceWriterLayouts>{domains.output()}, std::move(*layouts));
+    auto lease = t::detail::BootstrapLease::acquire(bootstrap);
+    REQUIRE(lease);
+    t::detail::SourceRecoveryProfile profile{domains,
+                                             {origin},
+                                             std::move(*created),
+                                             std::move(blueprint),
+                                             domains.inputBudget().usedBytes(),
+                                             domains.outputBudget().usedBytes() - rootBytes,
+                                             64U * 1024,
+                                             outputFrameBytes};
+    // Byte mode admits actual wire operations even with zero legacy replay/copy ceilings.
+    options.limits = {};
+    preparation = t::detail::sourceRecoveryWork(profile, preparation.queues).preparation;
+
+    return t::detail::TcpRecoveryFactory::createForSource(*lease, std::move(profile), std::move(queues), options,
+                                                          preparation);
+}
+} // namespace
+
 TEST_CASE("TCP recovery replays three delivery families over one socket per attempt") {
     constexpr std::int64_t FIRST_BOUND = -0x200000007LL;
     constexpr std::int64_t CURRENT_BOUND = -0x100000007LL;
@@ -693,17 +807,25 @@ TEST_CASE("TCP recovery replays three delivery families over one socket per atte
 
     root::test::OwnedTcpPeer peer(std::move(script));
     REQUIRE(peer.port() != 0);
-    auto local = r::schema();
+    auto origin = std::make_shared<c::LocalSchema>(r::schema());
+    const auto &local = *origin;
     t::RecoveryQueues queues;
     const std::array lanes{&queues.ticker, &queues.stream, &queues.history};
     std::array<std::shared_ptr<Recorder>, 3> recorders;
     std::array<m::MuxHandle, 3> handles;
     std::array<m::MuxCommandTicket, 3> desired;
 
+    bool funded = false;
+    SUBCASE("fixed configuration") {
+    }
+    SUBCASE("one byte source across both connections") {
+        funded = true;
+    }
+
     for (std::size_t lane = 0; lane != families.size(); ++lane) {
         auto &queue = lanes[lane]->emplace(sourceQueue(local, families[lane]));
         recorders[lane] = std::make_shared<Recorder>();
-        handles[lane] = open(queue, recorders[lane]);
+        handles[lane] = open(queue, recorders[lane], funded && families[lane] == c::SubscriptionFamily::STREAM);
         desired[lane] =
             replace(handles[lane], local, {keys[lane]}, lane == 2 ? std::optional{FIRST_BOUND} : std::nullopt);
     }
@@ -716,7 +838,15 @@ TEST_CASE("TCP recovery replays three delivery families over one socket per atte
     auto preparation = r::preparation();
     auto options = r::options();
     options.requireAllContracts = true;
-    auto owner = t::TcpRecovery::create(*bootstrap, endpoint, r::blueprint(), std::move(queues), options, preparation);
+    auto domains = c::detail::SourceByteDomains::create(64U * 1024 * 1024, 16U * 1024 * 1024);
+    REQUIRE(domains);
+    auto owner = [&]() -> std::expected<t::TcpRecovery, t::RecoveryDiagnostic> {
+        if (!funded)
+            return t::TcpRecovery::create(*bootstrap, endpoint, r::blueprint(), std::move(queues), options,
+                                          preparation);
+
+        return fundedRecovery(*bootstrap, *domains, origin, std::move(input), std::move(queues), options, preparation);
+    }();
     REQUIRE(owner);
     REQUIRE(owner->start());
 
@@ -810,6 +940,211 @@ TEST_CASE("TCP recovery replays three delivery families over one socket per atte
     CHECK(owner->statistics().closedConnections.value == senders.size());
     peer.stop();
     CHECK(record(*recorders[0], 0, keys[0], senders[0]).typedValues[2].raw == 100);
+
+    if (funded) {
+        // STREAM retains the original wire frame. TICKER owns a separately materialized latest value.
+        std::optional<m::OwnedMuxBatch> held(recorders[1]->batches[0]);
+
+        for (auto &recorder : recorders)
+            recorder->batches.clear();
+
+        for (auto &handle : handles)
+            handle = {};
+
+        owner = std::unexpected(t::RecoveryDiagnostic{});
+        const auto detached = domains->inputBudget().usedBytes();
+        CHECK(detached > domains->outputBudget().usedBytes());
+        CHECK(held->records()[0].typedValues[2].raw == 101);
+        held.reset();
+        CHECK(domains->inputBudget().usedBytes() < detached);
+        CHECK(domains->inputBudget().usedBytes() ==
+              *c::detail::qualifiedRecordControlBytes<c::detail::RecordByteState>());
+    }
+}
+
+TEST_CASE("funded STREAM replay writes every one of 180 keys in order with one actual TCP epoch") {
+    constexpr std::size_t count = 180;
+    constexpr auto replayDeadline = 45s;
+    std::vector<std::u16string> names;
+    std::size_t maximumSymbolUnits = 0;
+    auto prefix = clientProtocol(std::span(WIRE_FAMILIES).subspan(1, 1));
+    r::append(prefix, r::description(71));
+
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto digits = std::to_string(i);
+        names.emplace_back(u"BOOK-");
+        names.back().append(digits.begin(), digits.end());
+        maximumSymbolUnits = std::max(maximumSymbolUnits, names.back().size());
+    }
+
+    root::test::TcpPeerConfig script;
+    script.lifetime = 60s;
+    auto &session = script.sessions.emplace_back();
+    session.initialBytes = r::ready();
+    session.expectedClientBytes = prefix;
+    session.waitForClientClose = true;
+    root::test::OwnedTcpPeer peer(std::move(script));
+    REQUIRE(peer.port() != 0);
+    auto bootstrap = t::RuntimeBootstrap::create();
+    REQUIRE(bootstrap);
+    auto local = std::make_shared<c::LocalSchema>(r::schema());
+    auto domains = c::detail::SourceByteDomains::create(64U * 1024 * 1024, 16U * 1024 * 1024);
+    REQUIRE(domains);
+    t::RecoveryQueues queues;
+    auto &stream = queues.stream.emplace(sourceQueue(*local, c::SubscriptionFamily::STREAM, count, maximumSymbolUnits));
+    auto recorder = std::make_shared<Recorder>();
+    auto handle = open(stream, recorder, true, count);
+    std::vector<c::SubscriptionRequest> requests;
+
+    for (const auto &name : names)
+        requests.push_back({{local->recordContext(0), name}, {}});
+
+    m::QueueSubmitWork submit{64, 1000000, 1000000, 1000000};
+    auto command = handle.replace(requests, submit);
+    REQUIRE(command);
+    auto input = r::settings(peer.port(), 1);
+    input.timeouts.read = input.timeouts.write = replayDeadline;
+    auto owner = fundedRecovery(*bootstrap, *domains, local, std::move(input), std::move(queues), r::options(),
+                                r::preparation());
+    REQUIRE(owner);
+    REQUIRE(owner->start());
+    until(
+        *owner, peer,
+        [&] {
+            if (auto result = command->result(); result && result->status != m::CommandStatus::APPLIED) {
+                INFO("command error=", result->error ? static_cast<int>(*result->error) : -1);
+                REQUIRE(result->status == m::CommandStatus::APPLIED);
+            }
+
+            return owner->status().phase == t::RecoveryPhase::ACTIVE &&
+                   matchesStreamReplay(peer.snapshot().sessions[0].received, prefix, *local, requests, 64U * 1024);
+        },
+        replayDeadline);
+    REQUIRE(command->result());
+    CHECK(command->result()->status == m::CommandStatus::APPLIED);
+    CHECK(owner->statistics().writtenSubscriptionRecords.value == count);
+    CHECK(owner->statistics().activeConnections == 1);
+    CHECK(owner->statistics().establishedConnections.value == 1);
+    CHECK(owner->statistics().sourceEpoch == 1);
+    CHECK(owner->status().attempts == 1);
+    CHECK(peer.snapshot().sessions[0].matched);
+    CHECK(matchesStreamReplay(peer.snapshot().sessions[0].received, prefix, *local, requests, 64U * 1024));
+    r::stop(*owner);
+    peer.stop();
+}
+
+TEST_CASE("funded TCP replay retries the same second ADD after foreign OUTPUT is released") {
+    constexpr std::size_t OUTPUT_FRAME_BODY_BYTES = 224;
+    const std::array<std::u16string, 2> names{std::u16string(112, u'A'), std::u16string(128, u'B')};
+    auto prefix = clientProtocol(std::span(WIRE_FAMILIES).subspan(1, 1));
+    r::append(prefix, r::description(71));
+
+    // Both singleton ADDs and every control frame fit the actual writer body bound. Their combined
+    // raw-symbol body does not, forcing two byte prefixes before foreign OUTPUT pressure is applied.
+    p::FrameReader fixtureReader({OUTPUT_FRAME_BODY_BYTES, OUTPUT_FRAME_BODY_BYTES + MAXIMUM_FRAME_PREFIX_BYTES});
+    auto controlBytes = std::span<const std::byte>(prefix);
+
+    while (!controlBytes.empty()) {
+        const auto control = fixtureReader.feed(controlBytes);
+        REQUIRE(control.status == p::FrameStatus::FRAME_READY);
+        REQUIRE(control.accepted != 0);
+        controlBytes = controlBytes.subspan(control.accepted);
+    }
+
+    std::size_t combinedBodyBytes = 1; // One shared STREAM_ADD message ID.
+    std::size_t firstBodyBytes = 0;
+
+    for (const auto &name : names) {
+        const auto add = addFrame(WIRE_FAMILIES[1], name);
+        const auto framed = fixtureReader.feed(add);
+        REQUIRE(framed.status == p::FrameStatus::FRAME_READY);
+        REQUIRE(framed.accepted == add.size());
+        REQUIRE(framed.frame);
+        const auto bodyBytes = framed.frame->payload.size() + 1;
+
+        if (firstBodyBytes == 0) {
+            firstBodyBytes = bodyBytes;
+        } else {
+            REQUIRE(bodyBytes > firstBodyBytes);
+        }
+
+        combinedBodyBytes += framed.frame->payload.size();
+    }
+
+    REQUIRE(fixtureReader.finish() == p::FrameStatus::FINISHED);
+    REQUIRE(combinedBodyBytes > OUTPUT_FRAME_BODY_BYTES);
+
+    root::test::TcpPeerConfig script;
+    script.lifetime = 10s;
+    auto &session = script.sessions.emplace_back();
+    session.initialBytes = r::ready();
+    session.expectedClientBytes = prefix;
+    session.waitForClientClose = true;
+    root::test::OwnedTcpPeer peer(std::move(script));
+    REQUIRE(peer.port() != 0);
+    auto bootstrap = t::RuntimeBootstrap::create();
+    REQUIRE(bootstrap);
+    auto local = std::make_shared<c::LocalSchema>(r::schema());
+    auto domains = c::detail::SourceByteDomains::create(64U * 1024 * 1024, 16U * 1024 * 1024);
+    REQUIRE(domains);
+    t::RecoveryQueues queues;
+    auto &stream = queues.stream.emplace(sourceQueue(*local, c::SubscriptionFamily::STREAM));
+    auto recorder = std::make_shared<Recorder>();
+    auto handle = open(stream, recorder, true);
+    const std::array<c::SubscriptionRequest, 2> requests{
+        {{{local->recordContext(0), names[0]}, {}}, {{local->recordContext(0), names[1]}, {}}}};
+    m::QueueSubmitWork submit{64, 1000000, 1000000, 1000000};
+    auto command = handle.replace(requests, submit);
+    REQUIRE(command);
+    auto input = r::settings(peer.port(), 1);
+    input.timeouts.read = input.timeouts.write = 5s;
+    auto owner = fundedRecovery(*bootstrap, *domains, local, std::move(input), std::move(queues), r::options(),
+                                r::preparation(), OUTPUT_FRAME_BODY_BYTES);
+    REQUIRE(owner);
+    REQUIRE(owner->start());
+    until(*owner, peer, [&] {
+        return owner->statistics().writtenSubscriptionRecords.value == 1;
+    });
+    REQUIRE(command->result());
+    REQUIRE(command->result()->status == m::CommandStatus::APPLIED);
+
+    {
+        // Replay banks already own both keys. The longer second frame cannot reuse only the
+        // first frame's credit if its Windows completion is visible before owner-side disposal.
+        const auto available = domains->output()->capacity - domains->outputBudget().usedBytes();
+        REQUIRE(available != 0);
+        c::detail::RecordByteReservation foreign(domains->output(), available);
+        REQUIRE(domains->outputBudget().usedBytes() == domains->output()->capacity);
+        constexpr std::size_t PRESSURE_TURNS = 32;
+
+        for (std::size_t turn = 0; turn != PRESSURE_TURNS; ++turn) {
+            auto work = r::turn();
+            REQUIRE(owner->poll(work));
+            REQUIRE(owner->status().first.error == t::RecoveryError::NONE);
+            REQUIRE(owner->status().attempts == 1);
+            REQUIRE(owner->statistics().writtenSubscriptionRecords.value == 1);
+            std::this_thread::sleep_for(1ms);
+        }
+
+        CHECK(owner->status().phase == t::RecoveryPhase::REPLAYING);
+        REQUIRE(matchesStreamReplay(peer.snapshot().sessions[0].received, prefix, *local, std::span(requests).first(1),
+                                    OUTPUT_FRAME_BODY_BYTES));
+    }
+
+    until(*owner, peer, [&] {
+        return owner->status().phase == t::RecoveryPhase::ACTIVE &&
+               matchesStreamReplay(peer.snapshot().sessions[0].received, prefix, *local, requests,
+                                   OUTPUT_FRAME_BODY_BYTES);
+    });
+    CHECK(owner->status().first.error == t::RecoveryError::NONE);
+    CHECK(owner->status().attempts == 1);
+    CHECK(owner->statistics().sourceEpoch == 1);
+    CHECK(owner->statistics().establishedConnections.value == 1);
+    CHECK(owner->statistics().writtenSubscriptionRecords.value == names.size());
+    CHECK(peer.snapshot().sessions[0].matched);
+    CHECK(matchesStreamReplay(peer.snapshot().sessions[0].received, prefix, *local, requests, OUTPUT_FRAME_BODY_BYTES));
+    r::stop(*owner);
+    peer.stop();
 }
 
 TEST_CASE("mixed recovery gates even TICKER demand until every peer contract is known") {

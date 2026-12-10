@@ -101,7 +101,7 @@ TEST_CASE("receiving configuration distinguishes requested byte policy from an a
         legacy.receivingResourcePolicy.reset();
         CHECK(error([&] {
                   static_cast<void>(api::EndpointConfiguration::create(legacy));
-              }) == api::ErrorCode::INVALID_ARGUMENT);
+              }) == api::ErrorCode::NONE);
     }
 
     for (const auto bytes : {std::size_t{0}, MAXIMUM_PROTOCOL_BODY_BYTES + 1}) {

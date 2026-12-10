@@ -439,10 +439,20 @@ struct MuxState::State {
                paid.banks[0].values.size() + paid.banks[1].values.size();
     }
 
-    ByteResult<ByteLoan> acquireValues(std::size_t bytes, std::size_t scratch, InterestWork &meter) {
+    /** Include already retained sibling backing when classifying this transaction's intrinsic INDEX floor.
+     * @param bytes New allocation request, not yet charged to INDEX.
+     * @param scratch This preparation's already retained temporary backing.
+     * @param meter Remaining initialization and eventual cleanup work credits.
+     * @param intrinsicSiblingBytes Disjoint backing required on the same INDEX through commit or abandonment;
+     * it is already retained, so only the admission classification includes it.
+     * @return Owning reservation or typed permanent/temporary rejection preserving prior backing.
+     */
+    ByteResult<ByteLoan> acquireValues(std::size_t bytes, std::size_t scratch, InterestWork &meter,
+                                       std::size_t intrinsicSiblingBytes) {
         auto intrinsic = ownBacking();
 
-        if (!accumulate(intrinsic, scratch) || !accumulate(intrinsic, bytes)) {
+        if (!accumulate(intrinsic, intrinsicSiblingBytes) || !accumulate(intrinsic, scratch) ||
+            !accumulate(intrinsic, bytes)) {
             funding->pressure = core::detail::RecordBlockError::SIZE_OVERFLOW;
 
             return std::unexpected(MuxError::RESOURCE_LIMIT);
@@ -753,7 +763,8 @@ struct MuxState::State {
     };
 
     /** Validate in input order and retain the first position for each consistent key. */
-    ByteResult<IndexedInputs> indexInputs(const CommandInputs &input, Range oldRange, InterestWork &meter) {
+    ByteResult<IndexedInputs> indexInputs(const CommandInputs &input, Range oldRange, InterestWork &meter,
+                                          std::size_t intrinsicSiblingBytes) {
         using core::detail::prepaidRecordArray;
         using core::detail::recordArrayBytes;
         using core::detail::recordByteSum;
@@ -785,7 +796,7 @@ struct MuxState::State {
 
         const auto positionsBytes = recordArrayBytes<std::size_t>(validCount);
         const auto inputBytes = recordArrayBytes<InterestInput>(validCount);
-        auto inputCredit = acquireValues(recordByteSum(positionsBytes, inputBytes), 0, meter);
+        auto inputCredit = acquireValues(recordByteSum(positionsBytes, inputBytes), 0, meter, intrinsicSiblingBytes);
 
         if (!inputCredit)
             return std::unexpected(inputCredit.error());
@@ -845,7 +856,8 @@ struct MuxState::State {
 
     /** Preserve the published encounter order while grouping physical keys by a separately sorted index. */
     ByteResult<PlannedRows> planRows(Command command, const MuxClient &client, const CommandInputs &input,
-                                     const IndexedInputs &indexed, std::size_t size, InterestWork &meter) {
+                                     const IndexedInputs &indexed, std::size_t size, InterestWork &meter,
+                                     std::size_t intrinsicSiblingBytes) {
         using core::detail::prepaidRecordArray;
         using core::detail::recordArrayBytes;
         using core::detail::recordByteSum;
@@ -857,7 +869,8 @@ struct MuxState::State {
         const auto &old = banks[published];
         const auto rowBytes = recordArrayBytes<InterestPlanRow>(size);
         const auto sortBytes = recordArrayBytes<std::size_t>(size);
-        auto planCredit = acquireValues(recordByteSum(rowBytes, sortBytes), indexed.credit.size(), meter);
+        auto planCredit =
+            acquireValues(recordByteSum(rowBytes, sortBytes), indexed.credit.size(), meter, intrinsicSiblingBytes);
 
         if (!planCredit)
             return std::unexpected(planCredit.error());
@@ -940,7 +953,7 @@ struct MuxState::State {
 
     /** Admit the complete packed bank before allocating or constructing the first entry. */
     ByteResult<void> materializeRows(PlannedRows &plan, std::size_t inputBytes, std::uint64_t &nextActivation,
-                                     InterestWork &meter) {
+                                     InterestWork &meter, std::size_t intrinsicSiblingBytes) {
         using core::detail::prepaidRecordArray;
         using core::detail::recordArrayBytes;
         using core::detail::recordByteSum;
@@ -959,7 +972,8 @@ struct MuxState::State {
         const auto activationBytes = recordArrayBytes<const MuxMembership *>(activations);
         const auto bankBytes = recordByteSum(recordByteSum(entryBytes, aggregateBytes),
                                              recordByteSum(recordByteSum(textBytes, activationBytes), sortBytes));
-        auto values = acquireValues(bankBytes, recordByteSum(inputBytes, plan.credit.size()), meter);
+        auto values =
+            acquireValues(bankBytes, recordByteSum(inputBytes, plan.credit.size()), meter, intrinsicSiblingBytes);
 
         if (!values)
             return std::unexpected(values.error());
@@ -1028,13 +1042,14 @@ struct MuxState::State {
 
     ByteResult<PreparedChange> prepareFunded(Command command, const MuxClient &client,
                                              std::span<const core::SubscriptionRequest> requests,
-                                             std::span<const core::SubscriptionKey> keys, MuxWork &work) {
+                                             std::span<const core::SubscriptionKey> keys, MuxWork &work,
+                                             std::size_t intrinsicSiblingBytes) {
         InterestWork meter{work};
         funding->pressure.reset();
         const auto &old = banks[published];
         const auto oldRange = old.ranges[client.slot_];
         const CommandInputs input{requests, keys, command == Command::REMOVE};
-        auto indexed = indexInputs(input, oldRange, meter);
+        auto indexed = indexInputs(input, oldRange, meter, intrinsicSiblingBytes);
 
         if (!indexed)
             return std::unexpected(indexed.error());
@@ -1074,12 +1089,13 @@ struct MuxState::State {
             return std::unexpected(MuxError::IDENTITY_EXHAUSTED);
 
         const auto size = core::detail::recordByteSum(old.entryCount - oldRange.count, selected);
-        auto plan = planRows(command, client, input, *indexed, size, meter);
+        auto plan = planRows(command, client, input, *indexed, size, meter, intrinsicSiblingBytes);
 
         if (!plan)
             return std::unexpected(plan.error());
 
-        if (auto stored = materializeRows(*plan, indexed->credit.size(), nextActivation, meter); !stored)
+        if (auto stored = materializeRows(*plan, indexed->credit.size(), nextActivation, meter, intrinsicSiblingBytes);
+            !stored)
             return std::unexpected(stored.error());
 
         return token();
@@ -1337,33 +1353,34 @@ std::expected<MuxClient, MuxError> detail::MuxStateAccess::createClientWith(MuxS
 std::expected<detail::MuxStateAccess::PreparedReplace, MuxError>
 detail::MuxStateAccess::prepareReplace(MuxState &owner, const MuxClient &client,
                                        std::span<const core::SubscriptionRequest> requests, MuxWork &work,
-                                       core::detail::RecordBlockError *pressure) {
-    return prepareCommand(owner, MuxState::Command::REPLACE, client, requests, {}, work, pressure);
+                                       core::detail::RecordBlockError *pressure, std::size_t intrinsicSiblingBytes) {
+    return prepareCommand(owner, MuxState::Command::REPLACE, client, requests, {}, work, pressure,
+                          intrinsicSiblingBytes);
 }
 
 std::expected<detail::MuxStateAccess::PreparedReplace, MuxError>
 detail::MuxStateAccess::prepareAdd(MuxState &owner, const MuxClient &client,
                                    std::span<const core::SubscriptionRequest> requests, MuxWork &work,
-                                   core::detail::RecordBlockError *pressure) {
-    return prepareCommand(owner, MuxState::Command::ADD, client, requests, {}, work, pressure);
+                                   core::detail::RecordBlockError *pressure, std::size_t intrinsicSiblingBytes) {
+    return prepareCommand(owner, MuxState::Command::ADD, client, requests, {}, work, pressure, intrinsicSiblingBytes);
 }
 
 std::expected<detail::MuxStateAccess::PreparedReplace, MuxError>
 detail::MuxStateAccess::prepareRemove(MuxState &owner, const MuxClient &client,
                                       std::span<const core::SubscriptionKey> keys, MuxWork &work,
-                                      core::detail::RecordBlockError *pressure) {
-    return prepareCommand(owner, MuxState::Command::REMOVE, client, {}, keys, work, pressure);
+                                      core::detail::RecordBlockError *pressure, std::size_t intrinsicSiblingBytes) {
+    return prepareCommand(owner, MuxState::Command::REMOVE, client, {}, keys, work, pressure, intrinsicSiblingBytes);
 }
 
 std::expected<detail::MuxStateAccess::PreparedReplace, MuxError>
 detail::MuxStateAccess::prepareCommand(MuxState &owner, MuxState::Command command, const MuxClient &client,
                                        std::span<const core::SubscriptionRequest> requests,
                                        std::span<const core::SubscriptionKey> keys, MuxWork &work,
-                                       core::detail::RecordBlockError *pressure) {
+                                       core::detail::RecordBlockError *pressure, std::size_t intrinsicSiblingBytes) {
     if (owner.state_ && owner.state_->funding)
         owner.state_->funding->pressure.reset();
 
-    auto result = owner.prepare(command, client, requests, keys, work);
+    auto result = owner.prepare(command, client, requests, keys, work, intrinsicSiblingBytes);
 
     if (!result && pressure && owner.state_ && owner.state_->funding && owner.state_->funding->pressure)
         *pressure = *owner.state_->funding->pressure;
@@ -1515,7 +1532,7 @@ std::expected<MuxClient, MuxError> MuxState::createClient(MuxWork &work) {
 std::expected<MuxState::PreparedChange, MuxError> MuxState::prepare(Command command, const MuxClient &client,
                                                                     std::span<const core::SubscriptionRequest> requests,
                                                                     std::span<const core::SubscriptionKey> keys,
-                                                                    MuxWork &work) {
+                                                                    MuxWork &work, std::size_t intrinsicSiblingBytes) {
     if (!charge(work.operations, 1)) {
         return std::unexpected(MuxError::WORK_LIMIT);
     }
@@ -1532,7 +1549,7 @@ std::expected<MuxState::PreparedChange, MuxError> MuxState::prepare(Command comm
 
     if (state.funding) {
         try {
-            return state.prepareFunded(command, client, requests, keys, work);
+            return state.prepareFunded(command, client, requests, keys, work, intrinsicSiblingBytes);
         } catch (core::detail::RecordBlockError error) {
             state.funding->pressure = error;
 

@@ -73,10 +73,104 @@ Nested settings are compositions; work credits are consumable inputs; requiremen
 fixed constants are not settings. A capacity bounds retained state; a work quantum bounds an operation
 or turn. Neither silently becomes a lifetime record quota or a bound on process RSS.
 
-Current defaults such as 64 input properties and 4/128 Feed record slots are configurable or
-profile-specific policies. They are not QTP limits. A declared number alone supplies no performance
+Defaults such as 64 input properties and the named legacy profile's 4/128 Feed record slots are
+configurable or profile-specific policies. They are not QTP limits. A declared number alone supplies no performance
 recommendation or proof that another value is supported. Reserved inactive fields, including the
 attachment diagnostic-text budget, must not be presented as effective resource controls.
+
+## Receiving byte policy migration
+
+Omitting `EndpointOptions::receivingResourcePolicy` resolves to a finite `ReceivingByteResourcePolicy`
+for TICKER, STREAM, HISTORY and MIXED. Public byte receiving remains gated until typed callback
+preparation is qualified; while the gate is closed, endpoint construction reports `UNSUPPORTED_PROFILE`.
+This section describes
+the migration's configuration and ownership contract, without claiming public delivery readiness.
+
+Storage values are configurable admission capacities, not requests to allocate every allowance
+immediately or limits on process RSS. KiB means 1024 bytes; MiB means 1024 KiB.
+
+| Scope and public field | Default when policy is omitted |
+| --- | --- |
+| Runtime detached retention, `RuntimeOptions::maximumRetainedBytes` | 32 MiB when this independent optional is omitted |
+| Source `inputBytes` | 64 MiB operational backing plus the qualified DNS envelope (currently 80 MiB), totaling 144 MiB; TLS adds its validated `sdkInstanceBytes` allowance and exact qualified C++ source-runtime backing |
+| Complete decoded frame owner, `decodedFrameBytes` | 4 MiB, including owned representation rather than only wire bytes |
+| Each selected lane: `subscriptionIndexBytes`, `collectorResidentBytes`, `collectorPayloadBytes`, `queueResidentBytes` | 32 / 32 / 16 / 32 MiB |
+| Each registration: `consumer.metadataBytes`, `recordBytes`, `batchBytes`, `callbackBytes`, `retainedBytes` | 1 / 8 / 4 / 4 / 4 MiB |
+| Shared desired subscriptions, `desiredSubscriptionBytes` | 8 MiB |
+| Owner-turn work: `work.routeBytes`, `deliveryBytes`, `cleanupBytes` | 64 / 64 / 64 KiB |
+| Network OUTPUT: `output.frameBytes`, `output.residentBytes` | 64 KiB outgoing frame body / 4 MiB overlapping output backing |
+
+The `work` values are soft scheduling quanta. One eligible indivisible item may exceed its quantum
+while remaining within its hard storage grants. These quanta do not change protocol bounds.
+
+Byte grants and `work` quanta do not preempt atomic preparation of desired subscription state.
+Operation deadlines include elapsed time spent in local preparation. Very large desired-state revisions
+may require an explicit `EndpointOptions::writeTimeout` appropriate for the whole endpoint run,
+including later writes. These settings do not guarantee fair owner scheduling or a wall-clock bound
+on preparation.
+
+Only families selected by `contract` receive lane grants. Collector payload is a sublimit of collector
+resident storage; entries describe separate scopes, not a sum to reserve. Runtime detached retention
+is independent of working INPUT. Per-registration callback and retained grants must also fit the
+runtime's independent callback and retained limits. The TLS shared host allowance `sdkSharedBytes`
+remains outside private INPUT and must satisfy the TLS host contract.
+
+The default is resolved before the route is selected. Numeric routes leave that DNS capacity available
+without allocating resolver backing. Explicit byte policies retain the caller's INPUT and OUTPUT grants,
+including for DNS and TLS.
+
+For a byte-funded TLS source, the whole-run `residentBytes` ceiling must cover INPUT capacity,
+OUTPUT capacity and `sdkSharedBytes`. INPUT already includes per-instance native and C++ source backing.
+The preflight checks this sum before entering the native runtime.
+
+Large subscription sets need space for both the Mux index and the collector index while a replacement
+is prepared. OUTPUT also owns the desired and emitted subscription maps used for replay; its resident
+grant is independent of the outgoing frame limit. Increase these typed byte grants for larger sets.
+
+The default starts without an OUTPUT domain. Before publishing the first network or OnDemand intent,
+it attaches the network OUTPUT allowance shown above. A tape-only source creates no OUTPUT; attaching
+an allowance does not itself open a route or start DNS. An explicit byte policy must supply applicable
+finite grants, including OUTPUT for a network route. Change the typed policy to change capacities;
+zero does not mean unlimited.
+
+Keep legacy receiving fields at their declared defaults in default or explicit byte mode. Changing
+`EndpointOptions::batchRecords`, `pendingRecords`, any field of `EndpointOptions::history`, or
+`RuntimeOptions::maximumSymbolsPerSubscription` conflicts with byte mode and rejects with
+`INVALID_ARGUMENT`. To retain the old receiving counts, callback envelopes and scheduling, select
+compatibility explicitly before endpoint construction:
+
+```cpp
+#include <qd/api/feed.hpp>
+namespace api = org::ttldtor::qdcxx::api;
+
+api::EndpointOptions options;
+options.receivingResourcePolicy = api::ReceivingLegacyCountPolicy{};
+```
+
+This explicit choice preserves the old count semantics. Omission no longer selects that compatibility
+profile, and count overrides are not converted into byte grants.
+
+`EndpointConfiguration::snapshot().requestedReceivingResourcePolicy` preserves the caller's original
+optional, including absence. Default resolution does not rewrite it. After successful source
+activation, `Endpoint::getEffectiveConfiguration().appliedReceivingResourcePolicy` reports the resolved
+policy, including any network OUTPUT already attached. Before activation the applied field is absent;
+applied local policy does not prove that a record reached a callback.
+
+`Diagnostic::receivingResource` distinguishes an intrinsic `OVERSIZED` request, temporary `OCCUPIED`
+storage and technical `WORK_EXHAUSTED` credit. Temporary competing ownership defers eligible work;
+releasing the blocking owner permits the same pending item to resume without skipping a replay cursor.
+When a detached result or old generation retains source backing, that INPUT remains charged until
+the final retaining owner releases it, including after source retirement. See the
+[resource-limit contract](../spec/subscriptions/RESOURCE-LIMITS.md) for admission and lifetime details.
+
+Resource geometry is currently qualified for x64 MSVC 14.42 release with the 202408 STL profile,
+dynamic CRT and iterator debugging disabled, and for x86-64 Linux GCC 13.3/libstdc++ 13 (20240904) with
+the C++11 ABI. Debug iterator modes, another STL revision or another ABI are not implied to work. Built-in registry creation also requires a matching source/build
+fixed-factory certificate; matching a compiler family is insufficient. Unsupported profiles reject
+with `UNSUPPORTED_PROFILE`. A caller registry avoids the built-in factory certificate, not the storage
+geometry checks. See the [public policy types](../include/qd/api/feed.hpp) and
+[requested/applied snapshot fields](../include/qd/api/endpoint_configuration.hpp).
+
 
 ## Accepted evolution; implementation remains separate
 
@@ -98,7 +192,7 @@ The configuration contract for future loaders and component updates is:
   and explicit failure outcomes; snapshot construction alone does not implement that machinery.
 - Admission evolves toward byte budgets accounting for payload ownership and metadata. Scheduling
   quanta, semantic query limits and wire-format bounds stay distinct. Existing 4/128 and symbol-size
-  guards remain until a qualified replacement preserves their guarantees.
+  guards apply to the named legacy profile until their qualified replacement preserves its guarantees.
 - The qualified TLS Certificate/CertificateRequest profile remains bounded at 65,536 bytes. Expanding
   it requires dependency-owner and resource qualification; raising a field is insufficient. Normal
   recovery-tool operation is intended to use the common byte profile, with any retained old count

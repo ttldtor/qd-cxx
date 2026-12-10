@@ -49,6 +49,9 @@ class TlsEngine final : public ByteEngine {
 
     /** Construct only empty stable codec backing; policy/SSL are installed before publication. */
     TlsEngine() = default;
+    /** Install an already prepared policy without changing legacy policy-before-engine ordering. */
+    [[nodiscard]] std::expected<void, TlsDiagnostic> initializePolicy(std::unique_ptr<TlsPolicy> policy,
+                                                                      const client::EndpointTls &settings);
     /** Preserve the first engine cause without allocating or formatting text.
      * @param failure Static/numeric detached cause.
      */
@@ -82,6 +85,11 @@ class TlsEngine final : public ByteEngine {
      */
     [[nodiscard]] static std::expected<std::unique_ptr<TlsEngine>, TlsDiagnostic>
     create(const client::EndpointTls &settings, const TlsResourceLimits &limits);
+    /** Allocate stable empty backing without entering the SDK; initialize before publication. */
+    [[nodiscard]] static std::unique_ptr<TlsEngine> createBacking();
+    /** Install private SDK owners after the source's native and TLS capacity preflight. */
+    [[nodiscard]] std::expected<void, TlsDiagnostic> initialize(const client::EndpointTls &settings,
+                                                                const TlsResourceLimits &limits);
     /** Grant the once-only initial phase permit by value before any handshake SDK entry. */
     void fundInitial() noexcept;
     /** Grant one synchronous engine-entry permit, retaining no caller work pointer.

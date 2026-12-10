@@ -141,7 +141,6 @@ void run(const std::filesystem::path &fixture, bool fieldTime) {
 
     a::RuntimeOptions runtimeOptions;
     runtimeOptions.maximumSubscriptionsPerEndpoint = 2;
-    runtimeOptions.maximumSymbolsPerSubscription = 2;
     runtimeOptions.dnsServers.push_back({{127, 0, 0, 1}});
     a::ApiRuntime runtime(runtimeOptions);
     test::TcpPeerScript script;

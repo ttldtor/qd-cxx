@@ -3,6 +3,7 @@
 // Internal standalone CTest. No arguments. Failure prints the invariant's line and exits nonzero.
 #include "../../src/api/event_registry_defaults.hpp"
 #include "../../src/api/receiving_byte_catalog.hpp"
+#include "../../src/api/receiving_byte_symbol_validation.hpp"
 #include "../../src/api/subscription_desired.hpp"
 #include "../../src/api/subscription_observer.hpp"
 #include "../../src/core/delivery_statistics.hpp"
@@ -18,9 +19,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <latch>
+#include <limits>
 #include <new>
 #include <source_location>
 #include <thread>
+#include <type_traits>
 
 namespace {
 namespace q = org::ttldtor::qdcxx;
@@ -29,6 +32,8 @@ namespace b = q::core::detail;
 namespace f = e::detail::owned_fields;
 namespace api = q::api;
 namespace d = api::detail;
+
+static_assert(!std::is_constructible_v<d::ReceivingPlanView, d::ReceivingEventPlan &&>);
 
 void require(bool ok, std::source_location source = std::source_location::current()) {
     if (!ok) {
@@ -259,6 +264,43 @@ auto catalog(const d::ReceivingRegistryOwner &owner) {
     return d::prepareReceivingByteCatalog(owner, api::DeliveryContract::TICKER, LIMITS);
 }
 
+void checkProducerCandleAlias(const api::EventRegistry &registry) {
+    auto input = std::make_shared<b::RecordByteState>(ROOM);
+    auto accepted = d::retainReceivingRegistry(registry, input);
+    require(accepted.has_value());
+    auto prepared = catalog(*accepted);
+    require(prepared && (*prepared)->candle && (*prepared)->bindings.size() > d::MAXIMUM_RECEIVING_BINDINGS);
+    const auto retained = input->used.load();
+    const auto *routes = &*(*prepared)->candle;
+    std::weak_ptr<const d::ByteReceivingCatalog> weak = *prepared;
+    {
+        d::SubscriptionPort port;
+        require(port.candleRouteView() == nullptr);
+        Observation observed(input.get());
+        tracing = &observed;
+        port.byteCandleRoutes = std::shared_ptr<const e::PreparedCandleRoutes>(*prepared, routes);
+        require(port.candleRouteView() == routes);
+        require(d::receivingByteSymbolRepresentable(**prepared, d::EventSelection::QUOTE, u"LONG-SYMBOL&Q"));
+        require(!d::receivingByteSymbolRepresentable(**prepared, d::EventSelection::QUOTE, u"A&X&Q"));
+        require(!d::receivingByteSymbolRepresentable(**prepared, d::EventSelection::QUOTE, u"A{=m}&Q"));
+        require(d::receivingByteSymbolRepresentable(**prepared, d::EventSelection::QUOTE, u"A&X&Z"));
+        require(d::receivingByteSymbolRepresentable(**prepared, d::EventSelection::PROFILE, u"A&X&Q"));
+        require(d::receivingByteSymbolRepresentable(**prepared, d::EventSelection::CANDLE, u"A&X&Q"));
+        require(d::receivingByteSymbolRepresentable(**prepared, d::EventSelection::ORDER, u"A&X&Q"));
+        tracing = nullptr;
+        require(observed.calls == 0 && input->used == retained);
+        prepared->reset();
+        accepted->reset();
+        require(!weak.expired() && input->used == retained);
+        const auto resolved = port.candleRouteView()->resolve(e::CandleSymbol::valueOf(u"TEST{=2m}"));
+        require(resolved && resolved->recordId == static_cast<std::int32_t>(QUOTES + 3));
+    }
+    require(weak.expired());
+    require(input->used == *b::qualifiedRecordControlBytes<d::ByteReceivingCatalog>());
+    weak.reset();
+    require(input->used == 0);
+}
+
 void check(const api::EventRegistry &source) {
     auto input = std::make_shared<b::RecordByteState>(ROOM);
     auto accepted = d::retainReceivingRegistry(source, input);
@@ -302,6 +344,70 @@ void check(const api::EventRegistry &source) {
     auto selected = d::selectReceivingBytePlan(*result, mask);
     require(selected && selected->count == QUOTES * 2);
     const auto before = input->used.load();
+    {
+        Observation viewStorage(input.get());
+        tracing = &viewStorage;
+        d::ReceivingPlanView sourceView(*selected);
+        const d::ReceivingPlanView view(std::move(sourceView));
+        require(view.bindingCount > d::MAXIMUM_RECEIVING_BINDINGS);
+        require(sourceView.bindingCount == view.bindingCount && sourceView.bindingIndex(0) == view.bindingIndex(0));
+        std::size_t position = 0;
+
+        for (const auto index : view.indices()) {
+            const auto expected = position < QUOTES ? position : position + 1;
+            require(index == expected && view.bindingIndex(position) == index);
+            ++position;
+        }
+
+        require(position == selected->count && !viewStorage.calls && input->used == before);
+        tracing = nullptr;
+    }
+    {
+        d::ReceivingProfile profile(c.source->registry.schema(), d::ReceivingSettings(q::client::EndpointSettings{}));
+        profile.byteCatalog = *result;
+        profile.boundKinds = c.boundKinds;
+        const auto view = d::receivingEventPlan(profile, mask);
+        require(view.bindingCount == QUOTES * 2 && profile.eventPlans.empty());
+        require(profile.bindingView().data() == c.bindings.data());
+
+        for (const auto index : view.indices()) {
+            require(profile.bindingExchange(index) == c.metadata[index].exchange);
+            require(profile.bindingSource(index) == c.metadata[index].source);
+            require(profile.bindingTimeEncoding(index) == c.metadata[index].time);
+        }
+
+        require(profile.candleRouteView() == &*c.candle);
+    }
+    {
+        d::ReceivingProfile legacy(c.source->registry.schema(), d::ReceivingSettings(q::client::EndpointSettings{}));
+        d::ReceivingEventPlan malformed{};
+        malformed.bindingCount = d::MAXIMUM_RECEIVING_BINDINGS + 1;
+        std::array<q::client::PreparedSubscriptionBinding, d::MAXIMUM_RECEIVING_BINDINGS> output{};
+        auto work = selected->openWork;
+        const auto originalWork = work;
+        require(!d::copyReceivingBindings(legacy, malformed, output, work));
+        require(work.visits == originalWork.visits && work.preparationWork == originalWork.preparationWork);
+    }
+    {
+        auto indices = [&] {
+            auto temporary = catalog(*accepted);
+            require(temporary.has_value());
+            auto temporaryPlan = d::selectReceivingBytePlan(*temporary, mask);
+            require(temporaryPlan.has_value());
+
+            return d::ReceivingPlanView(*temporaryPlan).indices();
+        }();
+        require(input->used > before);
+        std::size_t count = 0;
+
+        for (const auto index : indices) {
+            require(index == (count < QUOTES ? count : count + 1));
+            ++count;
+        }
+
+        require(count == selected->count);
+    }
+    require(input->used == before);
     {
         Observation scratch(input.get());
         tracing = &scratch;
@@ -392,6 +498,33 @@ void checkRouting(const api::EventRegistry &source) {
     auto pinned = revision(desired, inputs);
     const auto bankBytes = desired->used.load();
     require(pinned.bytes() == bankBytes);
+    {
+        const auto inputBefore = input->used.load();
+        const auto *bankBefore = pinned.bank.get();
+        Observation prepayment(input.get());
+        tracing = &prepayment;
+        q::mux::QueueSubmitWork shortWork{1, 0, 0, 0};
+        require(!d::prepayReceivingByteDesired(*plan, pinned, shortWork));
+        require(input->used == inputBefore && desired->used == bankBytes && pinned.bank.get() == bankBefore);
+        constexpr auto MAXIMUM = std::numeric_limits<std::size_t>::max();
+        q::mux::QueueSubmitWork ampleWork{MAXIMUM, MAXIMUM, MAXIMUM, MAXIMUM};
+        require(d::prepayReceivingByteDesired(*plan, pinned, ampleWork));
+        tracing = nullptr;
+        require(prepayment.calls == 0 && input->used == inputBefore && desired->used == bankBytes &&
+                pinned.bank.get() == bankBefore && pinned[0].eventSymbol() == inputs[0].eventSymbol());
+        require(ampleWork.visits < MAXIMUM && ampleWork.textUnits < MAXIMUM && ampleWork.bytes < MAXIMUM);
+    }
+    {
+        const auto before = input->used.load();
+        constexpr auto MAXIMUM = std::numeric_limits<std::size_t>::max();
+        q::mux::QueueSubmitWork remaining{1, MAXIMUM, MAXIMUM, MAXIMUM};
+        require(d::prepayReceivingByteDesired(*plan, pinned, remaining));
+        remaining.visits = 0;
+        const auto interrupted = d::prepareReceivingByteDesired(*plan, pinned, 0, false, &remaining);
+        require(!interrupted && interrupted.error().cause == d::ByteCatalogError::WORK_LIMIT);
+        require(input->used == before && desired->used == bankBytes &&
+                pinned[0].eventSymbol() == inputs[0].eventSymbol());
+    }
     Observation observed(input.get());
     tracing = &observed;
     const auto beforeEH = exceptionAllocations;
@@ -841,6 +974,7 @@ int main(int argc, char **argv) {
     checkExternalRetention();
     checkGenericOnly(registry);
     check(registry);
+    checkProducerCandleAlias(registry);
     checkRouting(registry);
     checkSchemaCopy(registry);
     checkCandleStatus();

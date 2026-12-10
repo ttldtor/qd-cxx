@@ -17,6 +17,9 @@
 #include "feed_internal.hpp"
 #include "history_observation.hpp"
 #include "on_demand_source.hpp"
+#include "receiving_byte_defaults.hpp"
+#include "receiving_byte_endpoint.hpp"
+#include "receiving_byte_symbol_validation.hpp"
 #include "receiving_profile.hpp"
 #include "subscription_desired.hpp"
 #include "subscription_observer.hpp"
@@ -125,6 +128,56 @@ std::shared_ptr<detail::CallbackSlotPool> callbackPool(const detail::RuntimeCont
 const ReceivingByteResourcePolicy *receivingBytes(const EndpointOptions &options) noexcept {
     return options.receivingResourcePolicy ? std::get_if<ReceivingByteResourcePolicy>(&*options.receivingResourcePolicy)
                                            : nullptr;
+}
+
+/** Validate the network allowance without creating a worker or publishing OUTPUT. Caller holds the port mutex. */
+std::optional<ReceivingOutputBytes> receivingNetworkOutput(const detail::EndpointPort &port) {
+    if (!port.receivingBytes) {
+        return std::nullopt;
+    }
+
+    const auto &policy = std::get<ReceivingByteResourcePolicy>(*port.options.receivingResourcePolicy);
+    auto output = policy.output;
+
+    if (!output && port.receivingPolicyDefault) {
+        output = detail::defaultReceivingNetworkOutput();
+    }
+
+    if (!output) {
+        reject(ErrorCode::INVALID_ARGUMENT, "receiving-byte-network-output");
+    }
+
+    return output;
+}
+
+/** Attach only after worker creation succeeds, before publishing the first network intent under the port mutex. */
+void prepareReceivingNetwork(detail::EndpointPort &port, ReceivingOutputBytes output) {
+    const auto attached = port.receivingBytes->profile->attachNetworkOutput(output.residentBytes);
+
+    if (!attached) {
+        const auto error = attached.error();
+
+        if (error.cause == detail::ByteCatalogError::ALLOCATION_FAILURE) {
+            reject(ErrorCode::ALLOCATION_FAILURE, "receiving-byte-network-output");
+        }
+
+        if (error.cause == detail::ByteCatalogError::UNSUPPORTED_PROFILE) {
+            reject(ErrorCode::UNSUPPORTED_PROFILE, "receiving-byte-network-output");
+        }
+
+        if (error.cause == detail::ByteCatalogError::INVALID_INPUT) {
+            reject(ErrorCode::INVALID_ARGUMENT, "receiving-byte-network-output");
+        }
+
+        throw Error({ErrorCode::RESOURCE_LIMIT, "receiving-byte-network-output", 0, 0,
+                     ReceivingResourceRefusal{ReceivingResourceDomain::OUTPUT, ReceivingResourceCause::OVERSIZED}});
+    }
+
+    auto &policy = std::get<ReceivingByteResourcePolicy>(*port.options.receivingResourcePolicy);
+
+    if (!policy.output) {
+        policy.output = output;
+    }
 }
 
 void applyCallbackPolicy(detail::RuntimeControl &control, detail::SubscriptionPort &port, bool custom) {
@@ -1211,16 +1264,42 @@ void validateSelector(const detail::SubscriptionPort &port, SubscriptionSymbolKi
     }
 
     if (mutation != SymbolMutation::REMOVE && endpoint) {
-        if (port.candleRoutes) {
+        if (const auto *candleRoutes = port.candleRouteView()) {
             if (source > 0 && endpoint->options.contract != DeliveryContract::MIXED)
                 reject(ErrorCode::UNSUPPORTED_PROFILE, "subscription-candle-source");
 
             if (source <= 0)
-                (void)detail::resolveReceivingCandle(*port.candleRoutes, text);
+                (void)detail::resolveReceivingCandle(*candleRoutes, text);
         }
 
-        detail::validateReceivingSymbol(endpoint->options.eventRegistry ? &*endpoint->options.eventRegistry : nullptr,
-                                        port.eventSelection, text);
+        if (endpoint->receivingBytes) {
+            const auto validate = [&](DeliveryContract family, detail::EventSelection selection) {
+                if (!static_cast<unsigned>(selection))
+                    return;
+
+                const auto catalog = endpoint->receivingBytes->profile->catalog(family);
+
+                if (!catalog)
+                    reject(ErrorCode::UNSUPPORTED_PROFILE, "subscription-unregistered-event");
+
+                if (!detail::receivingByteSymbolRepresentable(*catalog, selection, text))
+                    reject(ErrorCode::INVALID_ARGUMENT, "subscription-symbol-representation");
+            };
+
+            if (endpoint->options.contract == DeliveryContract::MIXED) {
+                const auto split =
+                    detail::splitMixedEventSelection(port.eventSelection, port.timeSeries || port.snapshotDemand);
+                validate(DeliveryContract::TICKER, split.ticker);
+                validate(DeliveryContract::STREAM, split.stream);
+                validate(DeliveryContract::HISTORY, split.history);
+            } else {
+                validate(endpoint->options.contract, port.eventSelection);
+            }
+        } else {
+            detail::validateReceivingSymbol(endpoint->options.eventRegistry ? &*endpoint->options.eventRegistry
+                                                                            : nullptr,
+                                            port.eventSelection, text);
+        }
     }
 }
 
@@ -1299,7 +1378,7 @@ void mutateCandleSymbols(const std::shared_ptr<detail::SubscriptionPort> &port,
             const auto text = input.getSymbol();
             validateSelector(*port, SubscriptionSymbolKind::PLAIN, 0, text.value_or(std::u16string_view{}), mutation);
 
-            if (port->candleRoutes && events::CandleSymbol::valueOf(text).getPeriod() != input.getPeriod())
+            if (port->candleRouteView() && events::CandleSymbol::valueOf(text).getPeriod() != input.getPeriod())
                 reject(ErrorCode::UNSUPPORTED_PROFILE, "subscription-candle-period");
         }
     });
@@ -2046,15 +2125,26 @@ std::shared_ptr<detail::SubscriptionPort> Feed::createSubscriptionPort(std::span
             }
 
             if (candle) {
-                auto options = port_->options;
+                if (port_->receivingBytes) {
+                    const bool history = timeSeries || snapshotDemand;
+                    const auto family = mixed ? (history ? DeliveryContract::HISTORY : DeliveryContract::TICKER)
+                                              : port_->options.contract;
+                    const auto catalog = port_->receivingBytes->profile->catalog(family);
 
-                if (mixed)
-                    options.contract = timeSeries ? DeliveryContract::HISTORY : DeliveryContract::TICKER;
+                    if (catalog && catalog->candle)
+                        subscription->byteCandleRoutes =
+                            std::shared_ptr<const events::PreparedCandleRoutes>(catalog, &*catalog->candle);
+                } else {
+                    auto options = port_->options;
 
-                subscription->candleRoutes =
-                    detail::prepareReceivingCandleRoutes(options, subscription->maximumSymbolUnits);
+                    if (mixed)
+                        options.contract = timeSeries ? DeliveryContract::HISTORY : DeliveryContract::TICKER;
 
-                if (!subscription->candleRoutes)
+                    subscription->candleRoutes =
+                        detail::prepareReceivingCandleRoutes(options, subscription->maximumSymbolUnits);
+                }
+
+                if (!subscription->candleRouteView())
                     reject(ErrorCode::UNSUPPORTED_PROFILE, "subscription-unregistered-event");
             }
 
@@ -2339,7 +2429,12 @@ void Endpoint::connect(std::string_view address) {
                 reject(ErrorCode::RESOURCE_LIMIT, "endpoint-state-notification-count");
             }
 
+            const auto output = receivingNetworkOutput(*port_);
             control->runtime->startWorker();
+
+            if (output) {
+                prepareReceivingNetwork(*port_, *output);
+            }
 
             if (!port_->connectRequested) {
                 port_->address = std::move(parsed.spelling);
@@ -2472,7 +2567,7 @@ void Endpoint::connectOnDemand(std::uint16_t loopbackPort, std::u16string_view s
         if (symbol.size() > std::min(port_->limits.maximumSymbolUnits, detail::ON_DEMAND_MAXIMUM_SYMBOL))
             reject(ErrorCode::INVALID_ARGUMENT, "ondemand-request");
 
-        detail::OnDemandRequest request{std::u16string(symbol), from, loopbackPort};
+        detail::OnDemandRequest request{symbol, from, loopbackPort};
 
         if (!detail::validOnDemandRequest(request))
             reject(ErrorCode::INVALID_ARGUMENT, "ondemand-request");
@@ -2516,7 +2611,13 @@ void Endpoint::connectOnDemand(std::uint16_t loopbackPort, std::u16string_view s
                 port_->stateChangeCount == port_->stateChanges.size())
                 reject(ErrorCode::RESOURCE_LIMIT, "endpoint-control-admission");
 
+            const auto output = receivingNetworkOutput(*port_);
             control->runtime->startWorker();
+
+            if (output) {
+                prepareReceivingNetwork(*port_, *output);
+            }
+
             port_->onDemand.emplace(std::move(request));
             port_->onDemandSpeed = speed;
             port_->onDemandPlayback = OnDemandPlayback{0, from, true, false};
@@ -3508,7 +3609,8 @@ class FundedTypedConsumer final : public TypedConsumer, public client::detail::R
         using core::detail::recordByteSum;
         Prefix prospective, guaranteed;
         Work held{}; // Guaranteed construction and (only for a short response) its Mux rebuild.
-        auto available = projectionWork_;
+        // The catalog prices one physical row group; callback work remains cumulative in turn and held.
+        const auto &rowAllowance = projectionWork_;
         const auto supplied = selection.turnStart();
         const bool fullTurn = supplied.visits >= queueQuantum_.visits &&
                               supplied.textUnits >= queueQuantum_.textUnits && supplied.bytes >= queueQuantum_.bytes;
@@ -3527,20 +3629,18 @@ class FundedTypedConsumer final : public TypedConsumer, public client::detail::R
                 const auto before = recordByteSum(storage, prospective.fields);
                 grow(loan, recordByteSum(storage, prospective.fieldPeak));
                 events::detail::CandlePacketCredit credit{loan, before};
-                const Work start{std::min(available.visits, turn.visits - held.visits),
-                                 std::min(available.textUnits, turn.textUnits - held.textUnits),
-                                 std::min(available.bytes, turn.bytes - held.bytes)};
+                const Work start{std::min(rowAllowance.visits, turn.visits - held.visits),
+                                 std::min(rowAllowance.textUnits, turn.textUnits - held.textUnits),
+                                 std::min(rowAllowance.bytes, turn.bytes - held.bytes)};
                 auto left = start;
                 const auto result = client::detail::priceReceiverRecord(plan, row, left, {child_, fixed_, &credit});
                 const Work cost{start.visits - left.visits, start.textUnits - left.textUnits, start.bytes - left.bytes};
-                const bool fullProjection = start.visits == available.visits &&
-                                            start.textUnits == available.textUnits && start.bytes == available.bytes;
+                const bool fullProjection = start.visits == rowAllowance.visits &&
+                                            start.textUnits == rowAllowance.textUnits &&
+                                            start.bytes == rowAllowance.bytes;
                 turn.visits -= cost.visits;
                 turn.textUnits -= cost.textUnits;
                 turn.bytes -= cost.bytes;
-                available.visits -= cost.visits;
-                available.textUnits -= cost.textUnits;
-                available.bytes -= cost.bytes;
 
                 if (!result) {
                     if (!prospective.rows && fullProjection) {
@@ -3849,6 +3949,60 @@ class FundedTypedConsumer final : public TypedConsumer, public client::detail::R
     }
 };
 
+/** Destroy physical backing before returning its detached credit. Legacy objects use ordinary deletion.
+ * @tparam T SDK worker object whose complete storage is charged to account.
+ */
+template <class T> struct NativeByteDelete {
+    std::shared_ptr<core::detail::RecordByteState> account;
+
+    void operator()(T *value) const noexcept {
+        if (!value)
+            return;
+
+        if (!account) {
+            delete value;
+
+            return;
+        }
+
+        std::destroy_at(value);
+        core::detail::RecordBlockAllocator<T>{account}.deallocate(value, 1);
+    }
+};
+
+/** @tparam T SDK worker object with a detached byte-accounting deleter. */
+template <class T> using NativeByteOwner = std::unique_ptr<T, NativeByteDelete<T>>;
+
+/** Construct after admission and refund a failed allocation or constructor exactly once.
+ * @tparam T Worker object constructed in one allocator request.
+ * @tparam Args Constructor argument types.
+ * @param account Paying detached domain, or null for a legacy uncharged object.
+ * @param prepaid The fixed registration escrow has already transferred this exact allocation's credit.
+ * @param args Forwarded constructor values.
+ * @return Object whose deleter frees physical backing before refunding its account.
+ */
+template <class T, class... Args>
+NativeByteOwner<T> makeNativeByteOwner(std::shared_ptr<core::detail::RecordByteState> account, bool prepaid,
+                                       Args &&...args) {
+    if (!account)
+        return {new T(std::forward<Args>(args)...), NativeByteDelete<T>{}};
+
+    core::detail::RecordBlockAllocator<T> allocator{account, false, prepaid};
+    auto *storage = allocator.allocate(1);
+
+    try {
+        std::construct_at(storage, std::forward<Args>(args)...);
+    } catch (...) {
+        allocator.deallocate(storage, 1);
+        throw;
+    }
+
+    return {storage, NativeByteDelete<T>{std::move(account)}};
+}
+
+struct NativeSubscription;
+using NativeSubscriptionOwner = NativeByteOwner<NativeSubscription>;
+
 /** Actual logical registration; created, mutated and destroyed only on the SDK worker. */
 struct NativeSubscription {
     std::shared_ptr<SubscriptionPort> port; ///< Detached producer state kept alive through callback return.
@@ -3860,8 +4014,13 @@ struct NativeSubscription {
     bool hasSubmitted = false;           ///< Distinguishes initial empty desire from an unsubmitted registration.
     bool stopping = false;               ///< A reserved registration cutoff was already forwarded.
     bool openingMixed = false;           ///< Native slots held without submitting desired or exposing ACTIVE.
-    std::array<std::unique_ptr<NativeSubscription>, 3> lanes; ///< Mixed-only family registrations.
+    std::array<NativeSubscriptionOwner, 3> lanes;       ///< Mixed-only family registrations.
+    mux::detail::NativeConsumerBytes::Owner queueBytes; ///< One logical quota shared by all participating families.
     EventSelection selection{};
+
+    ~NativeSubscription() {
+        observationPlan = nullptr;
+    }
 };
 
 /** One real local source, without a recovery factory or wire subscription composer. */
@@ -3875,12 +4034,52 @@ struct NativeTape {
     bool aborting = false;                      ///< An explicit or expired terminal abort was forwarded.
 
     NativeTape(const TapeSourceRequest &request, const ReceivingProfile &profile, mux::MuxQueue value,
-               protocol::LiveWork &work)
+               protocol::LiveWork &work, std::optional<std::size_t> decodedFrameBytes = {},
+               TapeSourceInput *input = nullptr)
         : source(std::in_place, request.path, request.options, profile.schema,
-                 profile.endpoint.settings().budgets.session, profile.family, work),
+                 profile.endpoint.settings().budgets.session, profile.family, work, decodedFrameBytes, input),
           queue(std::move(value)) {
     }
 };
+
+/** Use the selected paid aggregate Quote provenance for the local HTTP source. */
+OnDemandSource prepareOnDemandSource(const OnDemandRequest &request, const ReceivingProfile &profile,
+                                     const EndpointOptions &options, const transport::detail::BootstrapLease &bootstrap,
+                                     protocol::LiveWork &work) {
+    if (!profile.byteOwner) {
+        return OnDemandSource(request, profile.schema, options, profile.endpoint.settings(), bootstrap, work);
+    }
+
+    const auto *domains = profile.byteOwner->profile->networkDomains();
+    const auto bindings = profile.bindingView();
+
+    for (std::size_t index = 0; index < bindings.size(); ++index) {
+        const auto &binding = bindings[index];
+
+        if (binding.kind != client::PreparedEventKind::QUOTE || binding.projection != events::EventProjection::NATIVE ||
+            profile.bindingExchange(index) != 0) {
+            continue;
+        }
+
+        if (!domains) {
+            reject(ErrorCode::INVALID_STATE, "ondemand-source-domains");
+        }
+
+        auto pressure = core::detail::RecordBlockError::INVALID_RECORD;
+        auto source = OnDemandSource::createForSource(
+            request, profile.schema.recordContext(binding.localId), receivingSchemaOrigin(profile.byteCatalog->source),
+            *domains, profile.byteOwner->profile->permanentInputBytes(), profile.byteOwner->policy.decodedFrameBytes,
+            options, profile.endpoint.settings(), bootstrap, work, &pressure);
+
+        if (!source) {
+            throw Error(source.error());
+        }
+
+        return std::move(*source);
+    }
+
+    reject(ErrorCode::UNSUPPORTED_PROFILE, "ondemand-quote-binding");
+}
 
 /** One historical HTTP owner and the ordinary collector for its isolated endpoint epoch. */
 struct NativeOnDemand {
@@ -3895,8 +4094,7 @@ struct NativeOnDemand {
 
     NativeOnDemand(const OnDemandRequest &request, const ReceivingProfile &profile, const EndpointOptions &options,
                    const transport::detail::BootstrapLease &bootstrap, mux::MuxQueue value, protocol::LiveWork &work)
-        : source(request, profile.schema, options, profile.endpoint.settings(), bootstrap, work),
-          queue(std::move(value)) {
+        : source(prepareOnDemandSource(request, profile, options, bootstrap, work)), queue(std::move(value)) {
     }
 };
 
@@ -3915,8 +4113,10 @@ struct NativeEndpoint {
     transport::detail::RecoveryCore *recovery = nullptr; ///< Borrowed from the selected stable worker owner.
     std::optional<NativeOnDemand> onDemand;              ///< Sole historical HTTP owner on this worker.
     std::optional<NativeTape> tape; ///< Sole alternative local file/protocol/queue owner on this worker.
-    std::vector<std::unique_ptr<NativeSubscription>> subscriptions; ///< Fixed native registration slots.
-    bool draining = false;                                          ///< Actual admitted-prefix drain requested once.
+    using SubscriptionSlot = NativeSubscriptionOwner;
+    std::vector<SubscriptionSlot, core::detail::RecordBlockAllocator<SubscriptionSlot>> subscriptions;
+    ///< Runtime registration directory, charged to INPUT when byte receiving is selected.
+    bool draining = false;                        ///< Actual admitted-prefix drain requested once.
     std::uint64_t appliedAggregationRevision = 0; ///< Latest intent copied into the fixed recovery slot.
     bool aggregationConfigured = false;           ///< Initial default/reset is also an actual protocol property.
     std::uint64_t appliedClearRevision = 0;       ///< Sticky clear included in that physical control.
@@ -3929,7 +4129,10 @@ struct NativeEndpoint {
      */
     NativeEndpoint(std::shared_ptr<EndpointPort> port, ReceivingProfile profile)
         : port(std::move(port)), profile(std::move(profile)),
-          subscriptions(this->port->limits.maximumSubscriptionsPerEndpoint) {
+          subscriptions(
+              this->port->limits.maximumSubscriptionsPerEndpoint,
+              core::detail::RecordBlockAllocator<SubscriptionSlot>{
+                  this->port->receivingBytes ? this->port->receivingBytes->profile->inputBudget().state() : nullptr}) {
     }
 
     /** Advance the selected network owner, preserving the TLS wrapper's scoped work and operation lease. */
@@ -3951,6 +4154,61 @@ struct NativeEndpoint {
         return tcp->poll(work);
     }
 };
+
+using NativeEndpointOwner = NativeByteOwner<NativeEndpoint>;
+
+std::size_t receivingFixedInputBytes(const NativeEndpoint &endpoint) noexcept;
+
+/** The directory is constructed at its exact size in both qualified standard-library profiles. */
+std::size_t nativeReceivingInputBytes(const RuntimeOptions &options) {
+    const auto count = options.maximumSubscriptionsPerEndpoint;
+
+    if (count >
+        (std::numeric_limits<std::size_t>::max() - sizeof(NativeEndpoint)) / sizeof(NativeEndpoint::SubscriptionSlot))
+        reject(ErrorCode::RESOURCE_LIMIT, "receiving-byte-endpoint-directory");
+
+    return sizeof(NativeEndpoint) + count * sizeof(NativeEndpoint::SubscriptionSlot);
+}
+
+NativeEndpointOwner makeNativeEndpoint(const std::shared_ptr<EndpointPort> &port, ReceivingProfile profile) {
+    return makeNativeByteOwner<NativeEndpoint>(
+        port->receivingBytes ? port->receivingBytes->profile->inputBudget().state() : nullptr, false, port,
+        std::move(profile));
+}
+
+NativeSubscriptionOwner makeNativeSubscription(const NativeEndpoint &endpoint,
+                                               const std::shared_ptr<SubscriptionPort> &port,
+                                               client::detail::ReceiverFixedReservation *fixed) {
+    try {
+        if (!endpoint.port->receivingBytes)
+            return makeNativeByteOwner<NativeSubscription>(nullptr, false);
+
+        if (!fixed)
+            reject(ErrorCode::INVALID_STATE, "receiving-byte-registration-control");
+
+        auto credit = fixed->takePlan(sizeof(NativeSubscription));
+        (void)credit.transferToAllocator(sizeof(NativeSubscription));
+
+        return makeNativeByteOwner<NativeSubscription>(port->receivingGrants.callback, true);
+    } catch (core::detail::RecordBlockError error) {
+        refuseRegistrationBytes(ReceivingResourceDomain::CALLBACK_DELIVERY, error);
+    }
+}
+
+[[noreturn]] void refuseByteCatalog(ByteCatalogFailure failure, std::string_view stage) {
+    if (failure.cause == ByteCatalogError::OCCUPIED)
+        throw Error({ErrorCode::RESOURCE_LIMIT, stage, 0, 0,
+                     ReceivingResourceRefusal{failure.domain, ReceivingResourceCause::OCCUPIED}});
+
+    if (failure.cause == ByteCatalogError::OVERSIZED)
+        throw Error({ErrorCode::RESOURCE_LIMIT, stage, 0, 0,
+                     ReceivingResourceRefusal{failure.domain, ReceivingResourceCause::OVERSIZED}});
+
+    if (failure.cause == ByteCatalogError::ALLOCATION_FAILURE)
+        reject(ErrorCode::ALLOCATION_FAILURE, stage);
+
+    reject(ErrorCode::UNSUPPORTED_PROFILE, stage);
+}
 
 #if defined(ORG_TTLDTOR_QDCXX_FEED_HAS_TLS)
 /** Order the allocation-free TLS authorization commit with actual producer control admission. */
@@ -3978,6 +4236,26 @@ mux::MuxQueue *localSourceQueue(NativeEndpoint &endpoint) noexcept {
     return endpoint.onDemand ? &endpoint.onDemand->queue : nullptr;
 }
 
+std::size_t receivingFixedInputBytes(const NativeEndpoint &endpoint) noexcept {
+    if (!endpoint.port->receivingBytes)
+        return 0;
+
+    auto fixed = endpoint.profile.byteNetwork ? endpoint.profile.byteNetwork->permanentInputBytes
+                                              : endpoint.port->receivingBytes->profile->permanentInputBytes();
+
+    if (endpoint.recovery)
+        fixed = std::max(fixed, endpoint.recovery->receivingFixedInputBytes());
+
+    if (endpoint.tape && endpoint.tape->source)
+        fixed = std::max(fixed, endpoint.tape->source->fixedInputBytes());
+
+    if (endpoint.onDemand) {
+        fixed = std::max(fixed, endpoint.onDemand->source.fixedInputBytes());
+    }
+
+    return fixed;
+}
+
 /** Fixed duration for one external caller waiting on an existing runtime owner. */
 constexpr auto LATEST_EVENT_READ_TIMEOUT = std::chrono::seconds{1};
 constexpr unsigned LASTING_EVENT_TYPES =
@@ -4000,14 +4278,13 @@ void validateLatestSymbol(std::u16string_view symbol, std::size_t limit) {
 /** Borrow this runtime's immutable native slot inventory for same-worker reads. */
 struct LatestEventOwner {
     const RuntimeControl *control = nullptr;
-    const std::vector<std::unique_ptr<NativeEndpoint>> *endpoints = nullptr;
+    const std::vector<NativeEndpointOwner> *endpoints = nullptr;
 };
 
 thread_local LatestEventOwner latestEventOwner;
 
 struct LatestEventOwnerScope {
-    LatestEventOwnerScope(const RuntimeControl &control,
-                          const std::vector<std::unique_ptr<NativeEndpoint>> &endpoints) {
+    LatestEventOwnerScope(const RuntimeControl &control, const std::vector<NativeEndpointOwner> &endpoints) {
         latestEventOwner = {&control, &endpoints};
     }
 
@@ -4131,21 +4408,36 @@ std::optional<RegisteredEvent> captureLatest(NativeEndpoint &endpoint, EventType
             revision = subscription->port->revision;
         }
 
-        for (const auto index : std::span(plan.bindingIndices).first(plan.bindingCount)) {
-            if (knownAbsent[index] || !receivingSymbolMatches(profile, index, key))
+        for (const auto index : plan.indices()) {
+            if ((!profile.byteCatalog && knownAbsent[index]) || !receivingSymbolMatches(profile, index, key))
                 continue;
+
+            auto observationWork = plan.projectionWork;
+
+            if (profile.byteCatalog) {
+                // Passive latest also copies field descriptors; callback projection does not pay for this scratch.
+                ReceivingWorkArithmetic arithmetic;
+                const auto id = profile.bindingView()[index].localId;
+                const auto fields = profile.schema.records()[static_cast<std::size_t>(id)].fields.size();
+                observationWork.visits = arithmetic.add(observationWork.visits, fields);
+                observationWork.bytes =
+                    arithmetic.add(observationWork.bytes, arithmetic.multiply(fields, sizeof(core::FieldValueView)));
+
+                if (arithmetic.overflow)
+                    reject(ErrorCode::RESOURCE_LIMIT, "latest-event-projection");
+            }
 
             struct Observation {
                 const client::detail::ReceiverPlan &plan;
                 client::ReceiverProjectionWork work;
                 std::optional<std::expected<client::SubscriptionProjection, client::ReceiverProjectionFailure>> result;
-            } observation{*subscription->observationPlan, plan.projectionWork, {}};
+            } observation{*subscription->observationPlan, observationWork, {}};
 
             const auto visitor = [](void *context, const collectors::TickerValue &value) noexcept {
                 auto &selected = *static_cast<Observation *>(context);
                 selected.result.emplace(client::detail::projectTickerLatest(selected.plan, value, selected.work));
             };
-            const auto id = profile.bindings[index].localId;
+            const auto id = profile.bindingView()[index].localId;
             const auto &physical = receivingPhysicalSymbol(profile, index, key);
             const core::SubscriptionKey cacheKey{profile.schema.recordContext(id), physical};
             mux::TickerLatestObservation observed;
@@ -4188,7 +4480,8 @@ std::optional<RegisteredEvent> captureLatest(NativeEndpoint &endpoint, EventType
 
             if (observed == mux::TickerLatestObservation::ABSENT) {
                 // Every mapped registration reads the same committed cache for this key.
-                knownAbsent[index] = true;
+                if (!profile.byteCatalog)
+                    knownAbsent[index] = true;
 
                 continue;
             }
@@ -4511,8 +4804,8 @@ CapturedHistorySnapshot captureIndexedSnapshot(NativeEndpoint &endpoint, const H
     prepareReceivingSymbols(endpoint.profile, plan, std::span(&key, 1));
     std::optional<std::size_t> binding;
 
-    for (const auto index : std::span(plan.bindingIndices).first(plan.bindingCount)) {
-        if (endpoint.profile.bindings[index].projection != events::EventProjection::NATIVE ||
+    for (const auto index : plan.indices()) {
+        if (endpoint.profile.bindingView()[index].projection != events::EventProjection::NATIVE ||
             !receivingSymbolMatches(endpoint.profile, index, key))
             continue;
 
@@ -4525,7 +4818,7 @@ CapturedHistorySnapshot captureIndexedSnapshot(NativeEndpoint &endpoint, const H
     if (!binding)
         reject(ErrorCode::UNSUPPORTED_PROFILE, "indexed-snapshot-event-route");
 
-    const auto context = endpoint.profile.schema.recordContext(endpoint.profile.bindings[*binding].localId);
+    const auto context = endpoint.profile.schema.recordContext(endpoint.profile.bindingView()[*binding].localId);
     const collectors::HistoryRetainedQuery query{
         {context, receivingPhysicalSymbol(endpoint.profile, *binding, key)},
         operation.timeSeriesRange ? operation.timeSeriesRange->fromIndex : INDEXED_SNAPSHOT_FROM,
@@ -4596,7 +4889,9 @@ CapturedHistorySnapshot captureIndexedSnapshot(NativeEndpoint &endpoint, const H
             if (operation.timeSeriesRange && !operation.timeSeriesRange->contains(row.rawTime))
                 continue;
 
-            if (operation.timeSeriesRange && projected++ % CallbackSlotPool::PHYSICAL_RECORDS == 0)
+            // Byte plans fund one indivisible row; legacy time-series plans retain their callback-sized seed.
+            if (endpoint.profile.byteCatalog ||
+                (operation.timeSeriesRange && projected++ % CallbackSlotPool::PHYSICAL_RECORDS == 0))
                 projectionWork = plan.projectionWork;
 
             auto value = client::detail::projectHistoryRetained(*registration->observationPlan, row, projectionWork);
@@ -4847,15 +5142,69 @@ RegisteredEvent defaultLatest(EventType type, std::u16string_view symbol) {
  * @param port Detached route and immutable public settings.
  * @return Complete native endpoint or detached Error; no native object escapes the worker.
  */
-std::unique_ptr<NativeEndpoint> activate(const transport::detail::BootstrapLease &bootstrap,
-                                         const std::shared_ptr<EndpointPort> &port) {
+NativeEndpointOwner activate(const transport::detail::BootstrapLease &bootstrap,
+                             const std::shared_ptr<EndpointPort> &port) {
     const auto mixed = port->options.contract == DeliveryContract::MIXED;
     auto native = [&] {
+        if (port->receivingBytes) {
+            const auto &bytes = port->receivingBytes;
+            std::shared_ptr<const ReceivingByteNetwork> network;
+            const bool local = port->tape.has_value() || port->onDemand.has_value();
+
+            if (!local) {
+                auto prepared =
+                    prepareReceivingByteNetwork(bytes->profile, port->limits, port->options, port->host, port->port);
+
+                if (!prepared) {
+                    const auto domain = prepared.error().domain == ReceivingSettingsDomain::OUTPUT
+                                            ? ReceivingResourceDomain::OUTPUT
+                                            : ReceivingResourceDomain::INPUT;
+                    const auto cause = prepared.error().cause;
+
+                    if (cause == protocol::detail::SourceLayoutError::OVERSIZED ||
+                        cause == protocol::detail::SourceLayoutError::OCCUPIED)
+                        throw Error(
+                            {ErrorCode::RESOURCE_LIMIT, "receiving-byte-network", 0, 0,
+                             ReceivingResourceRefusal{domain, cause == protocol::detail::SourceLayoutError::OCCUPIED
+                                                                  ? ReceivingResourceCause::OCCUPIED
+                                                                  : ReceivingResourceCause::OVERSIZED}});
+
+                    reject(cause == protocol::detail::SourceLayoutError::ALLOCATION_FAILURE
+                               ? ErrorCode::ALLOCATION_FAILURE
+                               : ErrorCode::UNSUPPORTED_PROFILE,
+                           "receiving-byte-network");
+                }
+
+                network = std::move(*prepared);
+            }
+
+            const auto lane = [&](DeliveryContract family) {
+                if (network)
+                    return prepareByteReceivingLane(bytes, ReceivingSettings(network->endpoint), family, port->options,
+                                                    network);
+
+                auto settings = prepareReceivingByteLocalSettings(*bytes->profile, port->limits, port->options);
+
+                if (!settings)
+                    refuseByteCatalog(settings.error(), "receiving-byte-local-settings");
+
+                return prepareByteReceivingLane(bytes, ReceivingSettings(std::move(*settings)), family, port->options);
+            };
+            auto owner = makeNativeEndpoint(port, lane(mixed ? DeliveryContract::HISTORY : port->options.contract));
+
+            if (mixed) {
+                owner->tickerProfile.emplace(lane(DeliveryContract::TICKER));
+                owner->streamProfile.emplace(lane(DeliveryContract::STREAM));
+            }
+
+            return owner;
+        }
+
         if (!mixed) {
             auto profile = prepareReceivingProfile(port->limits, port->options, port->host, port->port,
                                                    port->tape.has_value() || port->onDemand.has_value());
 
-            return std::make_unique<NativeEndpoint>(port, std::move(profile));
+            return makeNativeEndpoint(port, std::move(profile));
         }
 
         const auto registries = defaultCombinedReceivingRegistries();
@@ -4865,7 +5214,7 @@ std::unique_ptr<NativeEndpoint> activate(const transport::detail::BootstrapLease
 
         auto profiles =
             prepareCombinedReceivingProfiles(port->limits, port->options, port->host, port->port, *registries);
-        auto owner = std::make_unique<NativeEndpoint>(port, std::move(profiles.history));
+        auto owner = makeNativeEndpoint(port, std::move(profiles.history));
         owner->tickerProfile.emplace(std::move(profiles.ticker));
         owner->streamProfile.emplace(std::move(profiles.stream));
 
@@ -4881,7 +5230,23 @@ std::unique_ptr<NativeEndpoint> activate(const transport::detail::BootstrapLease
 
     if (port->tape) {
         auto work = native->profile.turnWork.session;
-        native->tape.emplace(*port->tape, native->profile, std::move(*queue), work);
+
+        if (const auto &bytes = port->receivingBytes) {
+            const auto origin = receivingSchemaOrigin(native->profile.byteCatalog->source);
+            auto copied = core::detail::copyFundedSchema(
+                origin.schema, native->profile.endpoint.settings().budgets.session.context.schema,
+                bytes->profile->inputBudget().state(), bytes->profile->permanentInputBytes());
+
+            if (!copied)
+                reject(ErrorCode::RESOURCE_LIMIT, "receiving-byte-tape-schema");
+
+            TapeSourceInput input{bytes->profile->inputBudget(), *copied, bytes->profile->permanentInputBytes()};
+            native->tape.emplace(*port->tape, native->profile, std::move(*queue), work, bytes->policy.decodedFrameBytes,
+                                 &input);
+        } else {
+            native->tape.emplace(*port->tape, native->profile, std::move(*queue), work);
+        }
+
         std::lock_guard lock(port->mutex);
         native->appliedRevision = port->connectionRevision;
         port->activeDeliveryRevision = native->appliedRevision;
@@ -4923,6 +5288,23 @@ std::unique_ptr<NativeEndpoint> activate(const transport::detail::BootstrapLease
         queues.stream.emplace(openQueue(*native->streamProfile));
     }
 
+    if (native->profile.byteNetwork) {
+        std::array<mux::QueueWork, 3> lanes{};
+
+        if (mixed) {
+            lanes = {native->tickerProfile->queueWork, native->streamProfile->queueWork, native->profile.queueWork};
+        } else {
+            const auto family = port->options.contract;
+            const auto index = family == DeliveryContract::TICKER ? 0 : family == DeliveryContract::STREAM ? 1 : 2;
+            lanes[index] = native->profile.queueWork;
+        }
+
+        const auto seeded =
+            transport::detail::sourceRecoveryWork(receivingSourceRecoveryProfile(native->profile.byteNetwork), lanes);
+        native->profile.preparationWork = seeded.preparation;
+        native->profile.turnWork = seeded.turn;
+    }
+
     auto work = native->profile.preparationWork;
 #if defined(ORG_TTLDTOR_QDCXX_FEED_HAS_TLS)
 
@@ -4946,9 +5328,14 @@ std::unique_ptr<NativeEndpoint> activate(const transport::detail::BootstrapLease
             tls->credentials
                 ? transport::detail::TlsCredentialGate{port.get(), &admitCredentialAction, &native->appliedRevision}
                 : transport::detail::TlsCredentialGate{};
-        auto recovery = transport::detail::TlsRecoveryFactory::create(
-            bootstrap, *native->profile.endpoint.network(), std::move(native->profile.blueprint), std::move(queues),
-            native->profile.recoveryOptions, options, work, credentialGate);
+        auto recovery =
+            native->profile.byteNetwork
+                ? transport::detail::TlsRecoveryFactory::createForSource(
+                      bootstrap, receivingSourceRecoveryProfile(native->profile.byteNetwork), std::move(queues),
+                      native->profile.recoveryOptions, options, work, nullptr, credentialGate)
+                : transport::detail::TlsRecoveryFactory::create(
+                      bootstrap, *native->profile.endpoint.network(), std::move(native->profile.blueprint),
+                      std::move(queues), native->profile.recoveryOptions, options, work, credentialGate);
 
         if (!recovery)
             throw Error(recoveryDiagnostic(recovery.error()));
@@ -4958,9 +5345,13 @@ std::unique_ptr<NativeEndpoint> activate(const transport::detail::BootstrapLease
     } else
 #endif
     {
-        auto recovery = transport::detail::TcpRecoveryFactory::create(
-            bootstrap, *native->profile.endpoint.network(), std::move(native->profile.blueprint), std::move(queues),
-            native->profile.recoveryOptions, work);
+        auto recovery = native->profile.byteNetwork
+                            ? transport::detail::TcpRecoveryFactory::createForSource(
+                                  bootstrap, receivingSourceRecoveryProfile(native->profile.byteNetwork),
+                                  std::move(queues), native->profile.recoveryOptions, work)
+                            : transport::detail::TcpRecoveryFactory::create(
+                                  bootstrap, *native->profile.endpoint.network(), std::move(native->profile.blueprint),
+                                  std::move(queues), native->profile.recoveryOptions, work);
 
         if (!recovery)
             throw Error(recoveryDiagnostic(recovery.error()));
@@ -4982,10 +5373,13 @@ std::unique_ptr<NativeEndpoint> activate(const transport::detail::BootstrapLease
 /** Sum the two native controls and actual arrays of every selected binding before opening this lane. */
 std::size_t typedLaneBytes(const ReceivingProfile &profile, EventSelection selection) {
     const auto &plan = receivingEventPlan(profile, selection);
-    auto bytes = typedRegistrationBytes(selection, false, false);
+    auto bytes = typedReceiverBytes(selection, false, false);
+
+    if (profile.byteCatalog)
+        bytes = core::detail::recordByteSum(bytes, sizeof(NativeSubscription));
 
     for (std::size_t i = 0; i < plan.bindingCount; ++i) {
-        const auto &binding = profile.bindings[plan.bindingIndices[i]];
+        const auto &binding = profile.bindingView()[plan.bindingIndex(i)];
         bytes = core::detail::recordByteSum(bytes, client::detail::registrationRouteBytes(profile.schema, binding));
     }
 
@@ -4997,11 +5391,73 @@ std::size_t typedLaneBytes(const ReceivingProfile &profile, EventSelection selec
  * @param port Detached logical producer state.
  * @return Actual registration, empty during a continuing source reset, or detached Error for permanent refusal.
  */
-std::unique_ptr<NativeSubscription> registerSubscription(NativeEndpoint &endpoint,
-                                                         const std::shared_ptr<SubscriptionPort> &port,
-                                                         const ReceivingProfile &profile, EventSelection selection,
-                                                         client::detail::ReceiverFixedReservation *fixed = nullptr,
-                                                         std::size_t fixedBytes = 0) {
+std::array<mux::detail::NativeOpenSlice, 3>
+prepareNativeReceiverOpens(NativeEndpoint &endpoint, NativeSubscription &subscription,
+                           const std::array<const ReceivingProfile *, 3> &profiles) {
+    std::array<mux::detail::NativeQueueOpen, 3> opens{};
+    std::array<std::size_t, 3> positions{};
+    std::size_t count = 0;
+
+    for (std::size_t family = 0; family < profiles.size(); ++family) {
+        const auto *profile = profiles[family];
+
+        if (!profile)
+            continue;
+
+        auto *queue = localSourceQueue(endpoint);
+
+        if (!queue)
+            queue = endpoint.recovery->receiverQueue(profile->family);
+
+        if (!queue)
+            throw Error({ErrorCode::INVALID_STATE, "receiving-byte-registration-queue"});
+
+        const auto &lane = *endpoint.port->receivingBytes->lanes[family];
+        opens[count] = {queue, lane.queue, profile->clientLimits};
+        positions[count++] = family;
+    }
+
+    if (!count)
+        return {};
+
+    if (!subscription.queueBytes) {
+        const auto &limits = endpoint.port->receivingBytes->policy.consumer;
+        auto logical = mux::detail::NativeConsumerBytes::create(opens[0].lane, limits.metadataBytes, limits.recordBytes,
+                                                                limits.batchBytes);
+
+        if (!logical)
+            refuseRegistrationBytes(ReceivingResourceDomain::CONSUMER_QUEUE, logical.error());
+
+        subscription.queueBytes = std::move(*logical);
+    }
+
+    auto prepared =
+        mux::detail::QueueReplaceAccess::prepareOpen(std::span(opens).first(count), subscription.queueBytes);
+
+    if (!prepared) {
+        if (prepared.error().error == mux::QueueError::BUSY ||
+            prepared.error().error == mux::QueueError::RESOURCE_LIMIT)
+            refuseRegistrationBytes(ReceivingResourceDomain::CONSUMER_QUEUE,
+                                    prepared.error().error == mux::QueueError::BUSY
+                                        ? core::detail::RecordBlockError::WOULD_BLOCK
+                                        : core::detail::RecordBlockError::CAPACITY_EXCEEDED);
+
+        throw Error(queueDiagnostic(prepared.error().error, "receiving-byte-registration-open"));
+    }
+
+    std::array<mux::detail::NativeOpenSlice, 3> result;
+
+    for (std::size_t index = 0; index < count; ++index)
+        result[positions[index]] = std::move((*prepared)[index]);
+
+    return result;
+}
+
+NativeSubscriptionOwner registerSubscription(NativeEndpoint &endpoint, const std::shared_ptr<SubscriptionPort> &port,
+                                             const ReceivingProfile &profile, EventSelection selection,
+                                             client::detail::ReceiverFixedReservation *fixed = nullptr,
+                                             std::size_t fixedBytes = 0,
+                                             mux::detail::NativeOpenSlice *nativeSlice = nullptr) {
     const auto &plan = receivingEventPlan(profile, selection);
 
     if (plan.bindingCount == 0) {
@@ -5021,21 +5477,52 @@ std::unique_ptr<NativeSubscription> registerSubscription(NativeEndpoint &endpoin
         }
     }
 
-    auto result = std::make_unique<NativeSubscription>();
+    auto result = makeNativeSubscription(endpoint, port, fixed);
     result->port = port;
     result->selection = selection;
     client::detail::ReceiverGrantOpen admission{grants, {}, fixed};
+    std::array<mux::detail::NativeOpenSlice, 3> singleOpen;
+
+    if (profile.byteCatalog && !nativeSlice) {
+        const auto family = profile.byteCatalog->family;
+        const auto index = family == DeliveryContract::TICKER ? 0 : family == DeliveryContract::STREAM ? 1 : 2;
+        std::array<const ReceivingProfile *, 3> profiles{};
+        profiles[index] = &profile;
+        singleOpen = prepareNativeReceiverOpens(endpoint, *result, profiles);
+        nativeSlice = &singleOpen[index];
+    }
+
+    admission.nativeSlice = nativeSlice;
     result->consumer = makeTypedRegistrationConsumer(port, plan.projectionWork, profile.family, fixed,
                                                      admission.preparation, fixedBytes, profile.queueWork);
     auto receiverWork = plan.work;
     auto queueWork = profile.queueWork;
     std::array<client::PreparedSubscriptionBinding, MAXIMUM_RECEIVING_BINDINGS> selectedBindings{};
+    std::optional<SelectedReceivingBindings> dynamicBindings;
+    std::span<const client::PreparedSubscriptionBinding> bindings;
 
-    if (!copyReceivingBindings(profile, plan, selectedBindings, receiverWork)) {
-        throw Error({ErrorCode::RESOURCE_LIMIT, "subscription-binding-copy"});
+    if (profile.byteCatalog) {
+        auto selected = selectReceivingBytePlan(profile.byteCatalog, selection);
+
+        if (!selected)
+            refuseByteCatalog(selected.error(), "receiving-byte-binding-plan");
+
+        const auto permanent = receivingFixedInputBytes(endpoint);
+        const auto outside = permanent - profile.byteCatalog->ownBytes - profile.byteCatalog->source->ownerBytes;
+        auto copied = selectReceivingByteBindings(*selected, outside);
+
+        if (!copied)
+            refuseByteCatalog(copied.error(), "receiving-byte-binding-selection");
+
+        dynamicBindings.emplace(std::move(*copied));
+        bindings = dynamicBindings->bindings();
+    } else {
+        if (!copyReceivingBindings(profile, plan, selectedBindings, receiverWork))
+            throw Error({ErrorCode::RESOURCE_LIMIT, "subscription-binding-copy"});
+
+        bindings = std::span(selectedBindings).first(plan.bindingCount);
     }
 
-    const auto bindings = std::span(selectedBindings).first(plan.bindingCount);
     auto handle = [&]() -> std::expected<mux::MuxHandle, transport::RecoveryReceiverFailure> {
         auto *local = localSourceQueue(endpoint);
 
@@ -5112,7 +5599,7 @@ std::unique_ptr<NativeSubscription> registerSubscription(NativeEndpoint &endpoin
 
 /** Continue a single logical registration without reopening already owned native slots. */
 void registerMixedSubscription(NativeEndpoint &endpoint, const std::shared_ptr<SubscriptionPort> &port,
-                               std::unique_ptr<NativeSubscription> &result) {
+                               NativeSubscriptionOwner &result) {
     const auto split = splitMixedEventSelection(port->eventSelection, port->timeSeries || port->snapshotDemand);
     const std::array selections{split.ticker, split.stream, split.history};
     const std::array profiles{&*endpoint.tickerProfile, &*endpoint.streamProfile, &endpoint.profile};
@@ -5134,21 +5621,35 @@ void registerMixedSubscription(NativeEndpoint &endpoint, const std::shared_ptr<S
                 },
                 [&](std::size_t family) {
                     return typedLaneBytes(*profiles[family], selections[family]);
-                });
+                },
+                endpoint.port->receivingBytes ? sizeof(NativeSubscription) : 0,
+                endpoint.port->receivingBytes && !result ? sizeof(NativeSubscription) : 0);
         } catch (core::detail::RecordBlockError error) {
             refuseRegistrationBytes(ReceivingResourceDomain::CALLBACK_DELIVERY, error);
         }
     }
 
     if (!result) {
-        result = std::make_unique<NativeSubscription>();
+        result = makeNativeSubscription(endpoint, port, fixed ? &*fixed : nullptr);
         result->port = port;
         result->openingMixed = true;
     }
 
+    std::array<mux::detail::NativeOpenSlice, 3> byteOpens;
+
+    if (endpoint.port->receivingBytes) {
+        std::array<const ReceivingProfile *, 3> missing{};
+
+        for (std::size_t family = 0; family < missing.size(); ++family)
+            if (static_cast<bool>(selections[family]) && !result->lanes[family])
+                missing[family] = profiles[family];
+
+        byteOpens = prepareNativeReceiverOpens(endpoint, *result, missing);
+    }
+
     const auto ready = client::detail::continueReceiverLaneOpens(selections, result->lanes, [&](std::size_t family) {
         return registerSubscription(endpoint, port, *profiles[family], selections[family], fixed ? &*fixed : nullptr,
-                                    fixedBytes);
+                                    fixedBytes, endpoint.port->receivingBytes ? &byteOpens[family] : nullptr);
     });
 
     if (!ready)
@@ -5192,8 +5693,8 @@ std::vector<core::SubscriptionRequest> desiredRequests(const ReceivingProfile &p
     prepareReceivingSymbols(profile, plan, symbols);
 
     for (std::size_t offset = 0; offset < plan.bindingCount; ++offset) {
-        const auto index = plan.bindingIndices[offset];
-        const auto &binding = profile.bindings[index];
+        const auto index = plan.bindingIndex(offset);
+        const auto &binding = profile.bindingView()[index];
         const auto context = profile.schema.recordContext(binding.localId);
 
         for (const auto &symbol : symbols) {
@@ -5202,12 +5703,102 @@ std::vector<core::SubscriptionRequest> desiredRequests(const ReceivingProfile &p
             if (projections) {
                 const auto &physical = receivingPhysicalSymbol(profile, index, symbol);
                 appendReceivingDesiredRequest(requests, context, physical, symbol.selector, profile.family,
-                                              symbol.fromTime, profile.bindingTimeEncodings[index], projections);
+                                              symbol.fromTime, profile.bindingTimeEncoding(index), projections);
             }
         }
     }
 
     return requests;
+}
+
+void applyByteDesired(NativeEndpoint &endpoint, NativeSubscription &subscription, mux::QueueSubmitWork &work,
+                      transport::RecoveryTurnWork *turn) {
+    DesiredSelectors desired;
+    std::uint64_t revision;
+    {
+        std::lock_guard lock(subscription.port->mutex);
+        revision = subscription.port->revision;
+
+        if (subscription.hasSubmitted && revision == subscription.submittedRevision)
+            return;
+
+        desired = subscription.port->symbols;
+    }
+
+    --work.operations;
+    const bool mixed = endpoint.tickerProfile.has_value();
+    const std::array<const ReceivingProfile *, 3> profiles{
+        mixed ? &*endpoint.tickerProfile : nullptr, mixed ? &*endpoint.streamProfile : nullptr, &endpoint.profile};
+    std::array<std::optional<OwnedReceivingRequests>, 3> requests;
+    std::array<transport::detail::RecoveryDesiredLane, 3> lanes{};
+    std::size_t previousBytes = 0;
+
+    for (std::size_t family = 0; family < profiles.size(); ++family) {
+        const auto *profile = profiles[family];
+        auto *lane = mixed ? subscription.lanes[family].get() : family == 2 ? &subscription : nullptr;
+
+        if (!lane)
+            continue;
+
+        auto selected = selectReceivingBytePlan(profile->byteCatalog, lane->selection);
+
+        if (!selected)
+            refuseByteCatalog(selected.error(), "receiving-byte-desired-plan");
+
+        if (!prepayReceivingByteDesired(*selected, desired, work))
+            return;
+
+        const auto fixed = receivingFixedInputBytes(endpoint);
+        const auto outside = fixed - profile->byteCatalog->source->ownerBytes - profile->byteCatalog->ownBytes;
+        auto prepared =
+            prepareReceivingByteDesired(*selected, desired, core::detail::recordByteSum(outside, previousBytes),
+                                        profile->unitaryOrderSources, &work);
+
+        if (!prepared) {
+            if (prepared.error().cause == ByteCatalogError::OCCUPIED ||
+                prepared.error().cause == ByteCatalogError::WORK_LIMIT)
+                return;
+
+            refuseByteCatalog(prepared.error(), "receiving-byte-desired-routing");
+        }
+
+        previousBytes = core::detail::recordByteSum(previousBytes, prepared->ownedBytes);
+        requests[family].emplace(std::move(*prepared));
+        lanes[family] = {&lane->handle, requests[family]->requests};
+    }
+
+    if (mixed) {
+        if (!turn)
+            reject(ErrorCode::INVALID_STATE, "receiving-byte-mixed-turn");
+
+        const auto applied = endpoint.recovery->replaceDesired(lanes, desired.size(), revision, *turn);
+
+        if (!applied) {
+            if (applied.error().error != mux::QueueError::BUSY && applied.error().error != mux::QueueError::WORK_LIMIT)
+                failSubscription(subscription.port, queueDiagnostic(applied.error().error, "receiving-byte-desired"));
+
+            return;
+        }
+    } else {
+        auto accepted = subscription.handle.replace(requests[2]->requests, work);
+
+        if (!accepted) {
+            if (accepted.error() != mux::QueueError::BUSY && accepted.error() != mux::QueueError::WORK_LIMIT)
+                failSubscription(subscription.port, queueDiagnostic(accepted.error(), "receiving-byte-desired"));
+
+            return;
+        }
+
+        subscription.ticket = std::move(*accepted);
+    }
+
+    subscription.submittedRevision = revision;
+    subscription.hasSubmitted = true;
+    {
+        std::lock_guard lock(subscription.port->statistics->mutex);
+        subscription.port->statistics->submittedSelectors = desired.size();
+        subscription.port->statistics->submittedDesiredRevision = revision;
+    }
 }
 
 void applyDesired(NativeEndpoint &endpoint, NativeSubscription &subscription, mux::QueueSubmitWork &work,
@@ -5240,6 +5831,12 @@ void applyDesired(NativeEndpoint &endpoint, NativeSubscription &subscription, mu
     }
 
     if (work.operations == 0) {
+        return;
+    }
+
+    if (endpoint.port->receivingBytes) {
+        applyByteDesired(endpoint, subscription, work, turn);
+
         return;
     }
 
@@ -5601,7 +6198,7 @@ enum class EndpointProgress {
     PENDING,       ///< More lower-level work may remain; no idle acknowledgement is inferred.
     RETIRED,       ///< Native retirement completed or a visible fixed-profile refusal requires fallback disposal.
     HANDOVER,      ///< Old replay retired. Preserve detached Feed/subscriptions for the accepted transition.
-    TURN_EXHAUSTED ///< A spent shared turn yielded; the next scheduled turn may admit more work.
+    TURN_EXHAUSTED ///< Ready local work needs a fresh turn, including spent credits or queued state notifications.
 };
 
 /** Complete published desired commands before local intake can pass its first records. */
@@ -5768,8 +6365,24 @@ EndpointProgress progressTapeRestart(NativeEndpoint &endpoint, transport::Recove
     const auto &profile = endpoint.profile;
 
     try {
-        tape.source.emplace(request.path, request.options, profile.schema, profile.endpoint.settings().budgets.session,
-                            profile.family, work.session);
+        if (const auto &bytes = endpoint.port->receivingBytes) {
+            // Each reopened epoch receives fresh funded schema backing in the same endpoint INPUT domain.
+            const auto origin = receivingSchemaOrigin(profile.byteCatalog->source);
+            auto copied = core::detail::copyFundedSchema(
+                origin.schema, profile.endpoint.settings().budgets.session.context.schema,
+                bytes->profile->inputBudget().state(), bytes->profile->permanentInputBytes());
+
+            if (!copied)
+                reject(ErrorCode::RESOURCE_LIMIT, "receiving-byte-tape-schema");
+
+            TapeSourceInput input{bytes->profile->inputBudget(), *copied, bytes->profile->permanentInputBytes()};
+            tape.source.emplace(request.path, request.options, profile.schema,
+                                profile.endpoint.settings().budgets.session, profile.family, work.session,
+                                bytes->policy.decodedFrameBytes, &input);
+        } else {
+            tape.source.emplace(request.path, request.options, profile.schema,
+                                profile.endpoint.settings().budgets.session, profile.family, work.session);
+        }
     } catch (const Error &error) {
         return failTapeRestart(endpoint, error.diagnostic());
     } catch (const std::bad_alloc &) {
@@ -6234,9 +6847,14 @@ EndpointProgress progressOnDemand(NativeEndpoint &endpoint, transport::RecoveryT
             return EndpointProgress::PENDING;
         }
 
-        auto next = replay.source.next(work.session);
+        auto pressure = core::detail::RecordBlockError::INVALID_RECORD;
+        auto next = replay.source.next(work.session, &pressure);
 
         if (!next) {
+            if (pressure == core::detail::RecordBlockError::WOULD_BLOCK) {
+                return EndpointProgress::PENDING;
+            }
+
             if (!firstPoll && next.error().code == ErrorCode::WORK_LIMIT)
                 return EndpointProgress::TURN_EXHAUSTED;
 
@@ -6483,7 +7101,7 @@ EndpointProgress progressEndpoint(NativeEndpoint &endpoint, transport::RecoveryT
 /** Destroy native owners and callable leases before publishing detached endpoint quiescence.
  * @param endpoint Worker-local native slot, made empty.
  */
-void retireNative(std::unique_ptr<NativeEndpoint> &endpoint) noexcept {
+void retireNative(NativeEndpointOwner &endpoint) noexcept {
     const auto port = endpoint->port;
     requestEndpointClose(port);
 
@@ -6586,7 +7204,7 @@ makeTypedRegistrationConsumer(const std::shared_ptr<SubscriptionPort> &port, cli
     }
 }
 
-std::size_t typedRegistrationBytes(EventSelection selection, bool mixed, bool timeSeries) {
+std::size_t typedReceiverBytes(EventSelection selection, bool mixed, bool timeSeries) {
     const auto nativeBytes = client::detail::registrationAdapterBytes(false);
     const auto consumerBytes = core::detail::recordControlBytes<FundedTypedConsumer>(
         std::shared_ptr<SubscriptionPort>{}, client::ReceiverProjectionWork{}, core::SubscriptionFamily::STREAM,
@@ -6604,6 +7222,21 @@ std::size_t typedRegistrationBytes(EventSelection selection, bool mixed, bool ti
             result = core::detail::recordByteSum(result, one);
 
     return result;
+}
+
+std::size_t typedRegistrationBytes(EventSelection selection, bool mixed, bool timeSeries) {
+    auto bytes = typedReceiverBytes(selection, mixed, timeSeries);
+    std::size_t holders = 1;
+
+    if (mixed) {
+        const auto lanes = splitMixedEventSelection(selection, timeSeries);
+
+        for (const auto lane : {lanes.ticker, lanes.stream, lanes.history})
+            if (static_cast<bool>(lane))
+                ++holders;
+    }
+
+    return core::detail::recordByteSum(bytes, holders * sizeof(NativeSubscription));
 }
 
 client::detail::ReceiverGrants grantTypedRegistration(const RuntimeControl &control,
@@ -6630,8 +7263,9 @@ RuntimeImpl::RuntimeImpl(transport::detail::BootstrapLease bootstrap, RuntimeOpt
                                                                         this->options.maximumSubscriptionsPerEndpoint,
                                                                     this->options.maximumCustomCallbackSubscriptions);
 
-    if (this->options.maximumRetainedBytes)
-        control->retainedBytes = core::detail::RecordByteBudget(*this->options.maximumRetainedBytes).state();
+    control->retainedBytes = core::detail::RecordByteBudget(
+                                 this->options.maximumRetainedBytes.value_or(DEFAULT_RECEIVING_RUNTIME_RETAINED_BYTES))
+                                 .state();
 
     control->owner = std::this_thread::get_id();
     control->endpoints.resize(this->options.maximumEndpoints);
@@ -6728,7 +7362,7 @@ void RuntimeImpl::shutdown() {
 }
 
 void RuntimeImpl::run() noexcept {
-    std::vector<std::unique_ptr<NativeEndpoint>> native;
+    std::vector<NativeEndpointOwner> native;
     LatestEventOwnerScope latestOwner(*control, native);
 
     try {
@@ -6901,9 +7535,12 @@ void RuntimeImpl::run() noexcept {
                     if (native[index]->tickerProfile) {
                         for (const auto *profile : {&*native[index]->tickerProfile, &*native[index]->streamProfile}) {
                             const auto lane = profile->submitWork;
-                            submitWork.visits += lane.visits;
-                            submitWork.textUnits += lane.textUnits;
-                            submitWork.bytes += lane.bytes;
+                            const auto addWork = [](std::size_t a, std::size_t b) {
+                                return a + std::min(b, std::numeric_limits<std::size_t>::max() - a);
+                            };
+                            submitWork.visits = addWork(submitWork.visits, lane.visits);
+                            submitWork.textUnits = addWork(submitWork.textUnits, lane.textUnits);
+                            submitWork.bytes = addWork(submitWork.bytes, lane.bytes);
                         }
                     }
 
@@ -6938,6 +7575,8 @@ void RuntimeImpl::run() noexcept {
                         }
 
                         if (progress == EndpointProgress::TURN_EXHAUSTED) {
+                            // Ready local work resumes in a fresh fair turn without a timer-cadence delay.
+                            nextWake = std::min(nextWake, std::chrono::steady_clock::now());
                             break;
                         }
                     }
@@ -6997,6 +7636,16 @@ void RuntimeImpl::run() noexcept {
 
                     nextWake = std::min(nextWake, wakeAt);
                 } catch (const Error &failure) {
+                    const auto &diagnostic = failure.diagnostic();
+
+                    // An unpublished attempt can release its partial owners and retry the same connection intent.
+                    if (!native[index] && diagnostic.receivingResource &&
+                        diagnostic.receivingResource->cause == ReceivingResourceCause::OCCUPIED) {
+                        nextWake = std::min(nextWake, std::chrono::steady_clock::now() + port->options.pollInterval);
+
+                        continue;
+                    }
+
                     failEndpoint(port, failure.diagnostic());
                     failedThisTurn = true;
                 } catch (const std::bad_alloc &) {
@@ -7484,22 +8133,36 @@ prepareLatestRequestGroup(const detail::EndpointPort &port, EventType type, std:
         if (!control)
             reject(ErrorCode::CLOSED, "latest-event-request-closed");
 
-        const auto *registry = port.options.eventRegistry ? &*port.options.eventRegistry : nullptr;
+        const auto catalog = port.receivingBytes ? port.receivingBytes->profile->catalog(DeliveryContract::TICKER)
+                                                 : detail::ReceivingCatalogOwner{};
+
+        if (port.receivingBytes && !catalog)
+            reject(ErrorCode::UNSUPPORTED_PROFILE, "latest-event-request-type");
+
+        const auto *registry = catalog                      ? &catalog->source->registry
+                               : port.options.eventRegistry ? &*port.options.eventRegistry
+                                                            : nullptr;
 
         if (registry && std::ranges::none_of(registry->registrations(), [&](const auto &registration) {
                 return registration.type == type && registration.projection == events::EventProjection::NATIVE;
             }))
             reject(ErrorCode::UNSUPPORTED_PROFILE, "latest-event-request-type");
 
-        std::optional<events::PreparedCandleRoutes> candleRoutes;
+        std::optional<events::PreparedCandleRoutes> ownedCandleRoutes;
+        const events::PreparedCandleRoutes *candleRoutes = nullptr;
 
         if (type == EventType::CANDLE) {
-            auto options = port.options;
+            if (catalog) {
+                candleRoutes = catalog->candle ? &*catalog->candle : nullptr;
+            } else {
+                auto options = port.options;
 
-            if (options.contract == DeliveryContract::MIXED)
-                options.contract = DeliveryContract::TICKER;
+                if (options.contract == DeliveryContract::MIXED)
+                    options.contract = DeliveryContract::TICKER;
 
-            candleRoutes = detail::prepareReceivingCandleRoutes(options, port.limits.maximumSymbolUnits);
+                ownedCandleRoutes = detail::prepareReceivingCandleRoutes(options, port.limits.maximumSymbolUnits);
+                candleRoutes = ownedCandleRoutes ? &*ownedCandleRoutes : nullptr;
+            }
 
             if (!candleRoutes)
                 reject(ErrorCode::UNSUPPORTED_PROFILE, "latest-event-request-type");
@@ -7510,7 +8173,13 @@ prepareLatestRequestGroup(const detail::EndpointPort &port, EventType type, std:
         for (const auto &input : symbols) {
             const auto symbol = convert(input);
             detail::validateLatestSymbol(symbol, port.limits.maximumSymbolUnits);
-            detail::validateReceivingSymbol(registry, selection, symbol);
+
+            if (catalog) {
+                if (!detail::receivingByteSymbolRepresentable(*catalog, selection, symbol))
+                    reject(ErrorCode::INVALID_ARGUMENT, "subscription-symbol-representation");
+            } else {
+                detail::validateReceivingSymbol(registry, selection, symbol);
+            }
 
             if (candleRoutes)
                 static_cast<void>(detail::resolveReceivingCandle(*candleRoutes, symbol));
@@ -7725,7 +8394,14 @@ std::shared_ptr<Endpoint> ApiRuntime::createEndpoint(EndpointOptions options) {
 
 std::shared_ptr<Endpoint> ApiRuntime::createEndpoint(const EndpointConfiguration &configuration) {
     return producerAction([&] {
-        const auto &options = configuration.options();
+        auto options = configuration.options();
+        const auto resolved = detail::resolveReceivingPolicy(impl_->options, options);
+
+        if (!resolved) {
+            throw Error(resolved.error());
+        }
+
+        options.receivingResourcePolicy = resolved->policy;
         const auto *bytePolicy = options.receivingResourcePolicy
                                      ? std::get_if<ReceivingByteResourcePolicy>(&*options.receivingResourcePolicy)
                                      : nullptr;
@@ -7733,20 +8409,13 @@ std::shared_ptr<Endpoint> ApiRuntime::createEndpoint(const EndpointConfiguration
         if (bytePolicy) {
             const auto &runtime = impl_->options;
 
-            if (!runtime.maximumRetainedBytes)
-                reject(ErrorCode::INVALID_ARGUMENT, "receiving-byte-retained-runtime");
-
-            if (runtime.maximumSymbolsPerSubscription != RuntimeOptions{}.maximumSymbolsPerSubscription)
-                reject(ErrorCode::INVALID_ARGUMENT, "receiving-byte-selector-count-conflict");
-
-            if (bytePolicy->consumer.retainedBytes > *runtime.maximumRetainedBytes)
+            if (bytePolicy->consumer.retainedBytes > impl_->control->retainedBytes->capacity)
                 reject(ErrorCode::RESOURCE_LIMIT, "receiving-byte-retained-grant");
 
             if (bytePolicy->consumer.callbackBytes > runtime.maximumCallbackBytes)
                 reject(ErrorCode::RESOURCE_LIMIT, "receiving-byte-callback-grant");
 
-            // A typed receiver needs pre-offer admission before Mux commits the selected FIFO prefix.
-            reject(ErrorCode::UNSUPPORTED_PROFILE, "receiving-byte-pre-offer");
+            // Retained and callback grants are validated before source activation.
         }
 
         const auto control = impl_->control;
@@ -7757,6 +8426,17 @@ std::shared_ptr<Endpoint> ApiRuntime::createEndpoint(const EndpointConfiguration
         port->owner = control->owner;
         port->limits = impl_->options;
         port->options = options;
+        port->receivingPolicyDefault = resolved->defaultSelected;
+
+        if (bytePolicy) {
+            auto bytes = detail::prepareEndpointReceivingBytes(impl_->options, options,
+                                                               detail::nativeReceivingInputBytes(impl_->options));
+
+            if (!bytes)
+                detail::refuseByteCatalog(bytes.error(), "receiving-byte-endpoint");
+
+            port->receivingBytes = std::move(*bytes);
+        }
 
         if (bytePolicy)
             port->desiredBytes = core::detail::RecordByteBudget(bytePolicy->desiredSubscriptionBytes).state();

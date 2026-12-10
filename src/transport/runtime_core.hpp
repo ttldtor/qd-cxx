@@ -11,6 +11,7 @@
 #include "runtime_bootstrap.hpp"
 #include "runtime_session_slot.hpp"
 #include "source_raw_admission.hpp"
+#include "source_sdk_entry.hpp"
 
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
@@ -29,12 +30,6 @@
 #include <thread>
 
 namespace org::ttldtor::qdcxx::transport::detail {
-
-/** Synchronous recovery admission immediately before constructing the first native SDK object. */
-struct SourceSdkEntry {
-    void *context{};
-    bool (*tryEnter)(void *) noexcept {};
-};
 
 using Clock = std::chrono::steady_clock;           ///< Monotonic owner-driven runtime clock.
 using Socket = asio::ip::tcp::socket;              ///< Sole native TCP descriptor owner.
@@ -138,7 +133,8 @@ struct RuntimeCore {
     TcpTerminal outcome;               ///< Reserved primary/cleanup/terminal metadata, independent of data saturation.
     ConnectionStatistics ioStatistics; ///< Owner-local actual I/O and source-lifetime totals.
     bool closeRequested = false;       ///< Immediate ordinary-admission cutoff.
-    bool pauseCancellation = false; ///< Only explicit plain pause may classify its later local read abort as expected.
+    bool pauseCancellation =
+        false; ///< Explicit plain-pause intent; applied owner close separately permits its own read cancellation.
     bool closeApplied = false;      ///< Owned descriptor retirement has been applied once.
     bool terminalPublished = false; ///< Completion is observable only after all handlers return.
     bool connecting = false;        ///< Native nonblocking connect awaits bounded readiness inspection.
@@ -311,7 +307,8 @@ struct RuntimeCore {
     [[nodiscard]] static std::expected<std::unique_ptr<RuntimeCore>, TcpDiagnostic>
     createForSource(RuntimeBootstrap::State *bootstrap, protocol::detail::SourceSession &source,
                     protocol::LiveLimits limits, TcpOptions options, protocol::LiveWork &work,
-                    core::detail::RecordBlockError *pressure = nullptr, SourceSdkEntry entry = {});
+                    core::detail::RecordBlockError *pressure = nullptr, SourceSdkEntry entry = {},
+                    std::unique_ptr<ByteEngine> engine = {});
     [[nodiscard]] static std::expected<std::unique_ptr<RuntimeCore>, TcpDiagnostic>
     createSession(RuntimeBootstrap::State *bootstrap, core::LocalSchema *schema, protocol::SubscriptionWriter *composer,
                   protocol::LiveLimits limits, TcpOptions options, protocol::LiveWork &work,

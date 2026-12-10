@@ -156,29 +156,34 @@ std::ifstream openFile(const std::filesystem::path &path, std::size_t maximumByt
     return stream;
 }
 
-protocol::TapeLimits readerLimits(protocol::LiveLimits limits, TapeSourceOptions options, bool funded) {
+protocol::TapeLimits readerLimits(protocol::LiveLimits limits, TapeSourceOptions options,
+                                  std::optional<std::size_t> metadataBasis) {
     auto data = limits.data;
 
     for (const auto member : protocol::detail::TAPE_DATA_TOTALS) {
-        data.*member = funded ? protocol::detail::sourceCountProduct(data.*member, options.maximumFrames)
-                              : checkedProduct(data.*member, options.maximumFrames);
+        data.*member = metadataBasis ? protocol::detail::sourceCountProduct(data.*member, options.maximumFrames)
+                                     : checkedProduct(data.*member, options.maximumFrames);
     }
+
+    // Funded metadata grows against the actual INPUT domain; its legacy fixed arena is intentionally zero.
+    const auto metadataUnits = metadataBasis.value_or(limits.snapshotBytes);
 
     return {limits.frame,
             options.maximumFileBytes,
             options.maximumFrames,
             limits.protocol,
             limits.context,
-            checkedProduct(limits.snapshotBytes, options.maximumFrames),
+            checkedProduct(metadataUnits, options.maximumFrames),
             data,
             options.maximumFrames,
-            checkedProduct(limits.snapshotBytes, SNAPSHOT_UNIT_FACTOR)};
+            checkedProduct(metadataUnits, SNAPSHOT_UNIT_FACTOR)};
 }
 
 protocol::TapeReader fixedReader(const core::LocalSchema &schema, protocol::LiveLimits limits,
                                  TapeSourceOptions options, bool byteFrames,
                                  protocol::detail::SourceFrameStorage *storage, core::LocalSchema *preparedSchema,
-                                 protocol::detail::SourceTapeMetadata *metadata) {
+                                 protocol::detail::SourceTapeMetadata *metadata,
+                                 std::optional<std::size_t> metadataBasis = {}) {
     if (byteFrames) {
         const auto body = limits.frame.maximumBodyBytes;
         const auto payload = body == 0 ? 0 : body - 1;
@@ -207,8 +212,8 @@ protocol::TapeReader fixedReader(const core::LocalSchema &schema, protocol::Live
     }
 
     return protocol::detail::TapeEventBridge::makeFixedSchemaReader(
-        schema, readerLimits(limits, options, metadata != nullptr), limits.data, limits.fieldTime, storage,
-        preparedSchema, metadata);
+        schema, readerLimits(limits, options, metadataBasis), limits.data, limits.fieldTime, storage, preparedSchema,
+        metadata);
 }
 
 Diagnostic bridgeFailure(protocol::LiveError error) noexcept {
@@ -299,7 +304,8 @@ TapeFileSource::TapeFileSource(const std::filesystem::path &path, TapeSourceOpti
           schemaBacking_ = std::move(prepared.backing);
           schemaOrigin_ = std::move(prepared.origin);
 
-          return fixedReader(prepared.schema, limits, options, true, &*frameStorage_, &prepared.schema, &*metadata_);
+          return fixedReader(prepared.schema, limits, options, true, &*frameStorage_, &prepared.schema, &*metadata_,
+                             input->inputBudget.state()->capacity);
       }()),
       bridge_(makeBridge(limits, work, input)), clock_(options), decodedFrameBytes_(decodedFrameBytes),
       maximumBytes_(options.maximumFileBytes),

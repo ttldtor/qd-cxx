@@ -193,7 +193,8 @@ class SubscriptionState {
                                    const SubscriptionMembership &membership) const noexcept;
     [[nodiscard]] std::expected<Candidate, SubscriptionError>
     prepare(Command command, std::span<const SubscriptionRequest> requests, std::span<const SubscriptionKey> keys,
-            SubscriptionWork &work, detail::RecordBlockError *pressure = nullptr);
+            SubscriptionWork &work, detail::RecordBlockError *pressure = nullptr,
+            std::size_t intrinsicSiblingBytes = 0);
     [[nodiscard]] std::expected<SubscriptionChange, SubscriptionError> publish(Candidate &&candidate) noexcept;
     [[nodiscard]] std::expected<SubscriptionChange, SubscriptionError>
     apply(Command command, std::span<const SubscriptionRequest> requests, std::span<const SubscriptionKey> keys,

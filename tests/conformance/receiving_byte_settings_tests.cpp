@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 // Internal CTest: exercise funded settings preparation, refusal precedence and alias lifetimes.
 #include "../../src/api/event_registry_defaults.hpp"
+#include "../../src/api/receiving_byte_endpoint.hpp"
 #include "../../src/api/receiving_byte_settings.hpp"
 #include "../../src/client/funded_endpoint_options.hpp"
 
@@ -359,6 +360,66 @@ void mixedOrigins() {
     check(!d::receivingNetworkCatalog(lanes, Contract::MIXED));
 }
 
+void endpointViews(const api::EventRegistry &registry) {
+    const auto runtimeOptions = runtime();
+    auto options = optionsFor(ROOM, ROOM);
+    options.tls.reset();
+    options.eventRegistry = registry;
+    auto owner = d::prepareEndpointReceivingBytes(runtimeOptions, options, 0);
+    check(owner.has_value());
+    check(!(*owner)->profile->networkDomains());
+    check((*owner)->profile->attachNetworkOutput(ROOM).has_value());
+    auto network = d::prepareReceivingByteNetwork((*owner)->profile, runtimeOptions, options, "127.0.0.1", 3210);
+    check(network.has_value());
+    const auto input = (*owner)->profile->inputBudget().state();
+    const auto before = input->used.load();
+    const auto catalog = (*owner)->profile->catalog(Contract::TICKER);
+    allocations::arm(0);
+    {
+        auto lane = d::prepareByteReceivingLane(*owner, d::ReceivingSettings((*network)->endpoint), Contract::TICKER,
+                                                options, *network);
+        check(&lane.schema.get() == &catalog->source->registry.schema());
+        check(lane.schema.records().data() == catalog->source->registry.schema().records().data());
+        check(lane.bindingView().data() == catalog->bindings.data());
+        check(lane.byteOwner == *owner && lane.byteNetwork == *network);
+        check(!lane.clientLimits.dataItems && !lane.clientLimits.batchOwners && !lane.clientLimits.batchRecords);
+        check(!lane.clientLimits.commandSlots && !lane.clientLimits.commandEntries && !lane.clientLimits.resultSlots);
+        check(lane.clientLimits.metadataBytes == (*owner)->policy.consumer.metadataBytes);
+        check(lane.clientLimits.batchRecordBytes == (*owner)->policy.work.deliveryBytes);
+        auto moved = std::move(lane);
+        check(&moved.schema.get() == &catalog->source->registry.schema());
+    }
+    check(allocations::disarm() == 0 && input->used == before);
+
+    auto local = d::prepareReceivingByteLocalSettings(*(*owner)->profile, runtimeOptions, options);
+    check(local && local->budgets.session.residentBytes == (*owner)->policy.inputBytes);
+    check(input->used == before);
+
+    auto tooSmall = options;
+    std::get<api::ReceivingByteResourcePolicy>(*tooSmall.receivingResourcePolicy).ticker->queueResidentBytes = 1;
+    auto deniedQueue = d::prepareEndpointReceivingBytes(runtimeOptions, tooSmall, 0);
+    check(!deniedQueue && deniedQueue.error().cause == Cause::OVERSIZED &&
+          deniedQueue.error().domain == api::ReceivingResourceDomain::CONSUMER_QUEUE);
+    tooSmall = options;
+    std::get<api::ReceivingByteResourcePolicy>(*tooSmall.receivingResourcePolicy).ticker->collectorResidentBytes = 1;
+    auto deniedCollector = d::prepareEndpointReceivingBytes(runtimeOptions, tooSmall, 0);
+    check(!deniedCollector && deniedCollector.error().cause == Cause::OVERSIZED &&
+          deniedCollector.error().domain == api::ReceivingResourceDomain::COLLECTOR);
+
+    allocations::arm(0);
+    auto priced = d::prepareEndpointReceivingBytes(runtimeOptions, options, 0);
+    const auto calls = allocations::disarm();
+    check(priced && calls);
+    priced->reset();
+
+    for (std::size_t ordinal = 1; ordinal <= calls; ++ordinal) {
+        allocations::arm(ordinal);
+        auto failed = d::prepareEndpointReceivingBytes(runtimeOptions, options, 0);
+        const auto observed = allocations::disarm();
+        check(observed >= ordinal && !failed && failed.error().cause == Cause::ALLOCATION_FAILURE);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -367,4 +428,5 @@ int main() {
     largeInputDns(registry);
     disjointSelection();
     mixedOrigins();
+    endpointViews(registry);
 }

@@ -20,12 +20,14 @@ enum class ByteCatalogError {
     OVERSIZED,
     OCCUPIED,
     ALLOCATION_FAILURE,
-    DUPLICATE_DESCRIPTOR
+    DUPLICATE_DESCRIPTOR,
+    WORK_LIMIT
 };
 
 struct ByteCatalogFailure {
     ByteCatalogError cause;
     std::optional<std::int32_t> record{};
+    ReceivingResourceDomain domain = ReceivingResourceDomain::INPUT;
 };
 
 using ByteInputState = std::shared_ptr<core::detail::RecordByteState>;
@@ -203,5 +205,12 @@ struct OwnedReceivingRequests {
 CatalogResult<OwnedReceivingRequests> prepareReceivingByteDesired(const SelectedReceivingPlan &plan,
                                                                   DesiredSelectors revision,
                                                                   std::size_t additionalFixedInputBytes,
-                                                                  bool unitaryOrderSources);
+                                                                  bool unitaryOrderSources,
+                                                                  mux::QueueSubmitWork *remainingWork = nullptr);
+
+/** Prepay one whole indivisible routing attempt before any temporary array or transformed text is allocated.
+ * Storage remains independently admitted by INPUT; this function changes only caller-owned technical work.
+ */
+[[nodiscard]] bool prepayReceivingByteDesired(const SelectedReceivingPlan &plan, const DesiredSelectors &revision,
+                                              mux::QueueSubmitWork &work) noexcept;
 } // namespace org::ttldtor::qdcxx::api::detail

@@ -33,8 +33,11 @@ TcpDiagnostic commonFailure() noexcept {
 } // namespace
 
 TlsEngine::~TlsEngine() {
-    SSL_free(ssl_);
-    BIO_free(peer_);
+    if (ssl_)
+        SSL_free(ssl_);
+
+    if (peer_)
+        BIO_free(peer_);
 }
 
 void TlsEngine::fail(TlsDiagnostic failure) noexcept {
@@ -152,6 +155,10 @@ std::expected<void, TlsDiagnostic> TlsEngine::configureIdentity(const client::En
     return {};
 }
 
+std::unique_ptr<TlsEngine> TlsEngine::createBacking() {
+    return std::unique_ptr<TlsEngine>(new TlsEngine);
+}
+
 std::expected<std::unique_ptr<TlsEngine>, TlsDiagnostic> TlsEngine::create(const client::EndpointTls &settings,
                                                                            const TlsResourceLimits &limits) {
     if (settings.referenceIdentity.empty() || settings.referenceIdentity.size() > limits.identityBytes ||
@@ -167,41 +174,67 @@ std::expected<std::unique_ptr<TlsEngine>, TlsDiagnostic> TlsEngine::create(const
 
     try {
         auto engine = std::unique_ptr<TlsEngine>(new TlsEngine);
-        engine->policy_ = std::move(*policy);
-        engine->ssl_ = SSL_new(engine->policy_->sslContext());
 
-        if (engine->ssl_ == nullptr) {
-            return std::unexpected(engineFailure(TlsError::ALLOCATION_FAILURE, "tls-ssl-owner", ERR_peek_last_error()));
-        }
-
-        BIO *internal = nullptr;
-        BIO *external = nullptr;
-
-        if (BIO_new_bio_pair(&internal, TLS_RECORD_CAPACITY, &external, TLS_RECORD_CAPACITY) != 1) {
-            BIO_free(internal);
-            BIO_free(external);
-
-            return std::unexpected(engineFailure(TlsError::ALLOCATION_FAILURE, "tls-bio-pair", ERR_peek_last_error()));
-        }
-
-        SSL_set_bio(engine->ssl_, internal, internal); // SSL owns the single shared rbio/wbio endpoint reference.
-        engine->peer_ = external;
-        SSL_set_connect_state(engine->ssl_);
-        constexpr long FORBIDDEN_WRITE_MODES = SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER;
-        SSL_clear_mode(engine->ssl_, FORBIDDEN_WRITE_MODES);
-
-        if ((SSL_get_mode(engine->ssl_) & FORBIDDEN_WRITE_MODES) != 0) {
-            return std::unexpected(engineFailure(TlsError::TLS_POLICY_FAILURE, "tls-write-retry-mode"));
-        }
-
-        if (auto identity = engine->configureIdentity(settings); !identity) {
-            return std::unexpected(identity.error());
-        }
+        if (auto initialized = engine->initializePolicy(std::move(*policy), settings); !initialized)
+            return std::unexpected(initialized.error());
 
         return engine;
     } catch (const std::bad_alloc &) {
         return std::unexpected(engineFailure(TlsError::ALLOCATION_FAILURE, "tls-engine-storage"));
     }
+}
+
+std::expected<void, TlsDiagnostic> TlsEngine::initialize(const client::EndpointTls &settings,
+                                                         const TlsResourceLimits &limits) {
+    if (policy_ || ssl_ || peer_ || aborted_)
+        return std::unexpected(engineFailure(TlsError::INVALID_STATE, "tls-engine-initialization-state"));
+
+    if (settings.referenceIdentity.empty() || settings.referenceIdentity.size() > limits.identityBytes ||
+        settings.referenceIdentity.size() > 254)
+        return std::unexpected(engineFailure(TlsError::INVALID_CONFIGURATION, "tls-reference-envelope"));
+
+    auto policy = TlsPolicy::create(settings, limits);
+
+    if (!policy)
+        return std::unexpected(policy.error());
+
+    return initializePolicy(std::move(*policy), settings);
+}
+
+std::expected<void, TlsDiagnostic> TlsEngine::initializePolicy(std::unique_ptr<TlsPolicy> policy,
+                                                               const client::EndpointTls &settings) {
+    this->policy_ = std::move(policy);
+    this->ssl_ = SSL_new(this->policy_->sslContext());
+
+    if (this->ssl_ == nullptr) {
+        return std::unexpected(engineFailure(TlsError::ALLOCATION_FAILURE, "tls-ssl-owner", ERR_peek_last_error()));
+    }
+
+    BIO *internal = nullptr;
+    BIO *external = nullptr;
+
+    if (BIO_new_bio_pair(&internal, TLS_RECORD_CAPACITY, &external, TLS_RECORD_CAPACITY) != 1) {
+        BIO_free(internal);
+        BIO_free(external);
+
+        return std::unexpected(engineFailure(TlsError::ALLOCATION_FAILURE, "tls-bio-pair", ERR_peek_last_error()));
+    }
+
+    SSL_set_bio(this->ssl_, internal, internal); // SSL owns the single shared rbio/wbio endpoint reference.
+    this->peer_ = external;
+    SSL_set_connect_state(this->ssl_);
+    constexpr long FORBIDDEN_WRITE_MODES = SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER;
+    SSL_clear_mode(this->ssl_, FORBIDDEN_WRITE_MODES);
+
+    if ((SSL_get_mode(this->ssl_) & FORBIDDEN_WRITE_MODES) != 0) {
+        return std::unexpected(engineFailure(TlsError::TLS_POLICY_FAILURE, "tls-write-retry-mode"));
+    }
+
+    if (auto identity = this->configureIdentity(settings); !identity) {
+        return std::unexpected(identity.error());
+    }
+
+    return {};
 }
 
 void TlsEngine::fundInitial() noexcept {

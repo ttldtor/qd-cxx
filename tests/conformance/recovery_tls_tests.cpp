@@ -7,10 +7,16 @@
 #include "subscription_receiver_lifetime_support.hpp"
 #include "transport/tls_test_support.hpp"
 
+#include "../../src/protocol/live_authorization.hpp"
+#include "../../src/transport/source_replay.hpp"
+#include "../../src/transport/tcp_recovery_factory.hpp"
+#include "../../src/transport/tls_recovery_factory.hpp"
+#include "../../src/transport/tls_runtime_factory.hpp"
 #include "qd/transport/tls_recovery.hpp"
 
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <optional>
 
 namespace {
@@ -129,6 +135,23 @@ t::TlsOptions tlsOptions() {
     result.host.failedAmbientPrefixes = 4;
 
     return result;
+}
+
+/** Qualify the whole resident allowance for externally funded source domains.
+ * @param domains Independently funded input and output domains.
+ * @return TLS options with their checked combined capacity and shared SDK allowance.
+ */
+t::TlsOptions sourceTlsOptions(const c::detail::SourceByteDomains &domains) {
+    auto options = tlsOptions();
+    const auto input = domains.input()->capacity;
+    const auto output = domains.output()->capacity;
+    const auto maximum = std::numeric_limits<std::size_t>::max();
+    REQUIRE(input <= maximum - output);
+    const auto capacity = input + output;
+    REQUIRE(options.sdkSharedBytes <= maximum - capacity);
+    options.residentBytes = capacity + options.sdkSharedBytes;
+
+    return options;
 }
 
 /** Prepare a public owner while retiring all caller-side copies of the credential provider.
@@ -1099,4 +1122,476 @@ TEST_CASE("verified TLS recovery public HISTORY observation preserves current ra
     CHECK(observed->epoch.matches(recorder->batches.front().epoch()));
     std::cout << "TLS history observation: verified=1 covered=1 aggregateComplete=1 callbackReentry=1 "
                  "detachedAfterRetirement=1\n";
+}
+
+TEST_CASE("funded TLS recovery delivers real STREAM data and drains through callback owner cutoff") {
+    namespace cd = root::core::detail;
+    namespace pd = root::protocol::detail;
+    namespace td = root::transport::detail;
+
+    if (!cd::qualifiedRecordControlBytes<int>())
+        return;
+
+    constexpr std::size_t AMPLE = 1024 * 1024 * 1024;
+    auto domains = cd::SourceByteDomains::create(AMPLE, AMPLE);
+    REQUIRE(domains);
+    auto bootstrap = t::RuntimeBootstrap::create();
+    REQUIRE(bootstrap);
+    auto lease = td::BootstrapLease::acquire(*bootstrap);
+    REQUIRE(lease);
+    auto bytes = r::ready();
+    r::append(bytes, r::description(41));
+    r::append(bytes, r::data(41, u"A", 101));
+    r::append(bytes, r::data(41, u"A", 102));
+    auto script = x::peerOptions(h::PeerTlsVersion::TLS_1_3);
+    script.initialBytes = wire(bytes);
+    auto peer = h::TlsTestPeer::start(std::move(script));
+    REQUIRE(peer);
+    auto local = std::make_shared<c::LocalSchema>(r::schema());
+    auto input = x::settings(peer->port());
+    input.retry = {3, 5s};
+    auto endpoint = d::EndpointOptions::create(*local, input);
+    REQUIRE(endpoint);
+    auto preparation = r::preparation();
+    const auto outputRoot = domains->outputBudget().usedBytes();
+    auto declarations =
+        pd::SourceWriterLayouts::copy(r::blueprint(), domains->output(), outputRoot, preparation.writer);
+    REQUIRE(declarations);
+    auto blueprint = std::allocate_shared<pd::SourceWriterLayouts>(
+        cd::RecordBlockAllocator<pd::SourceWriterLayouts>{domains->output()}, std::move(*declarations));
+    td::SourceRecoveryProfile profile{*domains,
+                                      {local},
+                                      *endpoint,
+                                      std::move(blueprint),
+                                      domains->inputBudget().usedBytes(),
+                                      domains->outputBudget().usedBytes() - outputRoot,
+                                      65536,
+                                      65536};
+    std::optional<t::TlsRecovery> owner;
+    auto consumer = std::make_shared<StreamConsumer>(owner);
+    auto queue = stream(*local);
+    auto handle = subscribe(queue, consumer, *local);
+    t::RecoveryQueues queues;
+    queues.stream = std::move(queue);
+    auto recoveryOptions = r::options();
+    recoveryOptions.limits = {};
+    auto seeds = td::sourceRecoveryWork(profile, preparation.queues);
+    const auto tls = sourceTlsOptions(*domains);
+    const auto requirements = t::tlsRequirements(tls.limits, tls.host);
+    REQUIRE(requirements);
+    auto created = td::TlsRecoveryFactory::createForSource(*lease, profile, std::move(queues), recoveryOptions, tls,
+                                                           seeds.preparation);
+    REQUIRE(created);
+    owner.emplace(std::move(*created));
+    REQUIRE(owner->start());
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    t::TlsRecoveryStatus returned;
+
+    while (owner && consumer->callbacks == 0 && std::chrono::steady_clock::now() < deadline) {
+        auto turn = seeds.turn;
+        auto tlsWork = x::tlsTurn(*requirements);
+        auto progressed = owner->poll(turn, tlsWork);
+        REQUIRE(progressed);
+        returned = *progressed;
+
+        if (returned.recovery.phase == t::RecoveryPhase::FAILED ||
+            returned.recovery.phase == t::RecoveryPhase::EXHAUSTED)
+            break;
+
+        std::this_thread::sleep_for(1ms);
+    }
+
+    INFO("stage=", returned.recovery.first.stage, " tls=", returned.first.stage,
+         " phase=", static_cast<int>(returned.recovery.phase), " attempts=", returned.recovery.attempts);
+    REQUIRE(consumer->callbacks == 1);
+    CHECK(consumer->stopAccepted);
+    CHECK_FALSE(owner);
+    CHECK(returned.recovery.stopped);
+    CHECK(returned.recovery.attempts == 1);
+    CHECK(consumer->retained.records().size() == 1);
+    handle = {};
+    consumer->retained = {};
+}
+
+namespace {
+/** Build a source attempt while retaining the externally supplied endpoint domains across callback work. */
+t::TlsRuntime fundedAttempt(const t::detail::BootstrapLease &lease, const c::detail::SourceByteDomains &domains,
+                            const d::EndpointSettings &settings) {
+    namespace cd = c::detail;
+    namespace pd = root::protocol::detail;
+    auto origin = std::make_shared<c::LocalSchema>(r::schema());
+    auto endpoint = d::EndpointOptions::create(*origin, settings);
+    REQUIRE(endpoint);
+    auto writerWork = settings.budgets.writerPreparation;
+    auto schema =
+        cd::copyFundedSchema(origin, settings.budgets.schema, domains.output(), domains.outputBudget().usedBytes());
+    REQUIRE(schema);
+    auto layouts =
+        pd::SourceWriterLayouts::copy(r::blueprint(), domains.output(), domains.outputBudget().usedBytes(), writerWork);
+    REQUIRE(layouts);
+    pd::SourceWriterInputs inputs{{origin},
+                                  std::move(schema->backing),
+                                  std::move(layouts->backing),
+                                  std::move(schema->schema),
+                                  std::move(layouts->records),
+                                  domains.output()};
+    auto writer = pd::SourceWriter::create(inputs, settings.budgets.layout, settings.budgets.writer, writerWork,
+                                           c::SubscriptionSelectorPolicy{});
+    REQUIRE(writer);
+    pd::SourceSession session{domains, *writer, 65536, 65536, domains.inputBudget().usedBytes()};
+    auto options = sourceTlsOptions(domains);
+    const auto requirements = t::tlsRequirements(options.limits, options.host);
+    REQUIRE(requirements);
+    auto tlsWork = x::tlsTurn(*requirements);
+    auto work = x::sessionTurn();
+    auto result = t::detail::TlsRuntimeFactory::createForSource(lease, *endpoint, session, options, tlsWork, work);
+    REQUIRE(result);
+
+    return std::move(*result);
+}
+} // namespace
+
+TEST_CASE("funded TLS authorization retains one provider result across OUTPUT release deadline and cutoff") {
+    namespace cd = c::detail;
+
+    if (!cd::qualifiedRecordControlBytes<int>())
+        return;
+
+    for (const auto scenario : {0, 1, 2}) {
+        CAPTURE(scenario);
+        auto bootstrap = t::RuntimeBootstrap::create();
+        REQUIRE(bootstrap);
+        auto lease = t::detail::BootstrapLease::acquire(*bootstrap);
+        REQUIRE(lease);
+        constexpr std::size_t AMPLE = 1024 * 1024 * 1024;
+        auto domains = cd::SourceByteDomains::create(AMPLE, AMPLE);
+        REQUIRE(domains);
+        auto script = x::peerOptions();
+        script.initialBytes = property(u"authentication", u"LOGIN synthetic-realm");
+        auto peer = h::TlsTestPeer::start(std::move(script));
+        REQUIRE(peer);
+        cd::RecordByteReservation foreign;
+        auto observation = std::make_shared<Observation>();
+        auto provider = std::make_shared<Provider>(observation, [&] {
+            const auto &state = domains->output();
+            foreign = cd::RecordByteReservation(state, state->capacity - state->used.load());
+        });
+        auto settings = x::settings(peer->port(), provider);
+        settings.tls->authenticationTimeout = 300ms;
+        auto runtime = fundedAttempt(*lease, *domains, settings);
+        REQUIRE(runtime.start());
+        const auto providerDeadline = std::chrono::steady_clock::now() + 3s;
+        bool occupied = false;
+
+        while (observation->calls == 0 && !runtime.terminal() && std::chrono::steady_clock::now() < providerDeadline) {
+            auto native = x::nativeTurn();
+            auto tls = x::tlsTurn(runtime.requirements());
+            auto work = x::sessionTurn();
+            auto result = runtime.poll(native, tls, work);
+
+            if (!result) {
+                CHECK(result.error().stage == "source-output-occupied");
+                occupied = true;
+            }
+
+            std::this_thread::sleep_for(1ms);
+        }
+
+        REQUIRE(observation->calls == 1);
+        REQUIRE(occupied);
+        CHECK(runtime.authentication() == root::protocol::LiveAuthentication::REQUIRED);
+
+        for (unsigned i = 0; i != 3; ++i) {
+            auto native = x::nativeTurn();
+            auto tls = x::tlsTurn(runtime.requirements());
+            auto work = x::sessionTurn();
+            auto result = runtime.poll(native, tls, work);
+            REQUIRE_FALSE(result);
+            CHECK(result.error().stage == "source-output-occupied");
+        }
+
+        CHECK(observation->calls == 1);
+
+        if (scenario == 0) {
+            foreign = {};
+            x::until(runtime, [&] {
+                return runtime.authentication() == root::protocol::LiveAuthentication::AUTHORIZATION_EMITTED;
+            });
+            CHECK(observation->calls == 1);
+            x::close(runtime);
+        } else if (scenario == 1) {
+            std::this_thread::sleep_for(320ms);
+            foreign = {};
+            x::until(runtime, [&] {
+                return runtime.terminal().has_value();
+            });
+            CHECK(runtime.terminal()->primary.error == t::TlsError::DEADLINE);
+            CHECK(runtime.terminal()->acceptedPlaintextBytes == 0);
+        } else {
+            REQUIRE(runtime.requestClose());
+            foreign = {};
+            x::until(runtime, [&] {
+                return runtime.terminal().has_value();
+            });
+            CHECK(runtime.terminal()->aborted);
+            CHECK(runtime.terminal()->acceptedPlaintextBytes == 0);
+        }
+
+        CHECK(observation->calls == 1);
+    }
+}
+
+TEST_CASE("funded TLS input retries a retained complete DATA frame after foreign capacity release") {
+    namespace cd = c::detail;
+
+    if (!cd::qualifiedRecordControlBytes<int>())
+        return;
+
+    constexpr std::size_t AMPLE = 1024 * 1024 * 1024;
+    auto domains = cd::SourceByteDomains::create(AMPLE, AMPLE);
+    REQUIRE(domains);
+    auto bootstrap = t::RuntimeBootstrap::create();
+    REQUIRE(bootstrap);
+    auto lease = t::detail::BootstrapLease::acquire(*bootstrap);
+    REQUIRE(lease);
+    auto bytes = r::ready();
+    r::append(bytes, r::description(41));
+    r::append(bytes, r::data(41, u"A", 101));
+    r::append(bytes, r::data(41, u"A", 102));
+    auto script = x::peerOptions();
+    script.initialBytes = wire(bytes);
+    auto peer = h::TlsTestPeer::start(std::move(script));
+    REQUIRE(peer);
+    auto runtime = fundedAttempt(*lease, *domains, x::settings(peer->port()));
+    REQUIRE(runtime.start());
+    std::optional<root::protocol::LiveEvent> first;
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+
+    while (!first && !runtime.terminal() && std::chrono::steady_clock::now() < deadline) {
+        auto result = x::poll(runtime);
+
+        if (result.event && result.event->kind() == root::protocol::LiveEventKind::DATA)
+            first.emplace(std::move(*result.event));
+
+        std::this_thread::sleep_for(1ms);
+    }
+
+    REQUIRE(first);
+
+    // Accept the next complete frame while withholding dispatch visits, draining the codec's last plaintext.
+    for (unsigned i = 0; i != 20; ++i) {
+        auto native = x::nativeTurn();
+        auto tls = x::tlsTurn(runtime.requirements());
+        auto work = x::sessionTurn();
+        work.visits = 0;
+        auto result = runtime.poll(native, tls, work);
+        REQUIRE(result);
+        CHECK_FALSE(result->event);
+        CHECK_FALSE(runtime.terminal());
+    }
+
+    const auto &input = domains->input();
+    auto foreign = cd::RecordByteReservation(input, input->capacity - input->used.load());
+
+    for (unsigned i = 0; i != 3; ++i) {
+        auto native = x::nativeTurn();
+        auto tls = x::tlsTurn(runtime.requirements());
+        auto work = x::sessionTurn();
+        work.operations = 0;
+        auto result = runtime.poll(native, tls, work);
+        REQUIRE(result);
+        CHECK_FALSE(result->event);
+        CHECK_FALSE(runtime.terminal());
+    }
+
+    for (unsigned i = 0; i != 20; ++i) {
+        auto result = x::poll(runtime);
+        CHECK_FALSE(result.event);
+        CHECK_FALSE(runtime.terminal());
+    }
+
+    foreign = {};
+    unsigned delivered = 0;
+
+    while (delivered == 0 && !runtime.terminal() && std::chrono::steady_clock::now() < deadline) {
+        auto result = x::poll(runtime);
+
+        if (result.event && result.event->kind() == root::protocol::LiveEventKind::DATA)
+            ++delivered;
+
+        std::this_thread::sleep_for(1ms);
+    }
+
+    CHECK(delivered == 1);
+
+    for (unsigned i = 0; i != 20; ++i) {
+        auto result = x::poll(runtime);
+        CHECK_FALSE(result.event);
+    }
+
+    x::close(runtime);
+}
+
+TEST_CASE("funded TLS maximum authorization quote equals the real pending control allocation") {
+    namespace cd = c::detail;
+
+    if (!cd::qualifiedRecordControlBytes<int>())
+        return;
+
+    struct MaximumProvider final : d::CredentialProvider {
+        std::function<void()> action;
+        unsigned calls = 0;
+
+        std::expected<std::size_t, d::CredentialError> basicToken(std::span<char16_t> destination) override {
+            ++calls;
+            action();
+            constexpr std::u16string_view PREFIX = u"Basic ";
+            std::ranges::copy(PREFIX, destination.begin());
+            std::fill(destination.begin() + PREFIX.size(), destination.end(), u'\u0800');
+
+            return destination.size();
+        }
+    };
+
+    constexpr std::size_t AMPLE = 1024 * 1024 * 1024;
+    auto domains = cd::SourceByteDomains::create(AMPLE, AMPLE);
+    REQUIRE(domains);
+    auto bootstrap = t::RuntimeBootstrap::create();
+    REQUIRE(bootstrap);
+    auto lease = t::detail::BootstrapLease::acquire(*bootstrap);
+    REQUIRE(lease);
+    auto script = x::peerOptions();
+    script.initialBytes = property(u"authentication", u"LOGIN synthetic-realm");
+    auto peer = h::TlsTestPeer::start(std::move(script));
+    REQUIRE(peer);
+    auto provider = std::make_shared<MaximumProvider>();
+    auto settings = x::settings(peer->port(), provider);
+    const auto quote = root::protocol::detail::LiveAuthorization::sourceMaximumBytes(*settings.tls->tokenUnits,
+                                                                                     settings.budgets.session, 65536);
+    REQUIRE(quote);
+    cd::RecordByteReservation foreign;
+    provider->action = [&] {
+        const auto &output = domains->output();
+        foreign = cd::RecordByteReservation(output, output->capacity - output->used.load() - *quote);
+    };
+    auto runtime = fundedAttempt(*lease, *domains, settings);
+    REQUIRE(runtime.start());
+    x::until(runtime, [&] {
+        return runtime.authentication() == root::protocol::LiveAuthentication::REQUIRED;
+    });
+    REQUIRE(provider->calls == 0);
+    auto native = x::nativeTurn();
+    auto tls = t::TlsWork{runtime.requirements().shape, {}};
+    auto work = x::sessionTurn();
+    auto attempted = runtime.poll(native, tls, work);
+    REQUIRE_FALSE(attempted);
+    CHECK(attempted.error().error == t::TlsError::WORK_LIMIT);
+    CHECK(provider->calls == 1);
+    CHECK(runtime.authentication() == root::protocol::LiveAuthentication::AUTHORIZATION_EMITTED);
+    CHECK(domains->outputBudget().usedBytes() == domains->output()->capacity);
+    foreign = {};
+    x::close(runtime);
+}
+
+TEST_CASE("funded TLS recovery defers credential OUTPUT pressure until peer authorization acknowledgment") {
+    namespace cd = c::detail;
+    namespace pd = root::protocol::detail;
+    namespace td = t::detail;
+
+    if (!cd::qualifiedRecordControlBytes<int>())
+        return;
+
+    constexpr std::size_t AMPLE = 1024 * 1024 * 1024;
+    auto domains = cd::SourceByteDomains::create(AMPLE, AMPLE);
+    REQUIRE(domains);
+    auto bootstrap = t::RuntimeBootstrap::create();
+    REQUIRE(bootstrap);
+    auto lease = td::BootstrapLease::acquire(*bootstrap);
+    REQUIRE(lease);
+    auto beforeReady = clientProtocol(false);
+    append(beforeReady, wire(r::description(71)));
+    auto script = x::peerOptions();
+    script.expectedClientBytes = beforeReady;
+    script.replyBytes = property(u"authentication", u"LOGIN synthetic-realm");
+    script.expectedReplyClientBytes = property(u"authorization", TEST_TOKEN);
+    script.finalBytes = property(u"authentication", u"");
+    auto peer = h::TlsTestPeer::start(std::move(script));
+    REQUIRE(peer);
+    cd::RecordByteReservation foreign;
+    auto observation = std::make_shared<Observation>();
+    auto provider = std::make_shared<Provider>(observation, [&] {
+        const auto &output = domains->output();
+        foreign = cd::RecordByteReservation(output, output->capacity - output->used.load());
+    });
+    auto origin = std::make_shared<c::LocalSchema>(r::schema());
+    auto settings = x::settings(peer->port(), provider);
+    auto endpoint = d::EndpointOptions::create(*origin, settings);
+    REQUIRE(endpoint);
+    auto preparation = r::preparation();
+    const auto outputRoot = domains->outputBudget().usedBytes();
+    auto layouts = pd::SourceWriterLayouts::copy(r::blueprint(), domains->output(), outputRoot, preparation.writer);
+    REQUIRE(layouts);
+    auto blueprint = std::allocate_shared<pd::SourceWriterLayouts>(
+        cd::RecordBlockAllocator<pd::SourceWriterLayouts>{domains->output()}, std::move(*layouts));
+    td::SourceRecoveryProfile profile{*domains,
+                                      {origin},
+                                      *endpoint,
+                                      std::move(blueprint),
+                                      domains->inputBudget().usedBytes(),
+                                      domains->outputBudget().usedBytes() - outputRoot,
+                                      65536,
+                                      65536};
+    auto options = r::options();
+    options.limits = {};
+    auto seeds = td::sourceRecoveryWork(profile, preparation.queues);
+    auto tls = sourceTlsOptions(*domains);
+    auto requirements = t::tlsRequirements(tls.limits, tls.host);
+    REQUIRE(requirements);
+    auto created = td::TlsRecoveryFactory::createForSource(*lease, profile, {}, options, tls, seeds.preparation);
+    REQUIRE(created);
+    REQUIRE(created->start());
+    bool stopping = false;
+    const auto pollSource = [&] {
+        auto turn = seeds.turn;
+        auto tlsWork = x::tlsTurn(*requirements);
+        auto result = created->poll(turn, tlsWork);
+        REQUIRE(result);
+        INFO("recovery stage=", result->recovery.first.stage, " tls=", result->first.stage);
+
+        if (!stopping)
+            REQUIRE(result->recovery.first.error == t::RecoveryError::NONE);
+
+        return *result;
+    };
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+
+    while (observation->calls == 0 && std::chrono::steady_clock::now() < deadline) {
+        (void)pollSource();
+        std::this_thread::sleep_for(1ms);
+    }
+
+    REQUIRE(observation->calls == 1);
+
+    for (unsigned i = 0; i != 5; ++i)
+        (void)pollSource();
+
+    CHECK(observation->calls == 1);
+    foreign = {};
+    auto status = created->status();
+
+    while (status.recovery.phase != t::RecoveryPhase::ACTIVE && std::chrono::steady_clock::now() < deadline) {
+        status = pollSource();
+        std::this_thread::sleep_for(1ms);
+    }
+
+    CHECK(status.recovery.phase == t::RecoveryPhase::ACTIVE);
+    CHECK(observation->calls == 1);
+    stopping = true;
+    REQUIRE(created->requestStop());
+
+    while (created->status().recovery.phase != t::RecoveryPhase::CLOSED && std::chrono::steady_clock::now() < deadline)
+        (void)pollSource();
+
+    CHECK(created->status().recovery.phase == t::RecoveryPhase::CLOSED);
+    CHECK(peer->stop().expectedBytesMatched);
 }

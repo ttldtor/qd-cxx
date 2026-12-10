@@ -5,6 +5,7 @@
 #include "event_registry_defaults.hpp"
 
 #include "../detail/java_double.hpp"
+#include "../events/candle_receiving_limits.hpp"
 #include "../events/candle_restore_plan.hpp"
 #include "../events/market_event_symbols.hpp"
 #include "../events/order_record_source.hpp"
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <tuple>
 
@@ -912,9 +914,19 @@ void visitMatches(const SelectedReceivingPlan &plan, const OwnedReceivingRequest
 }
 
 void coalesce(std::vector<core::SubscriptionRequest> &requests, const core::LocalSchema &schema,
-              std::span<std::size_t> order, ReceivingRoutingWork &work) {
+              std::span<std::size_t> order, ReceivingRoutingWork &work, mux::QueueSubmitWork *remaining) {
     std::iota(order.begin(), order.end(), std::size_t{0});
     const auto compare = [&](std::size_t a, std::size_t b) {
+        if (remaining) {
+            constexpr auto pairBytes = 2 * sizeof(std::size_t);
+
+            if (!remaining->visits || remaining->bytes < pairBytes)
+                throw ByteCatalogFailure{ByteCatalogError::WORK_LIMIT};
+
+            --remaining->visits;
+            remaining->bytes -= pairBytes;
+        }
+
         work.keyComparisons = recordByteSum(work.keyComparisons, 1);
         const auto &left = requests[a].key;
         const auto &right = requests[b].key;
@@ -924,7 +936,16 @@ void coalesce(std::vector<core::SubscriptionRequest> &requests, const core::Loca
         if (l != r)
             return l < r ? -1 : 1;
 
-        work.comparisonUnits = recordByteSum(work.comparisonUnits, std::min(left.symbol.size(), right.symbol.size()));
+        const auto units = std::min(left.symbol.size(), right.symbol.size());
+
+        if (remaining) {
+            if (units > remaining->textUnits)
+                throw ByteCatalogFailure{ByteCatalogError::WORK_LIMIT};
+
+            remaining->textUnits -= units;
+        }
+
+        work.comparisonUnits = recordByteSum(work.comparisonUnits, units);
 
         return left.symbol.compare(right.symbol);
     };
@@ -955,10 +976,66 @@ void coalesce(std::vector<core::SubscriptionRequest> &requests, const core::Loca
 }
 } // namespace
 
+bool prepayReceivingByteDesired(const SelectedReceivingPlan &plan, const DesiredSelectors &revision,
+                                mux::QueueSubmitWork &work) noexcept {
+    if (!plan.catalog)
+        return false;
+
+    if (!plan.count || revision.empty())
+        return true;
+
+    const auto plus = [](std::size_t a, std::size_t b) {
+        return a + std::min(b, std::numeric_limits<std::size_t>::max() - a);
+    };
+    const auto times = [](std::size_t a, std::size_t b) {
+        return a && b > std::numeric_limits<std::size_t>::max() / a ? std::numeric_limits<std::size_t>::max() : a * b;
+    };
+    const auto symbols = revision.size();
+
+    if (symbols > work.visits)
+        return false;
+
+    // Length inspection is metadata work, not a scan of the logical UTF-16 characters.
+    work.visits -= symbols;
+    std::size_t units = 0;
+    std::size_t maximumUnits = 0;
+
+    for (const auto &symbol : revision) {
+        const auto length = symbol.eventSymbol().size();
+        units = plus(units, length);
+        maximumUnits = std::max(maximumUnits, length);
+    }
+
+    const auto requests = times(plan.count, symbols);
+    // Prepay the linear phases. Coalescing pays its actual comparisons instead of a quadratic text envelope.
+    constexpr std::size_t ROUTING_PASSES = 3;  // Symbol preparation, candidate counting and request emission.
+    constexpr std::size_t LIFETIME_PASSES = 2; // Construction and retirement of each temporary item.
+    const auto visits =
+        plus(times(requests, ROUTING_PASSES + LIFETIME_PASSES), plus(plan.count, times(symbols, LIFETIME_PASSES)));
+    const bool candle = plan.catalog->candle && selectsEvent(plan.selection, EventType::CANDLE);
+    const auto physicalUnits =
+        candle ? std::max(maximumUnits, CandleBuilder::symbolLimit(*plan.catalog->candle)) : maximumUnits;
+    const auto text = times(plus(units, times(symbols, physicalUnits)), events::detail::CANDLE_SYMBOL_TEXT_PASSES);
+    const auto arrays = plus(times(symbols, sizeof(FundedRoutingSymbol)),
+                             times(requests, sizeof(core::SubscriptionRequest) + sizeof(std::size_t)));
+    const auto normalization = candle ? times(symbols, events::detail::CANDLE_SYMBOL_FIXED_BYTES) : 0;
+    const auto bytes = times(plus(arrays, plus(normalization, times(text, sizeof(char16_t)))), LIFETIME_PASSES);
+
+    if (visits > work.visits || text > work.textUnits || bytes > work.bytes)
+        return false;
+
+    work.visits -= visits;
+    work.textUnits -= text;
+    work.bytes -= bytes;
+
+    return true;
+}
+
 CatalogResult<OwnedReceivingRequests> prepareReceivingByteDesired(const SelectedReceivingPlan &plan,
                                                                   DesiredSelectors revision,
                                                                   std::size_t additionalFixedInputBytes,
-                                                                  bool unitaryOrderSources) {
+                                                                  bool unitaryOrderSources,
+                                                                  mux::QueueSubmitWork *remainingWork) {
     return attempt<OwnedReceivingRequests>([&]() -> CatalogResult<OwnedReceivingRequests> {
         if (!qualified())
             return std::unexpected(ByteCatalogFailure{ByteCatalogError::UNSUPPORTED_PROFILE});
@@ -1035,7 +1112,7 @@ CatalogResult<OwnedReceivingRequests> prepareReceivingByteDesired(const Selected
                                                    mask});
                      });
         std::vector<std::size_t> order(orderCount);
-        coalesce(batch.requests, plan.catalog->source->registry.schema(), order, batch.work);
+        coalesce(batch.requests, plan.catalog->source->registry.schema(), order, batch.work, remainingWork);
 
         return batch;
     });

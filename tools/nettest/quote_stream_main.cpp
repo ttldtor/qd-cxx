@@ -44,7 +44,8 @@ constexpr std::int64_t DECIMAL_RANK = 128;
 
 constexpr std::string_view HELP =
     "Usage: qdcxx-quote-stream-nettest PORT COUNT RATE BATCH [--stream-bytes TARGET "
-    "HARD] [--clients N] [--pending-records N | --byte-resources INPUT SOURCE] [--delivery-bytes N]\n"
+    "HARD] [--clients N] [--pending-records N | --byte-resources INPUT SOURCE]\n"
+    "  [--delivery-bytes N] [--tcp-no-delay 0|1]\n"
     "Publish synthetic IBM Quote/STREAM records over TCP to QD consumers.\n"
     "PORT is 0..65535 (0 chooses an ephemeral port), COUNT is 1..10000000,\n"
     "RATE is 0..10000000 records/s (0 is unpaced), BATCH is 1..8.\n"
@@ -59,6 +60,7 @@ constexpr std::string_view HELP =
     "POLICY reports the selected admission mode and budgets before the first probe.\n"
     "--delivery-bytes sets the per-peer delivery window in bytes and requires\n"
     "--stream-bytes (default 262144, maximum 8388608).\n"
+    "--tcp-no-delay sets TCP_NODELAY on accepted connections (default 0).\n"
     "Prints PORT, waits for matching subscription, publishes a sequence-0 probe,\n"
     "prints READY and waits for GO on stdin. Send PROBE to repeat the probe.\n"
     "Verify probe receipt by every receiver before GO.\n"
@@ -71,7 +73,8 @@ constexpr std::string_view HELP =
 
 constexpr std::string_view HELP_RU =
     "Использование: qdcxx-quote-stream-nettest ПОРТ КОЛИЧЕСТВО СКОРОСТЬ ПАКЕТ [--stream-bytes ЦЕЛЬ ПРЕДЕЛ]\n"
-    "  [--clients ЧИСЛО] [--pending-records ЧИСЛО | --byte-resources ВХОД ПОРЦИЯ] [--delivery-bytes БАЙТЫ]\n"
+    "  [--clients ЧИСЛО] [--pending-records ЧИСЛО | --byte-resources ВХОД ПОРЦИЯ]\n"
+    "  [--delivery-bytes БАЙТЫ] [--tcp-no-delay 0|1]\n"
     "Публикует записи IBM Quote/STREAM по TCP получателям QD.\n"
     "ПОРТ 0..65535 (0 выбирает свободный), КОЛИЧЕСТВО 1..10000000,\n"
     "СКОРОСТЬ 0..10000000 записей/с (0 без ограничителя), ПАКЕТ 1..8.\n"
@@ -85,6 +88,7 @@ constexpr std::string_view HELP_RU =
     "До первой пробы строка POLICY сообщает выбранный режим допуска и бюджеты.\n"
     "--delivery-bytes задаёт окно выдачи в байтах для каждого получателя и\n"
     "требует --stream-bytes (по умолчанию 262144, максимум 8388608).\n"
+    "--tcp-no-delay задаёт TCP_NODELAY для принятых соединений (по умолчанию 0).\n"
     "Печатает PORT, ждёт подписку и отправляет пробную запись с номером 0,\n"
     "печатает READY и ждёт GO в stdin. PROBE повторяет пробную запись.\n"
     "Перед GO проверьте приём пробной записи всеми получателями.\n"
@@ -131,9 +135,20 @@ struct ByteResources {
     std::size_t sourceWorkBytes;
 };
 
+/** Publish one finite synthetic stream controlled through standard input.
+ * @param port Numeric listening port; zero requests an ephemeral port.
+ * @param count Exact number of workload records, excluding probes.
+ * @param rate Requested records per second; zero disables pacing.
+ * @param batch Maximum records in one publication call.
+ * @param streamBytes Optional independent wire and delivery byte limits.
+ * @param clients Number of expected subscribed receivers.
+ * @param pendingRecords Logical input record quota in legacy mode.
+ * @param resources Optional independent input capacity and source service quantum in bytes.
+ * @param tcpNoDelay Whether accepted sockets disable Nagle's algorithm.
+ */
 void run(std::uint16_t port, std::uint64_t count, std::uint64_t rate, std::size_t batch,
          std::optional<api::PublisherStreamByteLimits> streamBytes, std::size_t clients, std::size_t pendingRecords,
-         std::optional<ByteResources> resources) {
+         std::optional<ByteResources> resources, bool tcpNoDelay) {
     core::LocalRecord record{0, u"Quote", false, {}, {}};
     std::vector<std::u16string> names;
     names.reserve(events::QUOTE_FIELD_NAMES.size());
@@ -159,6 +174,7 @@ void run(std::uint16_t port, std::uint64_t count, std::uint64_t rate, std::size_
 
     api::PublisherOptions options;
     options.listener.port = port;
+    options.listener.noDelay = tcpNoDelay;
     options.listener.maxConnections = clients;
 
     if (resources) {
@@ -387,6 +403,7 @@ int main(int argc, char **argv) {
         bool pendingSet = false;
         std::optional<std::size_t> deliveryBytes;
         std::optional<ByteResources> resources;
+        std::optional<bool> tcpNoDelay;
 
         for (int i = 5; i < argc;) {
             const std::string_view option = argv[i++];
@@ -409,6 +426,8 @@ int main(int argc, char **argv) {
             } else if (option == "--delivery-bytes" && !deliveryBytes && i < argc) {
                 deliveryBytes = static_cast<std::size_t>(
                     parseNumber(argv[i++], 1, api::PublisherStreamByteLimits::MAX_DELIVERY_WINDOW_BYTES));
+            } else if (option == "--tcp-no-delay" && !tcpNoDelay && i < argc) {
+                tcpNoDelay = parseNumber(argv[i++], 0, 1) != 0;
             } else {
                 throw std::invalid_argument("Unknown, repeated, or incomplete option");
             }
@@ -428,7 +447,7 @@ int main(int argc, char **argv) {
             throw std::invalid_argument("--pending-records must be at least BATCH");
 
         run(static_cast<std::uint16_t>(port), count, rate, static_cast<std::size_t>(batch), streamBytes, clients,
-            pendingRecords, resources);
+            pendingRecords, resources, tcpNoDelay.value_or(false));
     } catch (const std::invalid_argument &error) {
         std::cerr << error.what() << '\n';
 

@@ -106,6 +106,11 @@ class SourceFrameStorage {
         prefix_ = Credit(physical_, PREFIX_BYTES);
     }
 
+    /** @return Absolute mandatory source backing, including current metadata and its reusable prefix. */
+    [[nodiscard]] std::size_t fixedBytes() const noexcept {
+        return fixedBytes_;
+    }
+
     /** Bytes available for the decoded owner when this source and its completed wire payload are alone. */
     [[nodiscard]] std::size_t decodedCapacity(std::size_t payloadBytes) const noexcept {
         const auto available = physical_->capacity - fixedBytes_;

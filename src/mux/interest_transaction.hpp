@@ -54,19 +54,44 @@ struct MuxStateAccess {
      * @param client Exact local interest client.
      * @param requests Borrowed input, copied before return.
      * @param work Actual remaining turn credits.
+     * @param pressure Optional precise native byte rejection.
+     * @param intrinsicSiblingBytes Disjoint sibling backing already retained on the same INDEX through this
+     * transaction. Exclude this owner's backing and independently releasable foreign occupancy.
      * @return Candidate token, or typed refusal preserving the published bank.
      */
     [[nodiscard]] static std::expected<PreparedReplace, MuxError>
     prepareReplace(MuxState &owner, const MuxClient &client, std::span<const core::SubscriptionRequest> requests,
-                   MuxWork &work, core::detail::RecordBlockError *pressure = nullptr);
+                   MuxWork &work, core::detail::RecordBlockError *pressure = nullptr,
+                   std::size_t intrinsicSiblingBytes = 0);
 
-    /** Stage an upsert or key removal without publishing the new bank. */
+    /** Stage an upsert without publishing the new bank.
+     * @param owner Serialized mutable interest owner.
+     * @param client Exact local interest client.
+     * @param requests Borrowed input, copied before return.
+     * @param work Actual remaining turn credits.
+     * @param pressure Optional precise native byte rejection.
+     * @param intrinsicSiblingBytes Disjoint sibling backing already retained on the same INDEX through this
+     * transaction. Exclude this owner's backing and independently releasable foreign occupancy.
+     * @return Candidate token, or typed refusal preserving the published bank.
+     */
     [[nodiscard]] static std::expected<PreparedReplace, MuxError>
     prepareAdd(MuxState &owner, const MuxClient &client, std::span<const core::SubscriptionRequest> requests,
-               MuxWork &work, core::detail::RecordBlockError *pressure = nullptr);
+               MuxWork &work, core::detail::RecordBlockError *pressure = nullptr,
+               std::size_t intrinsicSiblingBytes = 0);
+
+    /** Stage key removal without publishing the new bank.
+     * @param owner Serialized mutable interest owner.
+     * @param client Exact local interest client.
+     * @param keys Borrowed exact keys, copied before return.
+     * @param work Actual remaining turn credits.
+     * @param pressure Optional precise native byte rejection.
+     * @param intrinsicSiblingBytes Disjoint sibling backing already retained on the same INDEX through this
+     * transaction. Exclude this owner's backing and independently releasable foreign occupancy.
+     * @return Candidate token, or typed refusal preserving the published bank.
+     */
     [[nodiscard]] static std::expected<PreparedReplace, MuxError>
     prepareRemove(MuxState &owner, const MuxClient &client, std::span<const core::SubscriptionKey> keys, MuxWork &work,
-                  core::detail::RecordBlockError *pressure = nullptr);
+                  core::detail::RecordBlockError *pressure = nullptr, std::size_t intrinsicSiblingBytes = 0);
 
     /** Release the matching funded candidate after a downstream refusal. Stale tokens have no effect. */
     static void discard(MuxState &owner, const PreparedReplace &candidate) noexcept;
@@ -106,7 +131,7 @@ struct MuxStateAccess {
     static std::expected<PreparedReplace, MuxError>
     prepareCommand(MuxState &owner, MuxState::Command command, const MuxClient &client,
                    std::span<const core::SubscriptionRequest> requests, std::span<const core::SubscriptionKey> keys,
-                   MuxWork &work, core::detail::RecordBlockError *pressure);
+                   MuxWork &work, core::detail::RecordBlockError *pressure, std::size_t intrinsicSiblingBytes);
 };
 
 } // namespace org::ttldtor::qdcxx::mux::detail

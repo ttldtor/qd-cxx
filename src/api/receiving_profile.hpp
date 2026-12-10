@@ -9,6 +9,8 @@
 #include "qd/transport/tcp_recovery.hpp"
 
 #include "event_selection.hpp"
+#include "receiving_plan_view.hpp"
+#include "receiving_schema.hpp"
 
 #include <array>
 #include <limits>
@@ -19,6 +21,8 @@
 
 namespace org::ttldtor::qdcxx::api::detail {
 struct ReceivingRegistries;
+struct EndpointReceivingBytes;
+struct ReceivingByteNetwork;
 
 inline constexpr std::size_t RECEIVING_OWNER_POLLS_PER_TURN =
     64; ///< One shared finite protocol/queue seed across the existing worker burst.
@@ -129,7 +133,10 @@ class ReceivingSettings {
 
 /** Worker-owned immutable receiving configuration; it owns no native object or callback. */
 struct ReceivingProfile {
-    core::LocalSchema schema;           ///< Complete selected declarations, preserving validated registry provenance.
+    std::shared_ptr<const ByteReceivingCatalog> byteCatalog; ///< Existing paid dynamic metadata, absent in legacy mode.
+    std::shared_ptr<const EndpointReceivingBytes> byteOwner; ///< Persistent independent domains across source epochs.
+    std::shared_ptr<const ReceivingByteNetwork> byteNetwork; ///< One paid immutable network configuration.
+    ReceivingSchema schema;             ///< Legacy owned declarations or the byte catalog's existing immutable schema.
     ReceivingSettings endpoint;         ///< Common settings and optional validated TCP preparation.
     bool unitaryOrderSources = false;   ///< Immutable SDK source-selection policy; not an ambient process property.
     std::size_t physicalRouteCount = 0; ///< Maximum distinct physical coordinate domains per logical selector,
@@ -137,10 +144,10 @@ struct ReceivingProfile {
     core::SubscriptionFamily family;    ///< Selected existing source delivery semantics.
     transport::RecoveryOptions recoveryOptions;      ///< Explicit route and finite replay/copy reservations.
     std::vector<protocol::OutgoingRecord> blueprint; ///< Complete outgoing declarations, transferred once.
-    mux::MuxLimits interests;                        ///< Aggregate capacities for independent logical subscriptions.
-    mux::QueueLimits queueLimits;                    ///< Aggregate registration and detached-data reservations.
-    mux::ClientLimits clientLimits;                  ///< Independent per-registration reservations.
-    collectors::TickerLimits tickerLimits;           ///< Existing shared cache and independent desired views.
+    mux::MuxLimits interests{};                      ///< Aggregate capacities for independent logical subscriptions.
+    mux::QueueLimits queueLimits{};                  ///< Aggregate registration and detached-data reservations.
+    mux::ClientLimits clientLimits{};                ///< Independent per-registration reservations.
+    collectors::TickerLimits tickerLimits{};         ///< Existing shared cache and independent desired views.
     collectors::HistoryLimits historyLimits{}; ///< Real shared HISTORY source and independent desired-view backing.
     std::vector<client::PreparedSubscriptionBinding> bindings; ///< Explicit routes grouped by business type.
     std::optional<events::PreparedCandleRoutes> candleRoutes;  ///< Complete catalog of eligible Candle bindings.
@@ -154,21 +161,39 @@ struct ReceivingProfile {
     std::size_t versionBindingCount = 0; ///< Explicit schema-bound TICKER version gates.
     std::array<std::int32_t, MAXIMUM_RECEIVING_RECORDS> snapshotRetransmitRecords{};
     std::size_t snapshotRetransmitCount = 0; ///< Unconflated HISTORY records that replay each source snapshot.
-    ReceivingRoutingLimits routing;          ///< Explicit additional routing workspace and pre-allocation work charge.
+    ReceivingRoutingLimits routing{};        ///< Explicit additional routing workspace and pre-allocation work charge.
     unsigned boundKinds = 0;                 ///< Native event-type bits actually used by this endpoint's bindings.
     std::vector<ReceivingEventPlan> eventPlans;
     ///< Prepaid plans indexed by dense subsets of boundKinds, including the empty subset.
-    mux::QueueSubmitWork submitWork;         ///< One whole desired replacement admission.
-    mux::QueueWork queueWork;                ///< Identical initialization, normal and drain coordinates.
+    mux::QueueSubmitWork submitWork{};       ///< One whole desired replacement admission.
+    mux::QueueWork queueWork{};              ///< Identical initialization, normal and drain coordinates.
     mux::QueueWork historyObservationWork{}; ///< One aggregate observation seed per complete outer worker turn.
-    transport::RecoveryPreparationWork preparationWork; ///< Original recovery/writer/queue preparation seed.
-    transport::RecoveryTurnWork turnWork;               ///< Identical normal and drain owner-turn coordinates.
+    transport::RecoveryPreparationWork preparationWork{}; ///< Original recovery/writer/queue preparation seed.
+    transport::RecoveryTurnWork turnWork{};               ///< Identical normal and drain owner-turn coordinates.
 
     /** Adopt complete schema and its validated immutable endpoint.
      * @param schema Complete binary declarations, transferred without changing provenance.
      * @param endpoint Independent immutable snapshot of those declarations and finite settings.
      */
     ReceivingProfile(core::LocalSchema schema, ReceivingSettings endpoint);
+
+    /** Retain already paid declarations without copying a record, field or lookup descriptor. */
+    ReceivingProfile(std::shared_ptr<const core::LocalSchema> schema, ReceivingSettings endpoint);
+
+    /** @return Immutable bindings from the selected catalog, without copying its declarations. */
+    [[nodiscard]] std::span<const client::PreparedSubscriptionBinding> bindingView() const noexcept;
+
+    /** @param index Global binding index. @return Exact regional exchange for that binding. */
+    [[nodiscard]] char16_t bindingExchange(std::size_t index) const noexcept;
+
+    /** @param index Global binding index. @return Explicit indexed source when applicable. */
+    [[nodiscard]] std::optional<std::int32_t> bindingSource(std::size_t index) const noexcept;
+
+    /** @param index Global binding index. @return Verified time-range encoding for that binding. */
+    [[nodiscard]] HistoryRangeEncoding bindingTimeEncoding(std::size_t index) const noexcept;
+
+    /** @return Existing prepared Candle routes, or null when the catalog has no Candle mapping. */
+    [[nodiscard]] const events::PreparedCandleRoutes *candleRouteView() const noexcept;
 };
 
 /** Prepare a catalog only when the endpoint has eligible registered Candle routes. */
@@ -227,7 +252,7 @@ struct CombinedReceivingProfiles {
  * @param selection Immutable supported type set.
  * @return Borrowed complete per-type plan; throws a detached unsupported-profile error for an unknown type.
  */
-[[nodiscard]] const ReceivingEventPlan &receivingEventPlan(const ReceivingProfile &profile, EventSelection selection);
+[[nodiscard]] ReceivingPlanView receivingEventPlan(const ReceivingProfile &profile, EventSelection selection);
 
 /** Prepay and copy selected immutable binding metadata into finite caller stack backing.
  * @param profile Valid complete immutable binding catalog.
@@ -236,7 +261,7 @@ struct CombinedReceivingProfiles {
  * @param work Receiver construction credits, debited once for attempted successful copying.
  * @return False before changing output or credits if shape or finite funding is insufficient.
  */
-[[nodiscard]] bool copyReceivingBindings(const ReceivingProfile &profile, const ReceivingEventPlan &plan,
+[[nodiscard]] bool copyReceivingBindings(const ReceivingProfile &profile, const ReceivingPlanView &plan,
                                          std::span<client::PreparedSubscriptionBinding> output,
                                          client::ReceiverWork &work) noexcept;
 
@@ -270,7 +295,7 @@ void validateReceivingSymbol(const EventRegistry *registry, EventSelection selec
  * @throws std::length_error A physical string exceeds its implementation limit.
  * @throws Error INVALID_ARGUMENT if selected regional conversion cannot preserve logical membership.
  */
-void prepareReceivingSymbols(const ReceivingProfile &profile, const ReceivingEventPlan &plan,
+void prepareReceivingSymbols(const ReceivingProfile &profile, const ReceivingPlanView &plan,
                              std::span<ReceivingSymbol> symbols);
 
 /** Test one selected binding against precomputed same-kind regional/fallback metadata.

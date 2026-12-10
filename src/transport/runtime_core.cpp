@@ -443,14 +443,15 @@ void RuntimeCore::completed(bool reading, asio::error_code error, std::size_t by
 
 #endif
 
-    bool expectedPauseRead = false;
+    bool expectedOwnedReadCancellation = false;
 #ifdef _WIN32
     // ERROR_CONNECTION_ABORTED is returned by an owned closesocket cancellation on Windows.
-    expectedPauseRead = reading && pauseCancellation && closeRequested &&
-                        error == asio::error_code(ERROR_CONNECTION_ABORTED, asio::error::get_system_category());
+    expectedOwnedReadCancellation =
+        reading && (pauseCancellation || closeApplied) && closeRequested &&
+        error == asio::error_code(ERROR_CONNECTION_ABORTED, asio::error::get_system_category());
 #endif
 
-    if (error && !expectedPauseRead && (error != asio::error::operation_aborted || !closeRequested) &&
+    if (error && !expectedOwnedReadCancellation && (error != asio::error::operation_aborted || !closeRequested) &&
         (!reading || error != asio::error::eof)) {
         recordFailure(diagnostic(reading ? TcpError::READ_FAILURE : TcpError::WRITE_FAILURE,
                                  reading ? "socket-read" : "socket-write", error.value()));
@@ -939,12 +940,14 @@ RuntimeCore::create(RuntimeBootstrap::State *bootstrap, core::LocalSchema &&sche
 std::expected<std::unique_ptr<RuntimeCore>, TcpDiagnostic>
 RuntimeCore::createForSource(RuntimeBootstrap::State *bootstrap, protocol::detail::SourceSession &source,
                              protocol::LiveLimits sessionLimits, TcpOptions options, protocol::LiveWork &work,
-                             core::detail::RecordBlockError *pressure, SourceSdkEntry entry) {
+                             core::detail::RecordBlockError *pressure, SourceSdkEntry entry,
+                             std::unique_ptr<ByteEngine> codec) {
     auto configuration = source;
     configuration.pressure = pressure;
     configuration.outputPressure = false;
 
-    return createSession(bootstrap, nullptr, nullptr, sessionLimits, options, work, {}, &configuration, entry);
+    return createSession(bootstrap, nullptr, nullptr, sessionLimits, options, work, std::move(codec), &configuration,
+                         entry);
 }
 
 std::expected<std::unique_ptr<RuntimeCore>, TcpDiagnostic>
@@ -1297,9 +1300,10 @@ RuntimeCore::dnsPreparationWorkRequirement(std::size_t serverCount) noexcept {
  */
 TcpPollResult RuntimeCore::pollEngine(TcpWork &work, protocol::LiveWork &sessionWork) {
     auto *raw = session.raw();
+    const bool retryingInput = !raw && session && protocol::detail::SourceSession::retryInput(*session);
     const bool decodePaused =
-        (!raw ? sessionWork.operations == 0 : sessionWork.operations == 0 || !raw->input().empty()) &&
-        !engine->plaintext().empty();
+        retryingInput || ((!raw ? sessionWork.operations == 0 : sessionWork.operations == 0 || !raw->input().empty()) &&
+                          !engine->plaintext().empty());
 
     if (writeReady) {
 #ifndef _WIN32
@@ -1316,6 +1320,9 @@ TcpPollResult RuntimeCore::pollEngine(TcpWork &work, protocol::LiveWork &session
         return {TcpPollStatus::PROGRESS, std::nullopt};
     }
 
+    if (retryingInput && sessionWork.operations == 0)
+        return {TcpPollStatus::YIELD, std::nullopt};
+
     if (readReady && !decodePaused && (!raw || engine->plaintext().empty())) {
 #ifndef _WIN32
 
@@ -1330,7 +1337,7 @@ TcpPollResult RuntimeCore::pollEngine(TcpWork &work, protocol::LiveWork &session
         return {TcpPollStatus::PROGRESS, std::nullopt};
     }
 
-    if (!engine->plaintext().empty()) {
+    if (!engine->plaintext().empty() || retryingInput) {
         if (!engine->verified()) {
             fail(diagnostic(TcpError::INVALID_CONFIGURATION, "unverified-plaintext"));
 
@@ -1357,6 +1364,9 @@ TcpPollResult RuntimeCore::pollEngine(TcpWork &work, protocol::LiveWork &session
             engine->consumePlaintext(result.accepted);
             frameBytes += result.accepted;
             observePeak();
+
+            if (protocol::detail::SourceSession::retryInput(*session))
+                return {TcpPollStatus::YIELD, std::nullopt};
 
             if (result.status == protocol::LiveStatus::FAILED) {
                 fail({TcpError::PROTOCOL_FAILURE, "session-input", 0, session->diagnostic().error});

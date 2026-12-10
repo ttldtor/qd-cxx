@@ -74,6 +74,11 @@ class TapeFileSource {
     std::expected<void, Diagnostic> read(protocol::LiveWork &work);
 
     public:
+    /** @return This local epoch's absolute mandatory INPUT floor; zero in legacy count mode. */
+    [[nodiscard]] std::size_t fixedInputBytes() const noexcept {
+        return frameStorage_ ? frameStorage_->fixedBytes() : 0;
+    }
+
     /** Open one stable regular file, with exact schema provenance and no socket or peer state.
      * @param path Source path, borrowed during this worker-side open.
      * @param options Finite file allowances.

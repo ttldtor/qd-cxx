@@ -115,7 +115,6 @@ TEST_CASE("public single-type subscription routes every registered custom record
 
         api::RuntimeOptions runtimeOptions;
         runtimeOptions.maximumSubscriptionsPerEndpoint = 1;
-        runtimeOptions.maximumSymbolsPerSubscription = 1;
         runtimeOptions.dnsServers.push_back({{127, 0, 0, 1}});
         api::ApiRuntime runtime(runtimeOptions);
         api::EndpointOptions options;

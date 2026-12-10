@@ -736,6 +736,7 @@ TEST_CASE("HISTORY defaults activate all eight reserved views and exact resident
     runtime.dnsServers.push_back({{127, 0, 0, 1}});
     REQUIRE(runtime.maximumSubscriptionsPerEndpoint == 8);
     a::EndpointOptions options;
+    options.receivingResourcePolicy = a::ReceivingLegacyCountPolicy{};
     options.contract = a::DeliveryContract::HISTORY;
     options.eventRegistry = *registry;
     auto profile = d::prepareReceivingProfile(runtime, options, "127.0.0.1", 1234);
@@ -788,7 +789,7 @@ TEST_CASE("HISTORY defaults activate all eight reserved views and exact resident
     }
 
     // Measure actual fixed backing through the existing collector API, not a copied private sizeof formula.
-    auto sourceSchema = profile.schema;
+    auto sourceSchema = profile.schema.get();
     auto historyWork = profile.queueWork.history;
     auto collector =
         q::collectors::HistoryCollector::create(std::move(sourceSchema), profile.historyLimits,

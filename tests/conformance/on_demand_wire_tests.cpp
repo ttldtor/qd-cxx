@@ -201,7 +201,19 @@ int main() {
 
     response[offset] = static_cast<std::byte>(api::ON_DEMAND_MAXIMUM_SYMBOL);
     response.insert(response.begin() + static_cast<std::ptrdiff_t>(offset + marker.size()), extra, std::byte{'K'});
-    request.symbol.append(extra, u'K');
+    std::array<char16_t, api::ON_DEMAND_MAXIMUM_SYMBOL> maximumSymbol;
+    std::ranges::fill(maximumSymbol, u'K');
+    std::ranges::copy(std::u16string_view(u"MOCK"), maximumSymbol.begin());
+
+    {
+        AllocationScope scope;
+        request = api::OnDemandRequest(std::u16string_view(maximumSymbol.data(), maximumSymbol.size()), request.from,
+                                       request.port);
+        const auto independent = request;
+        require(allocations == 0, "bounded request construction or copying allocated symbol storage");
+        require(independent.symbol() == request.symbol(), "request copy changed the exact symbol");
+        require(independent.symbol().data() != request.symbol().data(), "request copy borrowed source text");
+    }
 
     {
         AllocationScope scope;

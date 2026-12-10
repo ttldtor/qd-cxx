@@ -52,6 +52,11 @@ struct ReceivingByteSettingsFailure {
     std::optional<client::EndpointDiagnostic> endpoint;
 };
 
+/** Resolve pure local decode/native budgets without allocating QTP output or a network settings owner. */
+[[nodiscard]] CatalogResult<client::EndpointSettings>
+prepareReceivingByteLocalSettings(const ReceivingByteProfile &profile, const RuntimeOptions &runtime,
+                                  const EndpointOptions &options);
+
 /** Build the network snapshot synchronously from explicit caller values. Additional permanent INPUT is owned by the
  * caller throughout use. */
 [[nodiscard]] std::expected<std::shared_ptr<const ReceivingByteNetwork>, ReceivingByteSettingsFailure>

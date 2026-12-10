@@ -1468,7 +1468,8 @@ struct LiveSnapshot::State {
         OwnerLedger::destroy(owner);
     }
 
-    OwnerLedger ledger; ///< Destroyed after all allocator-aware members and backing.
+    OwnerLedger ledger;                            ///< Destroyed after all allocator-aware members and backing.
+    core::detail::FundedSchemaOrigin sourceOrigin; ///< Retained after local contexts and arena backing are destroyed.
     std::size_t firstProvenancePlan =
         std::numeric_limits<std::size_t>::max(); ///< One stable representative of the snapshot's shared local identity.
     LiveArena arena;                             ///< Complete requested backing, including abandoned container growth.
@@ -1799,6 +1800,7 @@ struct LiveEvent::State {
     std::optional<TemporaryReservation> sharedReservation; ///< Serialized charge while external bytes remain retained.
     LiveSnapshot snapshot;                                 ///< Independently retained immutable peer generation.
     LiveEventKind kind;                                    ///< Whole-envelope kind.
+    bool boundContexts = false;                            ///< Unprojected provenance resides in the snapshot.
     std::shared_ptr<ReceiveRecordBatch> received;          ///< Pure network payload; wrapper release stays serialized.
     std::size_t retainedAliasBytes = 0;      ///< Already physically charged pure receive backing retained by a slice.
     std::optional<std::int32_t> messageType; ///< Original message type, absent only for an empty envelope.
@@ -1807,6 +1809,13 @@ struct LiveEvent::State {
     std::pmr::vector<LiveFieldValueView> fields; ///< Flattened stable value views.
     std::pmr::vector<LiveRecordView> records;    ///< Stable whole-frame local record views.
     std::pmr::vector<std::shared_ptr<const core::detail::SharedRecordPayload>> sharedRows;
+
+    /** Borrow the schema pinned by this bound local event.
+     * @return Snapshot-owned schema while contexts are deferred, or null for fully projected and eager events.
+     */
+    [[nodiscard]] const core::LocalSchema *boundSchema() const noexcept {
+        return boundContexts ? &snapshot.state_->fixedMetadata->schema : nullptr;
+    }
 
     /** Initialize a counted event arena without user-code execution.
      * @param storage Serialized epoch ledger.
@@ -2180,6 +2189,130 @@ detail::LocalEventOwner::create(LiveLimits limits, LiveWork &work,
     }
 }
 
+std::size_t detail::LocalEventOwner::sourcePreparationBytes() noexcept {
+    return sizeof(Storage) + sizeof(LiveSnapshot::State);
+}
+
+std::expected<detail::LocalEventOwner, LiveError>
+detail::LocalEventOwner::createForSource(const core::detail::FundedSchemaOrigin &origin,
+                                         const core::detail::RecordByteBudget &input, std::size_t permanentInputBytes,
+                                         std::size_t decodedFrameBytes, LiveLimits limits, LiveWork &work,
+                                         core::detail::RecordBlockError *pressure) {
+    using Physical = core::detail::RecordBlockError;
+
+    if (!origin.schema || !input.state() || !decodedFrameBytes)
+        return std::unexpected(Error::INVALID_CONFIGURATION);
+
+    try {
+        debit(1, work.operations);
+        const auto epochBytes = sourcePreparationBytes();
+        debit(epochBytes, work.bytes);
+        const auto capacity = input.state()->capacity;
+
+        if (!limits.owners || permanentInputBytes > capacity || epochBytes > capacity - permanentInputBytes) {
+            if (pressure)
+                *pressure = Physical::CAPACITY_EXCEEDED;
+
+            return std::unexpected(Error::RESOURCE_LIMIT);
+        }
+
+        const auto release = [](Storage *value) {
+            value->release();
+        };
+        std::unique_ptr<Storage, decltype(release)> storage(Storage::create(input, 0, limits.owners), release);
+        auto snapshot = makeOwner<LiveSnapshot::State>(*storage, 0, origin.schema->profile(), 0);
+        LocalEventOwner owner(LiveSnapshot(snapshot.release()), decodedFrameBytes);
+        owner.fixedBytes_ = permanentInputBytes + epochBytes;
+        owner.epoch_.state_->sourceOrigin = origin;
+
+        return owner;
+    } catch (core::detail::RecordBlockError failure) {
+        if (pressure)
+            *pressure = failure;
+
+        return std::unexpected(Error::RESOURCE_LIMIT);
+    } catch (const LiveStorageLimit &failure) {
+        if (pressure)
+            *pressure = failure.occupied ? Physical::WOULD_BLOCK : Physical::CAPACITY_EXCEEDED;
+
+        return std::unexpected(Error::RESOURCE_LIMIT);
+    } catch (Error error) {
+        return std::unexpected(error);
+    } catch (const std::bad_alloc &) {
+        return std::unexpected(Error::ALLOCATION_FAILURE);
+    }
+}
+
+std::expected<LiveEvent, LiveError>
+detail::LocalEventOwner::quoteForSource(std::int32_t localId, const core::RecordContext &context,
+                                        std::u16string_view symbol, std::span<const core::FieldValueView> fields,
+                                        std::optional<FieldEventTime> eventTime, LiveWork &work,
+                                        core::detail::RecordBlockError *pressure) const {
+    using Physical = core::detail::RecordBlockError;
+
+    const auto &origin = epoch_.state_->sourceOrigin;
+
+    if (!origin.schema || origin.schema->recordId(context) != std::optional{localId})
+        return std::unexpected(Error::INVALID_CONFIGURATION);
+
+    try {
+        debit(fields.size() + 1, work.visits);
+        std::size_t units = symbol.size(), opaque = 0;
+
+        for (const auto &field : fields) {
+            if (field.units)
+                units = sum(units, field.units->size());
+
+            if (field.bytes)
+                opaque = sum(opaque, field.bytes->size());
+        }
+
+        const auto measured = compactStorage(1, fields.size(), units, opaque, false, 0);
+
+        if (!measured) {
+            if (pressure)
+                *pressure = Physical::SIZE_OVERFLOW;
+
+            return std::unexpected(measured.error());
+        }
+
+        auto &storage = *epoch_.state_->ledger.lease.get();
+        const auto room = storage.physical().state()->capacity - fixedBytes_;
+
+        if (measured->totalBytes > eventBytes_ || measured->totalBytes > room) {
+            if (pressure)
+                *pressure = Physical::CAPACITY_EXCEEDED;
+
+            return std::unexpected(Error::RESOURCE_LIMIT);
+        }
+
+        struct ControlRoom {
+            Storage &storage;
+
+            ControlRoom(Storage &value, std::size_t bytes) noexcept : storage(value) {
+                storage.beginControl(bytes);
+            }
+
+            ~ControlRoom() {
+                storage.endControl();
+            }
+        } control(storage, room);
+
+        const LocalStreamRow row{localId, context, symbol, fields};
+        auto event = stream({&row, 1}, work, true, LiveDataMessage::TICKER_DATA, pressure);
+
+        if (event)
+            event->state_->records.front().fieldTime = eventTime;
+
+        return event;
+    } catch (Error error) {
+        if (pressure && error == Error::RESOURCE_LIMIT)
+            *pressure = Physical::SIZE_OVERFLOW;
+
+        return std::unexpected(error);
+    }
+}
+
 std::expected<LiveEvent, LiveError> detail::LocalEventOwner::quote(const core::RecordContext &context,
                                                                    std::u16string_view symbol,
                                                                    std::span<const core::FieldValue> fields,
@@ -2269,9 +2402,117 @@ detail::LocalEventOwner::compactStorage(std::size_t rows, std::size_t fields, st
     }
 }
 
+std::unique_ptr<LiveEvent::State> detail::LocalEventOwner::compactEvent(std::size_t rows, std::size_t fields,
+                                                                        std::size_t units, std::size_t opaque,
+                                                                        std::size_t retained, LiveDataMessage type,
+                                                                        LiveWork &work) const {
+    const auto measured = compactStorage(rows, fields, units, opaque, retained != 0, retained);
+
+    if (!measured)
+        throw measured.error();
+
+    const auto bytes = measured->arenaBytes;
+    debit(sum(measured->ownerBytes, bytes), work.bytes);
+    debit(sum(fields, rows), work.visits);
+    debit(units, work.textUnits);
+    auto event = makeOwner<LiveEvent::State>(*epoch_.state_->ledger.lease.get(), bytes, epoch_, LiveEventKind::DATA);
+    event->messageType = std::to_underlying(type);
+    event->fields.reserve(fields);
+    event->records.reserve(rows);
+
+    if (retained) {
+        event->sharedReservation.emplace(*epoch_.state_->ledger.lease.get(), retained);
+        event->sharedRows.reserve(rows);
+    }
+
+    return event;
+}
+
+std::expected<LiveEvent, LiveError> detail::LocalEventOwner::boundStream(std::span<const BoundLocalRange> ranges,
+                                                                         LiveDataMessage type, LiveWork &work) const {
+    if (ranges.empty() || !epoch_.state_ || !epoch_.state_->fixedMetadata)
+        return std::unexpected(Error::INVALID_CONFIGURATION);
+
+    try {
+        const auto &binding = epoch_.state_->fixedMetadata;
+        debit(1, work.operations);
+        std::size_t rows = 0, fields = 0, retained = 0;
+        const core::detail::BoundRecordBatch *previous = nullptr;
+
+        for (const auto &range : ranges) {
+            const auto &block = range.block;
+
+            if (!block || block->binding != binding || !block->rows || !block->metadata || !range.count ||
+                range.first >= block->count || range.count > block->count - range.first)
+                throw Error::INVALID_CONFIGURATION;
+
+            rows = sum(rows, range.count);
+
+            if (block.get() != previous) {
+                retained = sum(retained, block->rows[range.first].residentBytes());
+                previous = block.get();
+            }
+
+            for (std::size_t i = range.first; i < range.first + range.count; ++i) {
+                const auto &metadata = block->metadata[i];
+                const auto count = metadata.source.removalTime ? 0 : block->rows[i].fields().size();
+                debit(sum(count, 1), work.visits);
+
+                if (metadata.localId < 0 ||
+                    static_cast<std::size_t>(metadata.localId) >= binding->schema.records().size())
+                    throw Error::INVALID_CONFIGURATION;
+
+                fields = sum(fields, count);
+            }
+        }
+
+        // A public whole-frame view may later inspect and project every stable slot once.
+        debit(rows, work.visits);
+        auto event = compactEvent(rows, fields, 0, 0, retained, type, work);
+        event->boundContexts = true;
+
+        for (const auto &range : ranges) {
+            for (std::size_t i = range.first; i < range.first + range.count; ++i) {
+                const auto &metadata = range.block->metadata[i];
+                const auto &payload = range.block->rows[i];
+                const auto first = event->fields.size();
+
+                if (!metadata.source.removalTime) {
+                    for (const auto &field : payload.fields())
+                        event->fields.emplace_back(field.type, field.raw, field.units, field.bytes);
+                }
+
+                const auto symbol = payload.symbol();
+                const auto cipher = encoding::encodePentaSymbol(symbol);
+                event->sharedRows.emplace_back(range.block, &payload);
+                event->records.push_back({metadata.localId,
+                                          metadata.localId,
+                                          {},
+                                          symbol,
+                                          cipher ? cipher->cipher : 0,
+                                          metadata.source.flags,
+                                          {},
+                                          std::span(event->fields).subspan(first),
+                                          metadata.source.removalTime,
+                                          {}});
+            }
+        }
+
+        return LiveEvent(std::move(event));
+    } catch (Error error) {
+        return std::unexpected(error);
+    } catch (const LiveStorageLimit &) {
+        return std::unexpected(Error::RESOURCE_LIMIT);
+    } catch (const std::bad_alloc &) {
+        return std::unexpected(Error::ALLOCATION_FAILURE);
+    } catch (const std::length_error &) {
+        return std::unexpected(Error::RESOURCE_LIMIT);
+    }
+}
+
 std::expected<LiveEvent, LiveError> detail::LocalEventOwner::stream(std::span<const LocalStreamRow> rows,
-                                                                    LiveWork &work, bool compact,
-                                                                    LiveDataMessage type) const {
+                                                                    LiveWork &work, bool compact, LiveDataMessage type,
+                                                                    core::detail::RecordBlockError *pressure) const {
     if (rows.empty())
         return std::unexpected(Error::INVALID_CONFIGURATION);
 
@@ -2319,25 +2560,7 @@ std::expected<LiveEvent, LiveError> detail::LocalEventOwner::stream(std::span<co
                 }
             }
 
-            const auto measured = compactStorage(rows.size(), fields, units, opaque, retained != 0, retained);
-
-            if (!measured)
-                throw measured.error();
-
-            const auto bytes = measured->arenaBytes;
-            debit(sum(measured->ownerBytes, bytes), work.bytes);
-            debit(sum(fields, rows.size()), work.visits);
-            debit(units, work.textUnits);
-            auto event =
-                makeOwner<LiveEvent::State>(*epoch_.state_->ledger.lease.get(), bytes, epoch_, LiveEventKind::DATA);
-            event->messageType = std::to_underlying(type);
-            event->fields.reserve(fields);
-            event->records.reserve(rows.size());
-
-            if (retained) {
-                event->sharedReservation.emplace(*epoch_.state_->ledger.lease.get(), retained);
-                event->sharedRows.reserve(rows.size());
-            }
+            auto event = compactEvent(rows.size(), fields, units, opaque, retained, type, work);
 
             auto *resource = event->arena.resource();
             auto *text = units
@@ -2414,7 +2637,11 @@ std::expected<LiveEvent, LiveError> detail::LocalEventOwner::stream(std::span<co
         return LiveEvent(std::move(event));
     } catch (Error error) {
         return std::unexpected(error);
-    } catch (const LiveStorageLimit &) {
+    } catch (const LiveStorageLimit &failure) {
+        if (pressure)
+            *pressure = failure.occupied ? core::detail::RecordBlockError::WOULD_BLOCK
+                                         : core::detail::RecordBlockError::CAPACITY_EXCEEDED;
+
         return std::unexpected(Error::RESOURCE_LIMIT);
     } catch (const std::bad_alloc &) {
         return std::unexpected(Error::ALLOCATION_FAILURE);
@@ -3350,7 +3577,19 @@ std::optional<std::int32_t> LiveEvent::messageType() const noexcept {
 }
 
 std::span<const LiveRecordView> LiveEvent::records() const noexcept {
-    return state_ ? std::span<const LiveRecordView>(state_->records) : std::span<const LiveRecordView>{};
+    if (!state_)
+        return {};
+
+    if (const auto *schema = state_->boundSchema()) {
+        for (auto &row : state_->records) {
+            if (!row.context.valid())
+                row.context = schema->recordContext(row.localId);
+        }
+
+        state_->boundContexts = false;
+    }
+
+    return state_->records;
 }
 
 std::optional<LiveHeartbeat> LiveEvent::heartbeat() const noexcept {
@@ -3372,6 +3611,23 @@ std::size_t LiveEvent::residentBytes() const noexcept {
 
 bool detail::SharedRecordAccess::hasSharedRecords(const LiveEvent &event) noexcept {
     return event.state_ && !event.state_->sharedRows.empty();
+}
+
+detail::EventRecordRows detail::SharedRecordAccess::rows(const LiveEvent &event) noexcept {
+    return event.state_ ? EventRecordRows{event.state_->records, event.state_->boundSchema()} : EventRecordRows{};
+}
+
+const LiveRecordView &detail::SharedRecordAccess::publicRow(const LiveEvent &event,
+                                                            const LiveRecordView &row) noexcept {
+    const auto *schema = event.state_->boundSchema();
+
+    if (!schema || row.context.valid())
+        return row;
+
+    auto &slot = event.state_->records[static_cast<std::size_t>(&row - event.state_->records.data())];
+    slot.context = schema->recordContext(row.localId);
+
+    return slot;
 }
 
 std::span<const std::shared_ptr<const core::detail::SharedRecordPayload>>
@@ -3518,6 +3774,9 @@ void detail::SharedRecordAccess::visitRetainedBacking(const LiveEvent &event, vo
 
         if (snapshot->fixedMetadata)
             walk.binding(*snapshot->fixedMetadata);
+
+        if (snapshot->sourceOrigin.schema)
+            walk.origin(snapshot->sourceOrigin, snapshot->ledger.lease.get()->physical().state().get());
     }
 
     if (state.received) {
@@ -3729,6 +3988,10 @@ std::expected<LiveEvent, LiveError> detail::StripeEventAccess::select(const Live
             }
 
             auto copied = record;
+
+            if (const auto *schema = source.state_->boundSchema(); schema && !copied.context.valid())
+                copied.context = schema->recordContext(record.localId);
+
             copied.symbol = payload ? payload->symbol() : copyText(record.symbol);
             copied.values = {};
             copied.typedValues = std::span(result->fields).subspan(first, record.typedValues.size());
@@ -3820,6 +4083,10 @@ detail::SourceOutputQuota *detail::SourceSession::outputQuota(LiveSession &sessi
 
 bool detail::SourceSession::retryInput(const LiveSession &session) noexcept {
     return session.impl_ && session.impl_->retryFrame;
+}
+
+std::size_t detail::SourceSession::fixedInputBytes(const LiveSession &session) noexcept {
+    return session.impl_ && session.impl_->frameStorage ? session.impl_->frameStorage->fixedBytes() : 0;
 }
 
 std::expected<LiveSession, LiveError> LiveSession::createImpl(const core::LocalSchema &schema, core::LocalSchema *owned,
@@ -4284,6 +4551,43 @@ std::expected<LivePendingOutput, LiveError> LiveSession::authorize(std::u16strin
         detail::LiveAuthorization::commit(*this);
 
     return result;
+}
+
+std::expected<std::size_t, LiveError>
+detail::LiveAuthorization::sourceMaximumBytes(std::size_t tokenUnits, LiveLimits limits,
+                                              std::size_t outputFrameBytes) noexcept {
+    try {
+        constexpr std::u16string_view BASIC_PREFIX = u"Basic ";
+
+        if (tokenUnits <= BASIC_PREFIX.size() || tokenUnits > limits.protocol.text.codeUnits)
+            return std::unexpected(Error::RESOURCE_LIMIT);
+
+        // Each suffix unit can use a three-byte BMP representation.
+        const auto valueBody = sum(BASIC_PREFIX.size(), product(tokenUnits - BASIC_PREFIX.size(), 3));
+
+        if (valueBody > limits.protocol.text.bodyBytes)
+            return std::unexpected(Error::RESOURCE_LIMIT);
+
+        constexpr auto MAXIMUM = std::numeric_limits<std::size_t>::max();
+        LiveWork work{1, 1, MAXIMUM, MAXIMUM};
+        ControlWriter measure({}, work, limits.protocol.text, DESCRIBE_PROTOCOL, 0, true);
+        measure.raw(MAGIC);
+        measure.integer(1);
+        measure.text(u"authorization");
+        measure.number(static_cast<std::int64_t>(valueBody));
+        measure.messages({});
+        measure.messages({});
+        const auto body = sum(measure.bodyBytes(), valueBody);
+
+        if (body > outputFrameBytes || body > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()))
+            return std::unexpected(Error::RESOURCE_LIMIT);
+
+        const auto frame = sum(body, encoding::detail::compactLongSize(static_cast<std::int64_t>(body)));
+
+        return sum(sizeof(LivePendingOutput::State), frame);
+    } catch (Error error) {
+        return std::unexpected(error);
+    }
 }
 
 std::expected<LivePendingOutput, LiveError>

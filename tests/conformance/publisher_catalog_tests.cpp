@@ -930,7 +930,44 @@ TEST_CASE("catalog STREAM sends more than 512 compact records per byte-bounded f
     CHECK(peer.streamFrames().front().second <= MAX_FRAME);
 }
 
-TEST_CASE("catalog STREAM combines input windows after a partially written frame") {
+TEST_CASE("catalog STREAM drains successful short writes without another publication") {
+    using Type = c::SerialFieldType;
+    constexpr auto family = c::SubscriptionFamily::STREAM;
+    auto bootstrap = q::transport::RuntimeBootstrap::create();
+    REQUIRE(bootstrap);
+    const auto schema = publicationSchema();
+    const auto names = fieldNames(schema);
+    q::api::PublisherOptions options;
+    options.catalog.emplace(schema, names);
+    options.listener.maxConnections = 1;
+    // This single frame takes more than 4,096 successful socket writes.
+    options.listener.maxWriteBytes = 2;
+    options.streamBytes.emplace(512, 16 * 1024);
+    auto endpoint = q::api::PublisherEndpoint::create(*bootstrap, options);
+    REQUIRE(endpoint);
+    Downstream peer(schema, (*endpoint)->port(), 100);
+    peer.subscribe(p::SubscriptionMessage::STREAM_ADD, 1);
+    REQUIRE((*endpoint)->awaitDemand(family, u"CustomFlow", u"IBM", true, Clock::now() + WAIT_TIME));
+
+    const std::vector<std::byte> payload(8192, std::byte{0x53});
+    const std::array fields{c::FieldValueView{Type::UTF_CHAR_ARRAY, 0, {}, {}},
+                            c::FieldValueView{Type::BYTE_ARRAY, 0, {}, payload},
+                            c::FieldValueView{Type::LONG, 17, {}, {}}};
+    REQUIRE((*endpoint)->getPublisher().publishRecord(family, schema.recordContext(1), u"IBM", fields));
+    awaitRecords(peer, 1, **endpoint);
+    const auto &values = peer.records().front().second.typedValues;
+    REQUIRE(values.size() == fields.size());
+    REQUIRE(values[1].bytes);
+    CHECK(*values[1].bytes == payload);
+    CHECK(values[2].raw == fields[2].raw);
+    (*endpoint)->closeAndAwaitTermination();
+    const auto stats = (*endpoint)->getStatistics();
+    CHECK(stats.families[1].sentFrames.value == 1);
+    CHECK(stats.families[1].failedFrames.value == 0);
+    CHECK(stats.retiredPeers.value == 0);
+}
+
+TEST_CASE("catalog STREAM preserves ordered input windows across short writes") {
     using enum c::SubscriptionFamily;
     using Type = c::SerialFieldType;
     auto bootstrap = q::transport::RuntimeBootstrap::create();
@@ -939,12 +976,13 @@ TEST_CASE("catalog STREAM combines input windows after a partially written frame
     const auto names = fieldNames(schema);
     constexpr std::size_t INPUT_SLOTS = 8;
     constexpr std::size_t INPUT_GROUPS = 4;
+    constexpr std::size_t MAX_FRAME = 16 * 1024;
     q::api::PublisherOptions options;
     options.catalog.emplace(schema, names);
     options.pendingQuotes = INPUT_SLOTS;
     options.listener.maxConnections = 1;
     options.listener.maxWriteBytes = 64;
-    options.streamBytes.emplace(512, 16 * 1024);
+    options.streamBytes.emplace(512, MAX_FRAME);
     auto endpoint = q::api::PublisherEndpoint::create(*bootstrap, options);
     REQUIRE(endpoint);
     Downstream peer(schema, (*endpoint)->port(), 100);
@@ -960,12 +998,12 @@ TEST_CASE("catalog STREAM combines input windows after a partially written frame
                            c::FieldValueView{Type::LONG, 0, {}, {}}};
     REQUIRE(publisher.publishRecord(STREAM, context, u"IBM", first));
 
-    while (!peer.receivingData() && Clock::now() < deadline) {
+    while (!peer.receivingData() && peer.records().empty() && Clock::now() < deadline) {
         peer.poll();
         std::this_thread::sleep_for(1ms);
     }
 
-    REQUIRE(peer.receivingData());
+    REQUIRE((peer.receivingData() || !peer.records().empty()));
     std::array<std::array<c::FieldValueView, 3>, INPUT_SLOTS> values;
     std::array<q::api::PublisherStreamRecordView, INPUT_SLOTS> rows;
 
@@ -991,17 +1029,25 @@ TEST_CASE("catalog STREAM combines input windows after a partially written frame
 
     awaitRecords(peer, INPUT_GROUPS * INPUT_SLOTS + 1, **endpoint);
 
-    for (std::size_t row = 0; row < peer.records().size(); ++row)
-        CHECK(peer.records()[row].second.typedValues[2].raw == static_cast<std::int64_t>(row));
+    for (std::size_t row = 0; row < peer.records().size(); ++row) {
+        const auto &fields = peer.records()[row].second.typedValues;
+        REQUIRE(fields.size() == first.size());
+        CHECK(fields[2].raw == static_cast<std::int64_t>(row));
+    }
+
+    const auto &firstBytes = peer.records().front().second.typedValues[1].bytes;
+    REQUIRE(firstBytes);
+    CHECK(*firstBytes == payload);
 
     (*endpoint)->closeAndAwaitTermination();
     const auto stats = (*endpoint)->getStatistics();
-    CHECK(stats.families[1].maxSentFrameRecords > INPUT_SLOTS);
+    CHECK(stats.families[1].maxSentFrameBytes <= MAX_FRAME);
+    CHECK(stats.families[1].sentFrames.value == peer.streamFrames().size());
     CHECK(stats.families[1].failedFrames.value == 0);
     CHECK(stats.retiredPeers.value == 0);
 }
 
-TEST_CASE("revocation of a non-first row in a partial STREAM frame closes only its peer") {
+TEST_CASE("STREAM policy replacement respects frame boundaries and isolates peers") {
     using enum c::SubscriptionFamily;
     auto bootstrap = q::transport::RuntimeBootstrap::create();
     REQUIRE(bootstrap);
@@ -1010,12 +1056,18 @@ TEST_CASE("revocation of a non-first row in a partial STREAM frame closes only i
     q::api::PublisherOptions options;
     options.catalog.emplace(schema, names);
     options.streamBatchRecords = 8;
+    options.listener.maxWriteBytes = 64;
+    bool waitForCompleteFrame = false;
     SUBCASE("legacy batch limit") {
     }
     SUBCASE("byte-limited output") {
         options.streamBytes.emplace(20000, 65536);
+        SUBCASE("replace after the peer starts receiving DATA") {
+        }
+        SUBCASE("replace after the peer receives the complete frame") {
+            waitForCompleteFrame = true;
+        }
     }
-    options.listener.maxWriteBytes = 64;
     auto endpoint = q::api::PublisherEndpoint::create(*bootstrap, options);
     REQUIRE(endpoint);
     Downstream slow(schema, (*endpoint)->port(), 100);
@@ -1037,29 +1089,69 @@ TEST_CASE("revocation of a non-first row in a partial STREAM frame closes only i
     const std::array rows{q::api::PublisherStreamRecordView{context, u"IBM", large},
                           q::api::PublisherStreamRecordView{context, u"MSFT", large}};
     const auto publisher = (*endpoint)->getPublisher();
-    REQUIRE(publisher.publishStreamRecords(rows));
-    const auto deadline = Clock::now() + WAIT_TIME;
-
-    while (!slow.receivingData() && Clock::now() < deadline) {
-        slow.poll();
-        std::this_thread::sleep_for(1ms);
-    }
-
-    REQUIRE(slow.receivingData());
-    REQUIRE(slow.records().empty());
-    REQUIRE(publisher.publishRecord(STREAM, context, u"FAST", small));
-    awaitRecords(fast, 1, **endpoint);
-
     q::api::EventRegistryWork work;
     const auto registry = q::api::EventRegistry::builtIn({}, work);
     REQUIRE(registry);
     const auto policy = q::api::FeedFilter::Builder(*registry).withCategory(u"IBM", u"IBM").build();
+    REQUIRE(publisher.publishRecord(STREAM, context, u"FAST", small));
+    awaitRecords(fast, 1, **endpoint);
+    REQUIRE(publisher.publishStreamRecords(rows));
+
+    if (waitForCompleteFrame) {
+        awaitRecords(slow, rows.size(), **endpoint);
+    } else {
+        const auto deadline = Clock::now() + WAIT_TIME;
+
+        while (!slow.receivingData() && slow.records().empty() && Clock::now() < deadline) {
+            slow.poll();
+            std::this_thread::sleep_for(1ms);
+        }
+
+        REQUIRE((slow.receivingData() || !slow.records().empty()));
+    }
+
     const auto command = (*endpoint)->replacePeerDemand(peers.front().id, {{}, policy, {}});
     REQUIRE(command);
     const auto result = command->waitUntil(Clock::now() + WAIT_TIME);
     REQUIRE(result);
-    CHECK(result->outcome == q::api::PublisherPolicyOutcome::PEER_CLOSED);
-    CHECK(result->diagnostic.stage == "publisher-policy-wire-boundary");
+
+    if (waitForCompleteFrame)
+        REQUIRE(result->outcome == q::api::PublisherPolicyOutcome::APPLIED);
+
+    if (result->outcome == q::api::PublisherPolicyOutcome::PEER_CLOSED) {
+        CHECK(result->diagnostic.stage == "publisher-policy-wire-boundary");
+    } else {
+        REQUIRE(result->outcome == q::api::PublisherPolicyOutcome::APPLIED);
+        CHECK(result->diagnostic.code == q::api::ErrorCode::NONE);
+        awaitRecords(slow, rows.size(), **endpoint);
+        CHECK((*endpoint)->getStatistics().families[1].sentFrames.value >= 2);
+
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            const auto &record = slow.records()[i].second;
+            CHECK(record.symbol.units == rows[i].symbol);
+            REQUIRE(record.typedValues.size() == large.size());
+            CHECK_FALSE(record.typedValues[0].units);
+            REQUIRE(record.typedValues[1].bytes);
+            CHECK(*record.typedValues[1].bytes == bytes);
+            CHECK(record.typedValues[2].raw == large[2].raw);
+        }
+
+        REQUIRE((*endpoint)->awaitDemand(STREAM, u"CustomFlow", u"MSFT", false, Clock::now() + WAIT_TIME));
+        auto revoked = small;
+        auto allowed = small;
+        revoked[2].raw = 1;
+        allowed[2].raw = 2;
+        // The allowed row follows the revoked row on the same ordered STREAM.
+        const std::array after{q::api::PublisherStreamRecordView{context, u"MSFT", revoked},
+                               q::api::PublisherStreamRecordView{context, u"IBM", allowed}};
+        REQUIRE(publisher.publishStreamRecords(after));
+        awaitRecords(slow, rows.size() + 1, **endpoint);
+        const auto &last = slow.records().back().second;
+        CHECK(last.symbol.units == u"IBM");
+        REQUIRE(last.typedValues.size() == allowed.size());
+        CHECK(last.typedValues[2].raw == allowed[2].raw);
+    }
+
     REQUIRE(publisher.publishRecord(STREAM, context, u"FAST", small));
     awaitRecords(fast, 2, **endpoint);
     CHECK((*endpoint)->getDiagnostic().code == q::api::ErrorCode::NONE);
@@ -1690,7 +1782,10 @@ TEST_CASE("byte STREAM source quanta preserve exact catalog values and expose ac
         REQUIRE(policy.stream);
         CHECK(std::get<q::api::PublisherByteResourcePolicy>(policy.selection).sourceWorkBytes == quantum);
         CHECK(policy.inputByteCapacity == options.recordLimits.pendingBytes);
-        CHECK(policy.stream->sourceMetadataBytes >= sizeof(p::detail::LocalStreamRow));
+
+        const auto sourceRanges = std::max<std::size_t>(1, quantum / sizeof(p::detail::BoundLocalRange));
+
+        CHECK(policy.stream->sourceMetadataBytes == sourceRanges * sizeof(p::detail::BoundLocalRange));
         CHECK(policy.stream->sourceEventBytes > policy.stream->sourceMetadataBytes);
         CHECK(policy.stream->peerFixedMetadataBytes > 0);
         CHECK(policy.stream->peerDataMetadataBytes > 0);

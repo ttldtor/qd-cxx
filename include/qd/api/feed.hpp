@@ -163,7 +163,7 @@ struct RuntimeOptions {
     std::size_t maximumCallbackBytes =
         32 * 1024 * 1024; ///< Conservative logical owned packet budget, excluding host captures.
     std::optional<std::size_t> maximumRetainedBytes;
-    ///< Independent grant for byte-mode SDK-owned detached results and retainable generations.
+    ///< Independent byte-mode retained grant; omission selects 32 MiB without changing the requested value.
 };
 
 /** Existing delivery semantics selected for one high-level endpoint. */
@@ -223,7 +223,7 @@ struct ReceivingByteResourcePolicy {
 /** Named count compatibility or explicit receiving bytes. */
 using ReceivingResourcePolicy = std::variant<ReceivingLegacyCountPolicy, ReceivingByteResourcePolicy>;
 
-/** Finite shared HISTORY storage policy, separate from per-subscription delivery FIFO reservations. */
+/** Explicit legacy-count HISTORY storage policy. Byte receiving uses its independent lane and consumer grants. */
 struct HistoryReceivingOptions {
     std::size_t maximumPoints = 4096; ///< Shared distinct indexed points across all physical record/symbol partitions.
     std::size_t maximumFrames = 256;  ///< Peak retained source frames, including old plus incoming replacement.
@@ -264,10 +264,10 @@ struct VerifiedTlsOptions {
 
 /** Endpoint policy; defaults need no caller-owned queue or turn-work objects. */
 struct EndpointOptions {
-    static constexpr std::size_t MAXIMUM_BATCH_RECORDS = 4;             ///< Qualified physical callback record ceiling.
-    static constexpr std::size_t MAXIMUM_PENDING_RECORDS = 128;         ///< Qualified detached record slot ceiling.
+    static constexpr std::size_t MAXIMUM_BATCH_RECORDS = 4;             ///< Named legacy callback record ceiling.
+    static constexpr std::size_t MAXIMUM_PENDING_RECORDS = 128;         ///< Named legacy detached record slot ceiling.
     static constexpr std::size_t DEFAULT_RECEIVE_MESSAGE_BYTES = 8192;  ///< Standard incoming QTP body budget.
-    static constexpr std::size_t MAXIMUM_RECEIVE_MESSAGE_BYTES = 65536; ///< Largest supported incoming QTP body budget.
+    static constexpr std::size_t MAXIMUM_RECEIVE_MESSAGE_BYTES = 65536; ///< Named legacy maximum incoming QTP body.
     DeliveryContract contract = DeliveryContract::TICKER;               ///< Selected source contract for this endpoint.
     std::chrono::milliseconds connectTimeout{5000};                     ///< Whole native connection attempt deadline.
     std::chrono::milliseconds dnsTimeout{5000};                         ///< Whole two-family lookup deadline.
@@ -282,18 +282,18 @@ struct EndpointOptions {
     bool enableWildcard = false; ///< Explicit controlled-peer STREAM All permission; never enabled by text or peer.
     std::optional<std::chrono::milliseconds> requestedAggregationPeriod; ///< Initial server request; null asks for
                                                                          ///< server default, never an effective result.
-    HistoryReceivingOptions history;  ///< Used only by the explicit HISTORY contract; never application work credits.
+    HistoryReceivingOptions history;  ///< Legacy-count HISTORY policy; byte receiving requires these fields unchanged.
     bool unitaryOrderSources = false; ///< SDK default/plain/negative sources use unitary bid/ask pairs when true;
                                       ///< explicit sources are independent.
-    std::size_t batchRecords = MAXIMUM_BATCH_RECORDS;     ///< Maximum whole physical records per callback selection.
-    std::size_t pendingRecords = MAXIMUM_PENDING_RECORDS; ///< Detached record slots per subscription.
+    std::size_t batchRecords = MAXIMUM_BATCH_RECORDS; ///< Legacy selection ceiling; byte mode requires this default.
+    std::size_t pendingRecords = MAXIMUM_PENDING_RECORDS; ///< Legacy slot ceiling; byte mode requires this default.
     std::chrono::milliseconds aggregationPeriod{0};       ///< Local delivery cadence; zero selects immediate delivery.
     std::optional<VerifiedTlsOptions> tls; ///< Explicit verified network transport. Absence selects plain TCP.
     std::size_t maximumReceiveMessageBytes =
         DEFAULT_RECEIVE_MESSAGE_BYTES; ///< Incoming QTP type and payload bytes, excluding the length prefix.
-    ///< The legacy profile accepts 8192..65536; explicit byte configuration accepts 1..INT_MAX.
+    ///< Named legacy accepts 8192..65536; default and explicit byte receiving accept 1..INT_MAX.
     std::optional<ReceivingResourcePolicy> receivingResourcePolicy;
-    ///< Omission preserves the current count profile during migration.
+    ///< Omission selects independent byte grants. Select ReceivingLegacyCountPolicy explicitly for count compatibility.
 };
 
 /** Most recent owning observation of one fixed OnDemand source. */
@@ -891,6 +891,7 @@ class Feed final {
      * @param types Raw supported type arguments, including duplicates, borrowed only during the call.
      * @param registeredDelivery True selects owning variants; false is used only by the one-type wrapper.
      * @param timeSeries True selects verified time-series mode; false preserves ordinary admission.
+     * @param snapshotDemand True marks temporary snapshot demand, including HISTORY routing in MIXED mode.
      * @return One port with its complete immutable selection and exact listener value shape.
      */
     std::shared_ptr<detail::SubscriptionPort> createSubscriptionPort(std::span<const EventType> types,

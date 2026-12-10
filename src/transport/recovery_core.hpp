@@ -62,6 +62,23 @@ class RecoveryBackend {
      */
     virtual std::expected<void, RecoveryDiagnostic>
     prepare(RecoveryConfiguration &configuration, protocol::SubscriptionWriter &&writer, RecoveryTurnWork &work) = 0;
+
+    /** Apply the current same-epoch wire replay floor before an output operation. */
+    virtual void sourceReplayBytes(std::size_t) noexcept {
+    }
+
+    /** @return Absolute active epoch INPUT floor, excluding other epochs and reclaimable frame owners. */
+    virtual std::size_t sourceFixedInputBytes() const noexcept {
+        return 0;
+    }
+
+    /** Create a funded source using a synchronous SDK-entry gate. */
+    virtual std::expected<void, RecoveryDiagnostic> prepareSource(RecoveryConfiguration &, RecoveryTurnWork &, void *,
+                                                                  bool (*)(void *) noexcept,
+                                                                  core::detail::RecordBlockError &) {
+        return std::unexpected(RecoveryDiagnostic{RecoveryError::UNSUPPORTED_PROFILE, "source-backend"});
+    }
+
     /** Start the same prepared runtime.
      * @return Actual activation result.
      */
@@ -363,6 +380,14 @@ class RecoveryCore {
         mux::ClientLimits clientLimits, client::ReceiverWork &receiverWork, mux::QueueWork &queueWork,
         const client::detail::ReceiverPlan **observationPlan = nullptr,
         client::detail::ReceiverGrantOpen *admission = nullptr);
+    /** Borrow an adopted queue for one synchronous all-lane registration preflight.
+     * @param family Exact selected delivery family.
+     * @return Queue on its serialized owner, or null during rejection/retirement or for an absent family.
+     * The pointer must not escape this owner operation or survive a recovery mutation.
+     */
+    [[nodiscard]] mux::MuxQueue *receiverQueue(core::SubscriptionFamily family) noexcept;
+    /** @return Absolute mandatory INPUT floor of this source owner and its active epoch, or zero in legacy mode. */
+    [[nodiscard]] std::size_t receivingFixedInputBytes() const noexcept;
     /** Publish a logical desired revision across its adopted receivers before the next recovery poll. */
     [[nodiscard]] std::expected<void, mux::QueueFailure> replaceDesired(const std::array<RecoveryDesiredLane, 3> &lanes,
                                                                         std::size_t selectors, std::uint64_t revision,
@@ -427,6 +452,7 @@ class RecoveryCore {
  * @return Copied final-retirement reserve or work/overflow refusal, without consuming input owners.
  */
 [[nodiscard]] std::expected<RecoveryWork, RecoveryDiagnostic>
-admitRecoveryOwner(const RecoveryConfiguration &configuration, std::size_t ownerBytes, RecoveryWork &work) noexcept;
+admitRecoveryOwner(const RecoveryConfiguration &configuration, std::size_t ownerBytes, RecoveryWork &work,
+                   std::optional<std::size_t> heldEventBytes = {}) noexcept;
 
 } // namespace org::ttldtor::qdcxx::transport::detail

@@ -149,8 +149,8 @@ protocol::SubscriptionWriterWork writerWork(core::SchemaLimits schema, std::size
 void configure(client::EndpointBudgets &b, const SchemaShape &shape, const ReceivingByteResourcePolicy &policy,
                const EndpointOptions &options, const RuntimeOptions &runtime) {
     const auto body = options.maximumReceiveMessageBytes;
-    const auto output = *policy.output;
-    const auto envelope = protocol::detail::SourceWriter::envelopeLimit(output.frameBytes);
+    const auto output = policy.output.value_or(ReceivingOutputBytes{});
+    const auto envelope = output.frameBytes ? protocol::detail::SourceWriter::envelopeLimit(output.frameBytes) : 0;
     const auto schema = shape.bounds;
     // These count-mode owners are not constructed by SourceRecoveryProfile.
     b.desired = {};
@@ -235,6 +235,36 @@ void configure(client::EndpointBudgets &b, const SchemaShape &shape, const Recei
 }
 
 } // namespace
+
+CatalogResult<client::EndpointSettings> prepareReceivingByteLocalSettings(const ReceivingByteProfile &profile,
+                                                                          const RuntimeOptions &runtime,
+                                                                          const EndpointOptions &options) {
+    const auto *policy = policyOf(options);
+    const auto catalog =
+        receivingNetworkCatalog({profile.catalog(DeliveryContract::TICKER), profile.catalog(DeliveryContract::STREAM),
+                                 profile.catalog(DeliveryContract::HISTORY)},
+                                options.contract);
+
+    if (!policy || !catalog)
+        return std::unexpected(ByteCatalogFailure{ByteCatalogError::INVALID_INPUT});
+
+    try {
+        auto settings = client::controlledStreamSettings();
+
+        if (!settings)
+            return std::unexpected(ByteCatalogFailure{ByteCatalogError::UNSUPPORTED_PROFILE});
+
+        configure(settings->budgets, inspect(catalog->source->registry.schema()), *policy, options, runtime);
+        settings->timeouts = {options.dnsTimeout, options.connectTimeout, options.readTimeout, options.writeTimeout,
+                              options.pollInterval};
+        settings->retry = {options.maximumAttempts,
+                           options.maximumAttempts == 1 ? std::chrono::milliseconds{} : options.retryDelay};
+
+        return std::move(*settings);
+    } catch (core::detail::RecordBlockError) {
+        return std::unexpected(ByteCatalogFailure{ByteCatalogError::OVERSIZED});
+    }
+}
 
 ReceivingCatalogOwner receivingNetworkCatalog(const std::array<ReceivingCatalogOwner, 3> &families,
                                               DeliveryContract contract) noexcept {

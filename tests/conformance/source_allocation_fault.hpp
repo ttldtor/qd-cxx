@@ -126,3 +126,99 @@ void operator delete(void *memory, std::size_t, std::align_val_t) noexcept {
 void operator delete[](void *memory, std::size_t, std::align_val_t) noexcept {
     source_allocation_test::freeAligned(memory);
 }
+
+/** Route nothrow scalar storage through the same fault and deallocation family.
+ * @param bytes Requested storage size; zero retains the ordinary replacement behavior.
+ * @param tag Standard nothrow dispatch marker.
+ * @return Ordinary storage, or null after a failed allocation without propagating an exception.
+ */
+void *operator new(std::size_t bytes, const std::nothrow_t &tag) noexcept {
+    static_cast<void>(tag);
+    try {
+        return ::operator new(bytes);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+/** Route nothrow array storage through the ordinary replaced array allocator.
+ * @param bytes Complete array request, including any implementation cookie.
+ * @param tag Standard nothrow dispatch marker.
+ * @return Matching array storage, or null on allocation failure.
+ */
+void *operator new[](std::size_t bytes, const std::nothrow_t &tag) noexcept {
+    static_cast<void>(tag);
+    try {
+        return ::operator new[](bytes);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+/** Match scalar nothrow construction failure without bypassing the delete observer.
+ * @param memory Storage from the corresponding scalar nothrow allocator, or null.
+ * @param tag Standard nothrow dispatch marker.
+ */
+void operator delete(void *memory, const std::nothrow_t &tag) noexcept {
+    static_cast<void>(tag);
+    ::operator delete(memory);
+}
+
+/** Match array nothrow construction failure through the existing ordinary observer.
+ * @param memory Array allocation start, before any implementation cookie, or null.
+ * @param tag Standard nothrow dispatch marker.
+ */
+void operator delete[](void *memory, const std::nothrow_t &tag) noexcept {
+    static_cast<void>(tag);
+    ::operator delete[](memory);
+}
+
+/** Route aligned nothrow scalar storage through the same aligned fault hook.
+ * @param bytes Requested storage size, with ordinary zero-size handling.
+ * @param alignment Required allocation alignment.
+ * @param tag Standard nothrow dispatch marker.
+ * @return Matching aligned storage, or null on allocation failure.
+ */
+void *operator new(std::size_t bytes, std::align_val_t alignment, const std::nothrow_t &tag) noexcept {
+    static_cast<void>(tag);
+    try {
+        return ::operator new(bytes, alignment);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+/** Route aligned nothrow arrays through the same aligned array fault hook.
+ * @param bytes Complete array request, including any implementation cookie.
+ * @param alignment Required allocation alignment.
+ * @param tag Standard nothrow dispatch marker.
+ * @return Matching aligned array storage, or null on allocation failure.
+ */
+void *operator new[](std::size_t bytes, std::align_val_t alignment, const std::nothrow_t &tag) noexcept {
+    static_cast<void>(tag);
+    try {
+        return ::operator new[](bytes, alignment);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+/** Match aligned scalar nothrow construction failure through the platform's existing aligned free.
+ * @param memory Corresponding aligned allocation, or null.
+ * @param alignment Alignment supplied to the matching allocator.
+ * @param tag Standard nothrow dispatch marker.
+ */
+void operator delete(void *memory, std::align_val_t alignment, const std::nothrow_t &tag) noexcept {
+    static_cast<void>(tag);
+    ::operator delete(memory, alignment);
+}
+
+/** Match aligned array nothrow construction failure through the existing aligned array deleter.
+ * @param memory Array allocation start, before any implementation cookie, or null.
+ * @param alignment Alignment supplied to the matching allocator.
+ * @param tag Standard nothrow dispatch marker.
+ */
+void operator delete[](void *memory, std::align_val_t alignment, const std::nothrow_t &tag) noexcept {
+    static_cast<void>(tag);
+    ::operator delete[](memory, alignment);
+}

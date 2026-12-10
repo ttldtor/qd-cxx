@@ -114,8 +114,8 @@ function(qdcxx_receiving_default_certificate)
     endforeach()
     string(SHA256 flags_digest "${build_flags}")
     set(QDCXX_RECEIVING_DEFAULT_CERTIFICATE_INPUT "${source_digest}/${flags_digest}" CACHE INTERNAL "Fixed receiving factory source and build fingerprints")
-    if(source_digest STREQUAL "0e07e08378d59e57009a3dc6af54bcac874d8d9a980907ce146edda508c6912a" AND
-       ((profile EQUAL 1 AND flags_digest STREQUAL "abe2f64f1a746b3dee7091a4b13faf622d0485e89827e80ee555b335826650d2") OR
+    if(source_digest STREQUAL "860c5ee1282c0767fca90df78b4e1b1248c54c391c589e27bb87bec22b0c4e17" AND
+       ((profile EQUAL 1 AND (flags_digest STREQUAL "abe2f64f1a746b3dee7091a4b13faf622d0485e89827e80ee555b335826650d2" OR flags_digest STREQUAL "020f2a13dbde1b113fd5860e0cdae5efc8ded1a01c117cb3b31323f2eba652de")) OR
         (profile EQUAL 2 AND flags_digest STREQUAL "b66add6860d3e2ced4473db1c44067e8ed73a7a00c9e3737439ac008c85eb8fb")))
         target_compile_definitions(qdcxx_feed PRIVATE QDCXX_RECEIVING_DEFAULT_CERTIFICATE=${profile})
     endif()

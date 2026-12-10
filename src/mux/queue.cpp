@@ -8,6 +8,7 @@
 #include "../collectors/ticker_transaction.hpp"
 #include "../core/delivery_statistics.hpp"
 #include "../core/qualified_record_control.hpp"
+#include "../core/subscription_state_access.hpp"
 #include "../protocol/shared_record_access.hpp"
 #include "interest_transaction.hpp"
 #include "publisher_stream_batch.hpp"
@@ -19,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -183,13 +185,57 @@ struct DeletePayloadIndex {
 
 /** Detached aggregate ledger and optional immutable binding; no callbacks or native/session owners. */
 struct ContextLedger {
+    std::size_t provenanceBytes = 0; ///< Reused source identity in the physical queue quota.
+    NativeQueueLane::Context
+        provenance; ///< Declared first so every local allocation lease releases before the scalar identity.
+    std::shared_ptr<core::detail::RecordByteState> lane; ///< Pure queue backing shared across old and new endpoints.
+    core::detail::RecordByteReservation bootstrap;       ///< Remaining prepaid constructor geometry, owner turn only.
+    core::detail::RecordByteReservation *openingOwner = nullptr; ///< Stack escrow for native client-directory growth.
+    bool building = false; ///< Initial fixed requests must match their single prepaid aggregate.
+
+    /** Consume initial escrow or charge a real subsequent owner array before allocation. */
+    void admitOwner(std::size_t bytes) {
+        if (!lane) {
+            return;
+        }
+
+        if (building) {
+            if (!bootstrap.transferToAllocator(bytes)) {
+                throw QueueError::INVALID_CONFIGURATION;
+            }
+
+            return;
+        }
+
+        if (openingOwner) {
+            if (!openingOwner->transferToAllocator(bytes)) {
+                throw QueueError::INVALID_CONFIGURATION;
+            }
+
+            return;
+        }
+
+        const auto old = ownerFloor();
+
+        if (old > lane->capacity || bytes > lane->capacity - old) {
+            throw core::detail::RecordBlockError::CAPACITY_EXCEEDED;
+        }
+
+        lane->reserve(bytes);
+    }
+
+    std::size_t ownerFloor() const noexcept {
+        return fixed.load(std::memory_order_relaxed) + provenanceBytes;
+    }
+
     std::shared_ptr<const void>
         publicationBinding;                  ///< Exact fixed metadata, held through final detached allocation lease.
     std::size_t publicationBindingBytes = 0; ///< Once-held fixed/reservedBytes charge, separate from payload windows.
     std::atomic<std::size_t> references{1};  ///< Intrusive pure metadata leases.
     QueueLimits limits{};                    ///< Immutable aggregate maxima.
     std::size_t fixedCapacity = 0;           ///< Complete preflighted owner request sum.
-    std::atomic<unsigned> stop{0};           ///< Reserved aggregate admission cutoff.
+    std::atomic<std::size_t> permanentOwnerBytes{0}; ///< Published base/provenance/directory floor, excluding scratch.
+    std::atomic<unsigned> stop{0};                   ///< Reserved aggregate admission cutoff.
     std::atomic<std::size_t> fixed{sizeof(ContextLedger)}; ///< Actual requested owner blocks, including this object.
     std::atomic<std::size_t> reservedBytes{sizeof(ContextLedger)}; ///< Owner blocks plus complete generation maxima.
     std::atomic<std::size_t> generations{0};         ///< Active or caller-retained retired generation reservations.
@@ -286,8 +332,14 @@ class ContextLease {
 
     /** Free scalar metadata only after its last allocation-holding lease releases. */
     ~ContextLease() {
-        if (value_ && value_->references.fetch_sub(1) == 1)
+        if (value_ && value_->references.fetch_sub(1) == 1) {
+            const auto lane = value_->lane;
             delete value_;
+
+            if (lane) {
+                lane->used.fetch_sub(sizeof(ContextLedger), std::memory_order_relaxed);
+            }
+        }
     }
 
     /** Inspect detached metadata.
@@ -327,9 +379,18 @@ struct ClientBudget {
     ClientLimits limits{};                  ///< Immutable generation maxima.
     std::size_t fixedReservation = 0;       ///< Complete fixed/maximum reservation.
     std::size_t reservation = 0;            ///< Complete fixed/maximum reservation.
-    std::size_t fixedControlBytes = 0;  ///< Fixed client/port/context/command/result requests, excluding data arrays.
-    std::size_t dataMetadataBytes = 0;  ///< Actual complete data-slot array backing.
-    std::size_t recordCountMaximum = 0; ///< Legacy owner quota or a byte-derived representation/overflow bound.
+    core::detail::RecordByteReservation
+        queueGrant;                     ///< Native registration's slice from the lane, through final release.
+    NativeConsumerBytes::Owner logical; ///< The one detached MIXED registration, across all participating lanes.
+    std::shared_ptr<core::detail::RecordByteState>
+        sliceLane; ///< The physical lane for this registration's allocation requests.
+    std::size_t logicalFixed =
+        0; ///< Sum of this registration's irreducible fixed requests over its participating lanes.
+    NativeOpenSlice *opening = nullptr;  ///< Borrowed only during serialized construction, before the port can escape.
+    std::size_t fixedControlBytes = 0;   ///< Fixed client/port/context/command/result requests, excluding data arrays.
+    std::atomic<std::size_t> results{0}; ///< Native detached completions, including results kept by retired callers.
+    std::size_t dataMetadataBytes = 0;   ///< Actual complete data-slot array backing.
+    std::size_t recordCountMaximum = 0;  ///< Legacy owner quota or a byte-derived representation/overflow bound.
     std::atomic<std::size_t> fixedLive{sizeof(ClientBudget)}; ///< Actual requested fixed blocks, including this object.
     std::atomic<std::size_t> records{0};                      ///< Actual independent live scopes.
     std::atomic<std::size_t> recordBytes{0};                  ///< Complete charged immutable record object/arena bytes.
@@ -337,6 +398,41 @@ struct ClientBudget {
     std::atomic<std::size_t> batchBytes{0}; ///< Complete charged composite object/reference/view capacity bytes.
     bool charged = false;                   ///< Full public generation was activated.
 };
+
+/** Check the complete simultaneous request against permanent floors, independently of releasable occupancy.
+ * @param budget Exact active registration and its persistent lane/consumer accounts.
+ * @param dynamic Complete metadata overlap beyond the registration's fixed controls.
+ * @param ownerBytes Additional owner scratch concurrently allocated in the physical lane only.
+ */
+void requireMetadataCapacity(const ClientBudget &budget, std::size_t dynamic, std::size_t ownerBytes = 0) {
+    if (sum(budget.fixedControlBytes, dynamic) > budget.fixedReservation) {
+        throw QueueError::RESOURCE_LIMIT;
+    }
+
+    if (!budget.logical) {
+        if (ownerBytes && sum(budget.context->permanentOwnerBytes.load(std::memory_order_acquire),
+                              sum(budget.queueGrant.size(), ownerBytes)) > budget.context->lane->capacity) {
+            throw QueueError::RESOURCE_LIMIT;
+        }
+
+        return;
+    }
+
+    if (sum(budget.logicalFixed, dynamic) > budget.logical->metadata.capacity) {
+        throw QueueError::RESOURCE_LIMIT;
+    }
+
+    auto floor = sum(budget.context->permanentOwnerBytes.load(std::memory_order_acquire),
+                     sum(budget.fixedControlBytes, sum(dynamic, ownerBytes)));
+
+    if (budget.logical->controlLane == budget.sliceLane.get()) {
+        floor = sum(floor, *core::detail::qualifiedRecordControlBytes<NativeConsumerBytes>());
+    }
+
+    if (floor > budget.sliceLane->capacity) {
+        throw QueueError::RESOURCE_LIMIT;
+    }
+}
 
 /** Free a pure generation after all its actual blocks were deallocated.
  * @param value Detached generation, or null.
@@ -349,7 +445,16 @@ void releaseBudget(ClientBudget *value) noexcept {
     const auto limits = value->limits;
     const auto reservation = value->reservation;
     const bool charged = value->charged;
+    const auto logical = value->logical;
+    const auto sliceLane = value->sliceLane;
+    auto queueGrant = std::move(value->queueGrant);
     delete value;
+
+    if (logical) {
+        logical->metadata.used.fetch_sub(sizeof(ClientBudget), std::memory_order_relaxed);
+        sliceLane->used.fetch_sub(sizeof(ClientBudget), std::memory_order_relaxed);
+    }
+
     context->clientFixed.fetch_sub(sizeof(ClientBudget));
 
     if (!charged)
@@ -357,6 +462,13 @@ void releaseBudget(ClientBudget *value) noexcept {
 
     context->generations.fetch_sub(1);
     context->reservedBytes.fetch_sub(reservation);
+
+    if (logical) {
+        context->reservedControls.fetch_sub(2);
+
+        return;
+    }
+
     context->reservedItems.fetch_sub(limits.dataItems);
     context->reservedRecordBytes.fetch_sub(limits.recordBytes);
     context->reservedBatchOwners.fetch_sub(limits.batchOwners);
@@ -529,6 +641,24 @@ std::optional<ControlKind> controlKind(AllocationTag tag) noexcept {
     }
 }
 
+/** The pure logical metric reached by this client allocation. Returned storage stays alive through the budget lease. */
+core::detail::RecordByteState &logicalMetric(NativeConsumerBytes &owner, AllocationTag tag) noexcept {
+    switch (tag) {
+    case AllocationTag::CLIENT:
+    case AllocationTag::PORT:
+    case AllocationTag::COMPLETION:
+        return owner.metadata;
+    case AllocationTag::RECORD:
+    case AllocationTag::ARENA:
+    case AllocationTag::SLAB:
+    case AllocationTag::CLIENT_PAYLOAD:
+    case AllocationTag::STREAM_RUN:
+        return owner.records;
+    default:
+        return owner.batches;
+    }
+}
+
 /** Admit/release actual standard allocation requests without private ABI-size guesses.
  * @tparam T Actual rebound allocation element selected by the standard library.
  */
@@ -570,11 +700,14 @@ template <class T> struct QueueAllocator {
             throw QueueError::INVALID_CONFIGURATION;
 
         if (const auto kind = controlKind(scope.tag)) {
-            if (context->constructing != kind || context->requestUsed ||
-                bytes != context->controlBytes[static_cast<std::size_t>(*kind)])
+            if (bytes != context->controlBytes[static_cast<std::size_t>(*kind)] ||
+                (!context->lane && (context->constructing != kind || context->requestUsed))) {
                 throw QueueError::INVALID_CONFIGURATION;
+            }
 
-            context->requestUsed = true;
+            if (!context->lane) {
+                context->requestUsed = true;
+            }
         }
 
         auto *budget = scope.client ? &*scope.client : nullptr;
@@ -605,25 +738,47 @@ template <class T> struct QueueAllocator {
             }
         }
 
+        NativeBytePair clientBacking;
+
+        if (budget && budget->logical) {
+            auto &metric = logicalMetric(*budget->logical, scope.tag);
+
+            if (!budget->opening && &metric == &budget->logical->metadata &&
+                bytes > metric.capacity - budget->logicalFixed) {
+                throw core::detail::RecordBlockError::CAPACITY_EXCEEDED;
+            }
+
+            clientBacking = budget->opening
+                                ? budget->opening->backing.split(bytes)
+                                : NativeBytePair::reserve(budget->logical, metric, budget->sliceLane, bytes);
+        }
+
         if (scope.tag == AllocationTag::SHARED_RECORD || scope.tag == AllocationTag::SHARED_RECORD_ARRAY) {
             if (!reserve(context->recordBytes, bytes, context->limits.recordBytes))
                 throw QueueError::RESOURCE_LIMIT;
         } else if (scope.tag == AllocationTag::OWNER || scope.tag == AllocationTag::ORIGIN) {
-            if (sum(context->fixed.load(), bytes) > context->fixedCapacity)
-                throw QueueError::RESOURCE_LIMIT;
+            if (context->lane) {
+                context->admitOwner(bytes);
+                context->reservedBytes.fetch_add(bytes);
+            } else {
+                if (sum(context->fixed.load(), bytes) > context->fixedCapacity)
+                    throw QueueError::RESOURCE_LIMIT;
 
-            if (!reserve(context->reservedBytes, bytes, context->limits.residentBytes))
-                throw QueueError::RESOURCE_LIMIT;
+                if (!reserve(context->reservedBytes, bytes, context->limits.residentBytes))
+                    throw QueueError::RESOURCE_LIMIT;
+            }
 
             context->fixed.fetch_add(bytes);
         } else if (scope.tag == AllocationTag::CLIENT || scope.tag == AllocationTag::PORT ||
                    scope.tag == AllocationTag::COMPLETION) {
-            const auto next = sum(budget->fixedLive.load(), bytes);
+            if (!reserve(budget->fixedLive, bytes, budget->fixedReservation)) {
+                if (context->lane) {
+                    throw core::detail::RecordBlockError::WOULD_BLOCK;
+                }
 
-            if (next > budget->fixedReservation)
                 throw QueueError::RESOURCE_LIMIT;
+            }
 
-            budget->fixedLive.fetch_add(bytes);
             context->clientFixed.fetch_add(bytes);
         } else {
             const bool record = scope.tag == AllocationTag::RECORD || scope.tag == AllocationTag::ARENA ||
@@ -663,10 +818,17 @@ template <class T> struct QueueAllocator {
         }
 
         try {
-            if constexpr (alignof(T) > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
-                return static_cast<T *>(::operator new(bytes, std::align_val_t{alignof(T)}));
-            else
-                return static_cast<T *>(::operator new(bytes));
+            T *result;
+
+            if constexpr (alignof(T) > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
+                result = static_cast<T *>(::operator new(bytes, std::align_val_t{alignof(T)}));
+            } else {
+                result = static_cast<T *>(::operator new(bytes));
+            }
+
+            clientBacking.handToAllocator();
+
+            return result;
         } catch (...) {
             uncharge(scope, bytes, ownerCount);
             throw;
@@ -694,6 +856,11 @@ template <class T> struct QueueAllocator {
             ::operator delete(pointer, std::align_val_t{alignof(T)});
         else
             ::operator delete(pointer);
+
+        if (retained.client && retained.client->logical) {
+            logicalMetric(*retained.client->logical, retained.tag).used.fetch_sub(bytes, std::memory_order_relaxed);
+            retained.client->sliceLane->used.fetch_sub(bytes, std::memory_order_relaxed);
+        }
 
         uncharge(retained, bytes, retained.tag == AllocationTag::RECORD || retained.tag == AllocationTag::BATCH);
     }
@@ -723,6 +890,10 @@ template <class T> struct QueueAllocator {
         } else if (retained.tag == AllocationTag::OWNER || retained.tag == AllocationTag::ORIGIN) {
             context->fixed.fetch_sub(bytes);
             context->reservedBytes.fetch_sub(bytes);
+
+            if (context->lane) {
+                context->lane->used.fetch_sub(bytes, std::memory_order_relaxed);
+            }
         } else if (retained.tag == AllocationTag::CLIENT || retained.tag == AllocationTag::PORT ||
                    retained.tag == AllocationTag::COMPLETION) {
             budget->fixedLive.fetch_sub(bytes);
@@ -784,7 +955,16 @@ template <class T, class... Args> std::shared_ptr<T> shared(AllocationScope scop
     auto context = scope.context();
     const auto kind = controlKind(scope.tag);
 
-    if (!context || !kind || context->constructing)
+    if (!context || !kind)
+        throw QueueError::INVALID_CONFIGURATION;
+
+    if (context->lane) {
+        // Producer and owner may construct distinct controls concurrently. Each exact native request is
+        // checked by its own allocator against the immutable qualified type geometry.
+        return std::allocate_shared<T>(QueueAllocator<T>{std::move(scope)}, std::forward<Args>(args)...);
+    }
+
+    if (context->constructing)
         throw QueueError::INVALID_CONFIGURATION;
 
     context->constructing = kind;
@@ -1133,6 +1313,15 @@ struct QueueCompletion {
      * @param source Detached generation.
      */
     explicit QueueCompletion(BudgetLease source) : budget(std::move(source)) {
+        if (budget->context->lane) {
+            budget->results.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    ~QueueCompletion() {
+        if (budget->context->lane) {
+            budget->results.fetch_sub(1, std::memory_order_relaxed);
+        }
     }
 };
 /** Bounded copied command kind. */
@@ -1163,14 +1352,33 @@ struct QueueCommand {
     }
 };
 
+/** Stable, individually funded command. A producer can append while the serialized owner reads the head. */
+struct NativeCommand : QueueCommand {
+    Object<NativeCommand> next;
+
+    explicit NativeCommand(BudgetLease budget) : QueueCommand(std::move(budget)) {
+    }
+
+    ~NativeCommand() {
+        // Iterative teardown also covers cancellation of a long detached queue of already-completed tickets.
+        while (next) {
+            auto retired = std::move(next);
+            next = std::move(retired->next);
+        }
+    }
+};
+
 /** Producer-safe finite command/control port; no callable/source/owner. */
 struct QueuePort {
     std::atomic<RetentionRefusal> retentionRefusal{RetentionRefusal::NONE}; ///< Published by the owner before terminal.
-    BudgetLease budget;                                                     ///< Generation maxima and pure counters.
-    std::shared_ptr<const QueueOrigin> origin;                              ///< Detached exact origin.
-    std::size_t slot = 0;                             ///< Fixed internal slot, not sufficient public identity.
-    std::uint64_t generation = 0;                     ///< Non-reused public generation.
-    Vector<core::RecordContext> contexts;             ///< Fixed pure exact producer validation.
+    std::atomic<bool> streamRouting{false};    ///< Native source continuation owns the metadata window before commands.
+    BudgetLease budget;                        ///< Generation maxima and pure counters.
+    std::shared_ptr<const QueueOrigin> origin; ///< Detached exact origin.
+    std::size_t slot = 0;                      ///< Fixed internal slot, not sufficient public identity.
+    std::uint64_t generation = 0;              ///< Non-reused public generation.
+    Vector<core::RecordContext> contexts;      ///< Fixed pure exact producer validation.
+    Object<NativeCommand> firstNative;
+    NativeCommand *lastNative = nullptr;
     Vector<QueueCommand> commands;                    ///< Fixed finite ring.
     Vector<std::shared_ptr<QueueCompletion>> results; ///< Independently retained finite results.
     mutable std::mutex mutex;                         ///< Never held through user callable destruction/invocation.
@@ -1872,6 +2080,26 @@ auto controlLayout() {
         measureShared<ClientPayloadLease>(empty, std::shared_ptr<SharedQueuePayload>{}, 0),
         measureShared<StreamRun>(empty)};
 }
+
+/** Each control uses the allocator and STL specialization used by shared() below; no construction probe runs. */
+template <class T> constexpr std::size_t nativeQueueControl() {
+    constexpr auto bytes = core::detail::qualifiedAllocatorControlBytes<T, QueueAllocator<T>>();
+
+    if (!bytes) {
+        throw QueueError::INVALID_CONFIGURATION;
+    }
+
+    return *bytes;
+}
+
+auto nativeControlLayout() {
+    return std::array<std::size_t, static_cast<std::size_t>(ControlKind::COUNT)>{
+        nativeQueueControl<QueueOrigin>(),        nativeQueueControl<QueuePort>(),
+        nativeQueueControl<QueueCompletion>(),    nativeQueueControl<QueueRecord>(),
+        nativeQueueControl<QueueBatch>(),         nativeQueueControl<RecordSlab>(),
+        nativeQueueControl<SharedQueuePayload>(), nativeQueueControl<ClientPayloadLease>(),
+        nativeQueueControl<StreamRun>()};
+}
 } // namespace detail
 
 namespace {
@@ -1965,13 +2193,18 @@ submitRequests(const std::shared_ptr<detail::QueuePort> &port, detail::QueueComm
             return std::unexpected(QueueError::CLOSING);
         }
 
+        if (port->streamRouting.load(std::memory_order_acquire)) {
+            return std::unexpected(QueueError::BUSY);
+        }
+
         const auto &l = port->budget->limits;
+        const bool native = static_cast<bool>(port->budget->context->lane);
         debit(work.visits,
               sum(sum(l.commandSlots, l.resultSlots), sum(product(size, sum(port->contexts.size(), 2)), 1)));
         debit(work.bytes, sum(sizeof(detail::QueueCommand),
                               product(size, sum(sizeof(core::SubscriptionRequest), sizeof(core::SubscriptionKey)))));
 
-        if (size > l.commandEntries) {
+        if (!native && size > l.commandEntries) {
             return std::unexpected(QueueError::RESOURCE_LIMIT);
         }
 
@@ -1997,12 +2230,35 @@ submitRequests(const std::shared_ptr<detail::QueuePort> &port, detail::QueueComm
             debit(work.textUnits, key.symbol.size());
         }
 
-        if (units > l.commandSymbolUnits) {
+        if (!native && units > l.commandSymbolUnits) {
             return std::unexpected(QueueError::RESOURCE_LIMIT);
         }
 
         debit(work.textUnits, units);
         debit(work.bytes, product(units, sizeof(char16_t)));
+        detail::Object<detail::NativeCommand> node;
+        std::shared_ptr<detail::QueueCompletion> completion;
+
+        if (native) {
+            const auto control =
+                port->budget->context->controlBytes[static_cast<std::size_t>(detail::ControlKind::COMPLETION)];
+            const auto fixed = sum(sizeof(detail::NativeCommand), control);
+            const auto arrays =
+                sum(product(size, sum(sizeof(core::SubscriptionRequest), sizeof(core::SubscriptionKey))),
+                    product(units, sizeof(char16_t)));
+
+            detail::requireMetadataCapacity(*port->budget, sum(fixed, arrays));
+
+            debit(work.bytes, fixed);
+            debit(work.visits, 4);
+            node = detail::object<detail::NativeCommand>(detail::clientScope(port->budget), port->budget);
+            node->requests.resize(size);
+            node->keys.resize(size);
+            node->text.resize(units);
+            completion = detail::shared<detail::QueueCompletion>(
+                detail::clientScope(port->budget, detail::AllocationTag::COMPLETION), port->budget);
+        }
+
         std::lock_guard lock(port->mutex);
 
         if (port->stop.load(std::memory_order_acquire) || port->budget->context->stop.load() ||
@@ -2010,11 +2266,13 @@ submitRequests(const std::shared_ptr<detail::QueuePort> &port, detail::QueueComm
             return std::unexpected(QueueError::CLOSING);
         }
 
-        if (port->size == port->commands.size()) {
-            return std::unexpected(QueueError::COMMAND_LIMIT);
+        if (port->streamRouting.load(std::memory_order_acquire)) {
+            return std::unexpected(QueueError::BUSY);
         }
 
-        std::shared_ptr<detail::QueueCompletion> completion;
+        if (!native && port->size == port->commands.size()) {
+            return std::unexpected(QueueError::COMMAND_LIMIT);
+        }
 
         for (const auto &candidate : port->results) {
             if (candidate.use_count() == 1) {
@@ -2031,7 +2289,7 @@ submitRequests(const std::shared_ptr<detail::QueuePort> &port, detail::QueueComm
             return std::unexpected(QueueError::IDENTITY_EXHAUSTED);
         }
 
-        auto &command = port->commands[port->tail];
+        auto &command = native ? static_cast<detail::QueueCommand &>(*node) : port->commands[port->tail];
         std::size_t offset = 0;
 
         for (std::size_t i = 0; i < size; ++i) {
@@ -2057,10 +2315,24 @@ submitRequests(const std::shared_ptr<detail::QueuePort> &port, detail::QueueComm
         command.count = size;
         command.completion = completion;
         command.occupied = true;
-        port->tail = (port->tail + 1) % port->commands.size();
+
+        if (native) {
+            auto *last = node.get();
+            auto &link = port->lastNative ? port->lastNative->next : port->firstNative;
+            link = std::move(node);
+            port->lastNative = last;
+        } else {
+            port->tail = (port->tail + 1) % port->commands.size();
+        }
+
         ++port->size;
 
         return completion;
+    } catch (core::detail::RecordBlockError error) {
+        return std::unexpected(error == core::detail::RecordBlockError::WOULD_BLOCK ? QueueError::BUSY
+                                                                                    : QueueError::RESOURCE_LIMIT);
+    } catch (const std::bad_alloc &) {
+        return std::unexpected(QueueError::ALLOCATION_FAILURE);
     } catch (QueueError error) {
         return std::unexpected(error);
     }
@@ -2449,6 +2721,85 @@ struct MuxQueue::State {
         }
     };
 
+    /** Grow one native FIFO only when the next deliverable actually needs a slot.
+     * Keep old backing until the collector acknowledges; no fallible step follows publication of the new arrays.
+     */
+    struct FifoGrowth {
+        decltype(Client::records) records;
+        decltype(Client::remaining) remaining;
+        decltype(Client::selection) selection;
+
+        explicit FifoGrowth(Client &c)
+            : records(c.records.get_allocator()), remaining(c.remaining.get_allocator()),
+              selection(c.selection.get_allocator()) {
+        }
+
+        void prepare(Client &c, QueueWork &work) {
+            if (!c.budget->context->lane || c.size < c.records.size()) {
+                return;
+            }
+
+            const auto slotBytes = sizeof(typename decltype(records)::value_type) +
+                                   sizeof(core::DeliveryProjectionMask) + sizeof(std::uint8_t);
+            const auto count = sum(c.size, 1);
+            const auto mandatory = sum(c.budget->fixedControlBytes, product(c.mapping.size(), sizeof(Mapping)));
+
+            if (sum(mandatory, slotBytes) > c.budget->fixedReservation) {
+                throw QueueError::RESOURCE_LIMIT;
+            }
+
+            const auto bytes = product(count, slotBytes);
+            spend(work, product(count, 3), 0, 0, bytes);
+            records.resize(count);
+            remaining.resize(count);
+            selection.resize(count);
+        }
+
+        void publish(Client &c) noexcept {
+            if (records.empty()) {
+                return;
+            }
+
+            for (std::size_t i = 0; i < c.size; ++i) {
+                const auto old = (c.head + i) % c.records.size();
+                records[i] = std::move(c.records[old]);
+                remaining[i] = c.remaining[old];
+            }
+
+            c.records.swap(records);
+            c.remaining.swap(remaining);
+            c.selection.swap(selection);
+            c.head = 0;
+            c.budget->dataMetadataBytes = c.records.capacity() * sizeof(typename decltype(records)::value_type) +
+                                          c.remaining.capacity() * sizeof(core::DeliveryProjectionMask) +
+                                          c.selection.capacity() * sizeof(std::uint8_t);
+        }
+    };
+
+    /** Retire an unpublished funded interest bank when a later participating owner refuses. */
+    struct StagedInterest {
+        MuxState *owner;
+        detail::MuxStateAccess::PreparedReplace token;
+
+        StagedInterest(MuxState *mux, const detail::MuxStateAccess::PreparedReplace &staged) noexcept
+            : owner(mux), token(staged) {
+        }
+
+        StagedInterest(StagedInterest &&other) noexcept
+            : owner(std::exchange(other.owner, nullptr)), token(std::move(other.token)) {
+        }
+
+        ~StagedInterest() {
+            if (owner) {
+                detail::MuxStateAccess::discard(*owner, token);
+            }
+        }
+
+        operator const detail::MuxStateAccess::PreparedReplace &() const noexcept {
+            return token;
+        }
+    };
+
     /** Candidate kept on the stack for the uninterrupted grouped owner operation. */
     struct Replacement {
         using Stream = collectors::detail::StreamReplaceAccess;
@@ -2456,15 +2807,19 @@ struct MuxQueue::State {
         using History = collectors::detail::HistoryReplaceAccess;
         State *owner;
         Client *client;
-        detail::MuxStateAccess::PreparedReplace interest;
+        StagedInterest interest;
         std::variant<Stream::Candidate, Ticker::PreparedReplace, History::Candidate> source;
+        std::optional<detail::Vector<Mapping>> mapping;
         bool restartHistory;
         std::size_t discarded;
     };
 
     std::expected<Replacement, QueueFailure>
-    prepareReplace(Client &client, std::span<const core::SubscriptionRequest> input, QueueWork &work);
-    static void publishReplace(Replacement replacement, std::size_t selectors, std::uint64_t revision) noexcept;
+    prepareReplace(Client &client, std::span<const core::SubscriptionRequest> input, QueueWork &work,
+                   detail::QueueCommandKind kind = detail::QueueCommandKind::REPLACE,
+                   std::span<const core::SubscriptionKey> keys = {}, std::size_t commandBacking = 0);
+    static MuxChange publishReplace(Replacement replacement, std::size_t selectors, std::uint64_t revision,
+                                    bool countCommand = true) noexcept;
 
     /** Preserve fixed reservation until the actual serialized client object was deallocated. */
     struct DeleteClient {
@@ -2482,11 +2837,14 @@ struct MuxQueue::State {
     detail::ContextLease ledger;                   ///< Pure aggregate accounting outlives every requested block.
     detail::Vector<detail::ContextEntry> contexts; ///< Exact local identities; actual components own complete schemas.
     MuxState interest;                             ///< Sole authoritative desired maps/union.
-    core::SchemaIdentity schemaIdentity;           ///< Fixed exact provenance, including empty catalogs.
-    QueueCapacity capacity;                        ///< Future independently enforced component/count ceilings.
-    core::SubscriptionFamily family;               ///< Immutable source family.
-    MuxLimits interestLimits;                      ///< Actual source input/mapping capacities.
-    QueueLimits limits;                            ///< Queue-domain maxima.
+    std::size_t viewIndexBytes = 0; ///< Empty funded view request in the same INDEX as the Mux client arrays.
+    detail::NativeOpenSlice *mixedOpen =
+        nullptr;                         ///< Stack-only registration escrow, borrowed during a serialized open.
+    core::SchemaIdentity schemaIdentity; ///< Fixed exact provenance, including empty catalogs.
+    QueueCapacity capacity;              ///< Future independently enforced component/count ceilings.
+    core::SubscriptionFamily family;     ///< Immutable source family.
+    MuxLimits interestLimits;            ///< Actual source input/mapping capacities.
+    QueueLimits limits;                  ///< Queue-domain maxima.
     std::shared_ptr<const detail::QueueOrigin> origin;    ///< Fixed source/run identity.
     detail::Object<collectors::StreamCollector> stream;   ///< One actual union source.
     detail::Object<collectors::TickerCollector> ticker;   ///< One actual shared latest source.
@@ -2513,6 +2871,7 @@ struct MuxQueue::State {
     Pending pendingPhase = Pending::NONE; ///< Explicit accepted-event continuation.
     bool discardPendingSource = false;    ///< Request-only cutoff, retained through funded pending disposal.
     std::size_t pendingRecords = 0;       ///< Actual source records accepted.
+    core::detail::RecordByteReservation epochFunding;     ///< Destroyed after the queue's last native epoch lease.
     std::optional<protocol::LiveIdentity> sourceIdentity; ///< Serialized pinned actual source epoch.
     QueueState state = QueueState::OPEN;                  ///< Local context lifecycle.
     QueueCounts counts;                                   ///< Context evidence.
@@ -2587,6 +2946,307 @@ struct MuxQueue::State {
                            product(clients, sizeof(std::shared_ptr<const detail::QueueRecord>)))));
     }
 
+    /** Price only backing that cannot retire while the current STREAM participants remain active. */
+    std::size_t nativeStreamFloor(QueueWork &work) const {
+        auto bytes = sum(ledger->permanentOwnerBytes.load(std::memory_order_acquire), epochFunding.size());
+        spend(work, product(clients.size(), sum(clients.size(), 1)));
+
+        for (std::size_t i = 0; i < clients.size(); ++i) {
+            const auto &client = clients[i];
+
+            if (!client || client->closing || client->sourceClosed) {
+                continue;
+            }
+
+            const auto &budget = *client->budget;
+
+            if (!budget.logical) {
+                bytes = sum(bytes, budget.queueGrant.size());
+                continue;
+            }
+
+            bytes = sum(bytes, budget.fixedControlBytes);
+            bytes = sum(bytes, product(client->mapping.capacity(), sizeof(Mapping)));
+            bytes =
+                sum(bytes, sum(product(client->records.capacity(), sizeof(std::shared_ptr<const detail::QueueRecord>)),
+                               sum(product(client->remaining.capacity(), sizeof(core::DeliveryProjectionMask)),
+                                   product(client->selection.capacity(), sizeof(std::uint8_t)))));
+
+            if (budget.logical->controlLane != ledger->lane.get()) {
+                continue;
+            }
+
+            bool counted = false;
+
+            for (std::size_t j = 0; j < i; ++j) {
+                const auto &prior = clients[j];
+                counted = counted || (prior && !prior->closing && !prior->sourceClosed &&
+                                      prior->budget->logical == budget.logical);
+            }
+
+            if (!counted) {
+                bytes = sum(bytes, *core::detail::qualifiedRecordControlBytes<detail::NativeConsumerBytes>());
+            }
+        }
+
+        return bytes;
+    }
+
+    /** Fund physical offer-array retirement before acknowledging or discarding their borrowed source. */
+    void preflightStreamScratchRetirement(QueueWork &work) const {
+        const auto old =
+            sum(product(offers.capacity(), sizeof(decltype(offers)::value_type)),
+                sum(product(sourcePayloads.capacity(), sizeof(decltype(sourcePayloads)::value_type)),
+                    sum(product(routePins.capacity(), sizeof(decltype(routePins)::value_type)),
+                        sum(product(candidates.capacity(), sizeof(decltype(candidates)::value_type)),
+                            sum(product(candidateCounts.capacity(), sizeof(decltype(candidateCounts)::value_type)),
+                                product(routeClients.capacity(), sizeof(RouteClientCursor)))))));
+        spend(work,
+              sum(sum(offers.size(), sourcePayloads.size()),
+                  sum(sum(routePins.size(), candidates.size()), sum(candidateCounts.size(), routeClients.size()))),
+              0, 0, old);
+    }
+
+    /** Arrays cease owning storage before producer command gates can reopen. */
+    void retireStreamScratch() noexcept {
+        const auto release = [](auto &values) {
+            std::remove_reference_t<decltype(values)> empty(values.get_allocator());
+            values.swap(empty);
+        };
+        release(offers);
+        release(sourcePayloads);
+        release(routePins);
+        release(candidates);
+        release(candidateCounts);
+        release(routeClients);
+        limits.routeRecords = 0;
+    }
+
+    /** Prove whether an excluded client may lose any still-uncommitted selected source row.
+     * @param client Exact current desired owner, retained until the borrowed offer retires.
+     * @param committed Prefix already committed for this client, relative to the collector's current head.
+     * @param work Explicit traversal and interest credits; refusal leaves source and client state unchanged.
+     * @return False only after proving the whole remaining source has no current desired projection.
+     */
+    bool excludedStreamMaySelect(const Client &client, std::size_t committed, QueueWork &work) const {
+        const auto desired = interest.clientEntries(client.interest);
+
+        if (!desired)
+            throw sourceFailure(desired.error());
+
+        if (desired->empty())
+            return false;
+
+        struct Inspection {
+            const State &owner;
+            const Client &client;
+            QueueWork &work;
+            std::size_t committed;
+            std::size_t visited = 0;
+            bool selected = false;
+        } inspection{*this, client, work, committed};
+
+        const auto inspected = collectors::detail::StreamReplaceAccess::inspectPrefix(
+            *stream, stream->queuedRecords(), &inspection,
+            [](void *opaque, const protocol::LiveRecordView &record) {
+                auto &inspection = *static_cast<Inspection *>(opaque);
+
+                if (inspection.visited++ < inspection.committed || inspection.selected)
+                    return;
+
+                const core::RecordContext *context = &record.context;
+
+                if (!context->valid()) {
+                    spend(inspection.work, inspection.owner.contexts.size());
+
+                    const auto found =
+                        std::ranges::find(inspection.owner.contexts, record.localId, &detail::ContextEntry::id);
+
+                    if (found == inspection.owner.contexts.end())
+                        throw QueueError::INVALID_CONTEXT;
+
+                    context = &found->context;
+                }
+
+                const auto selected = inspection.owner.interest.selectProjections(
+                    inspection.client.interest, {*context, record.symbol}, {}, inspection.work.interest);
+
+                if (!selected)
+                    throw sourceFailure(selected.error());
+
+                inspection.selected = selected->mask != 0;
+            },
+            work.stream);
+
+        if (!inspected)
+            throw sourceFailure(inspected.error());
+
+        return inspection.selected;
+    }
+
+    /** Prepare a soft byte-work window only before an offer exists; source admission has no row-count ceiling. */
+    bool prepareNativeStreamRoute(QueueWork &work) {
+        preflightStreamScratchRetirement(work);
+        retireStreamScratch();
+
+        if (!stream->queuedRecords()) {
+            limits.routeRecords = 0;
+
+            return false;
+        }
+
+        const auto row = routeScratchBytes(clients.size());
+        const auto directory = product(clients.size(), sum(sizeof(RouteClientCursor), sizeof(std::size_t)));
+        const auto available = ledger->lane->capacity - ledger->lane->used.load(std::memory_order_relaxed);
+
+        if (sum(nativeStreamFloor(work), sum(directory, row)) > ledger->lane->capacity) {
+            throw QueueError::RESOURCE_LIMIT;
+        }
+
+        if (sum(directory, row) > available) {
+            throw core::detail::RecordBlockError::WOULD_BLOCK;
+        }
+
+        // The offer must leave room for independently paid mixed-client rows and their first callback.
+        // Standalone clients already own a complete physical queue grant.
+        struct Price {
+            State &owner;
+            QueueWork &work;
+            std::size_t available;
+            std::size_t maximum = 0;
+            std::size_t completedRows = 0;
+            bool selected = false;
+        } price{*this, work, available - directory - row};
+
+        const auto quantum = std::max<std::size_t>(1, limits.resourcePolicy->routeWorkBytes / row);
+        std::size_t pricedPrefix = quantum;
+
+        try {
+            const auto inspected = collectors::detail::StreamReplaceAccess::inspectPrefix(
+                *stream, std::min(stream->queuedRecords(), quantum), &price,
+                [](void *opaque, const protocol::LiveRecordView &record) {
+                    auto &price = *static_cast<Price *>(opaque);
+                    auto &owner = price.owner;
+                    std::size_t actual = 0;
+                    bool rowSelected = false;
+                    const auto slotBytes = sum(sizeof(std::shared_ptr<const detail::QueueRecord>),
+                                               sum(sizeof(core::DeliveryProjectionMask), sizeof(std::uint8_t)));
+
+                    for (const auto &client : owner.clients) {
+                        if (!client || client->closing || client->sourceClosed || !client->budget->logical) {
+                            continue;
+                        }
+
+                        const auto selected = owner.interest.selectProjections(
+                            client->interest, {record.context, record.symbol}, {}, price.work.interest);
+
+                        if (!selected) {
+                            throw sourceFailure(selected.error());
+                        }
+
+                        if (!selected->mask) {
+                            continue;
+                        }
+
+                        rowSelected = true;
+
+                        const auto legacy =
+                            record.typedValues.empty() ? record.values : std::span<const std::int32_t>{};
+                        const auto arena = recordArenaBytes(record.symbol, legacy, record.typedValues);
+                        const auto &control = owner.ledger->controlBytes;
+                        const auto copied = sum(control[static_cast<std::size_t>(detail::ControlKind::RECORD)], arena);
+                        const auto callback =
+                            sum(control[static_cast<std::size_t>(detail::ControlKind::BATCH)],
+                                sum(sizeof(std::shared_ptr<const detail::QueueRecord>), sizeof(MuxRecordView)));
+                        const auto delivery = sum(copied, callback);
+                        const auto &budget = *client->budget;
+
+                        // An impossible individual client is retired by routing; it cannot reject healthy siblings.
+                        if (copied > budget.logical->records.capacity || callback > budget.logical->batches.capacity ||
+                            sum(budget.fixedControlBytes, sum(product(client->mapping.size(), sizeof(Mapping)),
+                                                              slotBytes)) > budget.fixedReservation) {
+                            continue;
+                        }
+
+                        auto request = delivery;
+
+                        if (client->size == client->records.size()) {
+                            request = sum(request, product(sum(client->size, 1), slotBytes));
+                        }
+
+                        // A blocked participant cannot consume the margin needed by a reachable healthy sibling.
+                        if (request <= price.available) {
+                            actual = std::max(actual, request);
+                        }
+                    }
+
+                    price.maximum = std::max(price.maximum, actual);
+                    price.selected = price.selected || rowSelected;
+                    ++price.completedRows;
+                },
+                work.stream);
+
+            if (!inspected) {
+                throw sourceFailure(inspected.error());
+            }
+        } catch (QueueFailure failure) {
+            if (failure.error != QueueError::WORK_LIMIT || !price.completedRows)
+                throw;
+
+            // A completed price prefix can progress after lookup credits run out; the source suffix stays queued.
+            pricedPrefix = std::min(quantum, price.completedRows);
+        }
+
+        const auto fitting = (available - directory) / sum(row, price.maximum);
+        const auto window = price.selected && !price.maximum
+                                ? std::size_t{1}
+                                : std::min({stream->queuedRecords(), pricedPrefix, std::max<std::size_t>(1, fitting)});
+        const auto cells = product(clients.size(), window);
+        const auto bytes = sum(directory, product(window, row));
+        spend(work, sum(product(window, 3), sum(cells, product(clients.size(), 2))), 0, 0, product(bytes, 2));
+        core::detail::RecordByteReservation all(ledger->lane, bytes);
+
+        struct Escrow {
+            detail::ContextLedger &ledger;
+
+            ~Escrow() {
+                ledger.openingOwner = nullptr;
+            }
+        } escrow{*ledger};
+
+        ledger->openingOwner = &all;
+        decltype(offers) nextOffers(offers.get_allocator());
+        decltype(sourcePayloads) nextPayloads(sourcePayloads.get_allocator());
+        decltype(routePins) nextPins(routePins.get_allocator());
+        decltype(candidates) nextCandidates(candidates.get_allocator());
+        decltype(candidateCounts) nextCounts(candidateCounts.get_allocator());
+        decltype(routeClients) nextClients(routeClients.get_allocator());
+        nextOffers.resize(window);
+        nextPayloads.resize(window);
+        nextPins.resize(window);
+        nextCandidates.resize(cells);
+        nextCounts.resize(clients.size());
+        nextClients.resize(clients.size());
+        offers.swap(nextOffers);
+        sourcePayloads.swap(nextPayloads);
+        routePins.swap(nextPins);
+        candidates.swap(nextCandidates);
+        candidateCounts.swap(nextCounts);
+        routeClients.swap(nextClients);
+        limits.routeRecords = window;
+
+        return true;
+    }
+
+    /** Resume producer commands only after the full STREAM source continuation was acknowledged or discarded. */
+    void releaseStreamCommands() noexcept {
+        for (const auto &client : clients) {
+            if (client) {
+                client->port->streamRouting.store(false, std::memory_order_release);
+            }
+        }
+    }
+
     /** Complete fixed/control and physical-link requests, independent of payload length or source work quantum. */
     static detail::QueueClientStorageGeometry clientStorage(std::size_t contexts, std::size_t interestEntries,
                                                             const ClientLimits &limits, bool stream,
@@ -2621,6 +3281,94 @@ struct MuxQueue::State {
                 sizeof(MuxRecordView),
                 sizeof(detail::StreamRange),
                 sizeof(detail::PublisherStreamRow)};
+    }
+
+    /** Create only the currently necessary family owner. Registration, mapping and FIFO backing are admitted
+     * when their actual consumers exist. Old queues keep independent stop gates against the common lane.
+     */
+    static StateOwner createFamily(const collectors::detail::NativeFamilyCatalog &catalog,
+                                   const detail::NativeLaneByteDomains &lane, core::SubscriptionFamily family,
+                                   QueueByteResourcePolicy quanta, core::SubscriptionSelectorPolicy selector,
+                                   QueueWork &work, core::detail::RecordBlockError *pressure) {
+        if (!catalog.origin.schema || !catalog.input || !lane.queue ||
+            !collectors::detail::validNativeCollectorDomains(lane.collector) || !quanta.routeWorkBytes ||
+            !quanta.cleanupWorkBytes) {
+            throw QueueError::INVALID_CONFIGURATION;
+        }
+
+        const auto shape = detail::nativeControlLayout();
+        const auto &schema = *catalog.origin.schema;
+        const auto wrapper = family == core::SubscriptionFamily::STREAM   ? sizeof(collectors::StreamCollector)
+                             : family == core::SubscriptionFamily::TICKER ? sizeof(collectors::TickerCollector)
+                                                                          : sizeof(collectors::HistoryCollector);
+        const auto contextsBytes = product(schema.records().size(), sizeof(detail::ContextEntry));
+        const auto root = shape[static_cast<std::size_t>(detail::ControlKind::ORIGIN)];
+        const auto fixed =
+            sum(sum(sizeof(State), sizeof(detail::ContextLedger)), sum(wrapper, sum(root, contextsBytes)));
+        spend(work, sum(schema.records().size(), 4), 0, 0, fixed);
+        const auto viewBytes = core::detail::SubscriptionStateAccess::emptyIndexBytes(schema);
+
+        if (!viewBytes) {
+            throw QueueError::INVALID_CONFIGURATION;
+        }
+
+        auto opening = detail::NativeQueueLane::open(lane.queue, schema, fixed);
+        auto mux = detail::MuxStateAccess::createFunded(catalog.origin.schema, family, lane.collector.index,
+                                                        work.interest, selector, pressure);
+
+        if (!mux) {
+            throw sourceFailure(mux.error());
+        }
+
+        auto ledger = detail::ContextLease::adopt(new detail::ContextLedger);
+        ledger->lane = lane.queue;
+        ledger->provenanceBytes = core::detail::FundedSchemaFactory::identityBytes(schema);
+        ledger->provenance = std::move(opening.context);
+        ledger->bootstrap = std::move(opening.fixed);
+        (void)ledger->bootstrap.transferToAllocator(sizeof(detail::ContextLedger));
+        ledger->building = true;
+        ledger->fixedCapacity = fixed;
+        ledger->permanentOwnerBytes.store(sum(fixed, ledger->provenanceBytes), std::memory_order_relaxed);
+        ledger->controlBytes = shape;
+        auto &limits = ledger->limits;
+        const auto room = lane.queue->capacity;
+        limits.resourcePolicy = quanta;
+        limits.residentBytes = room;
+        limits.batchBytes = room;
+        limits.recordBytes = room;
+        limits.batchRecords = room / sizeof(MuxRecordView);
+        limits.cleanupRecords =
+            std::max<std::size_t>(1, quanta.cleanupWorkBytes / sizeof(std::shared_ptr<const detail::QueueRecord>));
+        limits.clients = room / sizeof(Client);
+        limits.dataItems = room / sizeof(std::shared_ptr<const detail::QueueRecord>);
+        limits.batchOwners = room / shape[static_cast<std::size_t>(detail::ControlKind::BATCH)];
+        limits.commandSlots = room / sizeof(detail::QueueCommand);
+        limits.resultSlots = room / shape[static_cast<std::size_t>(detail::ControlKind::COMPLETION)];
+        limits.controlSlots = product(limits.clients, 2);
+        const QueueCapacity capacity{sum(room, lane.queueControlBytes),
+                                     sum(lane.collector.index->capacity, lane.controlBytes),
+                                     sum(lane.collector.resident->capacity, lane.controlBytes),
+                                     limits.clients,
+                                     {}};
+        detail::QueueAllocator<State> allocator{detail::ownerScope(ledger)};
+        auto *raw = allocator.allocate(1);
+        try {
+            std::construct_at(raw, ledger, std::move(*mux), family, MuxLimits{}, limits, schema.identity(), capacity);
+        } catch (...) {
+            allocator.deallocate(raw, 1);
+            throw;
+        }
+        StateOwner result(raw);
+        result->viewIndexBytes = family == core::SubscriptionFamily::STREAM ? 0 : *viewBytes;
+        result->contexts.reserve(schema.records().size());
+
+        for (const auto &record : schema.records()) {
+            result->contexts.push_back({record.id, schema.recordContext(record.id)});
+        }
+
+        result->origin = detail::shared<detail::QueueOrigin>(detail::ownerScope(ledger, detail::AllocationTag::ORIGIN));
+
+        return result;
     }
 
     /** Reserve complete fixed owner backing before allocating arrays.
@@ -2791,7 +3539,7 @@ struct MuxQueue::State {
         auto &b = *p.budget;
         r.state = p.state.load();
         r.paused = c.paused;
-        r.fixedReservationBytes = b.fixedReservation;
+        r.fixedReservationBytes = b.logical ? b.fixedLive.load() : b.fixedReservation;
         r.queuedRecords = c.size + c.streamRange.count;
         r.recordOwners = b.records.load();
         r.recordBytes = b.recordBytes.load();
@@ -2809,6 +3557,7 @@ struct MuxQueue::State {
         std::lock_guard lock(p.mutex);
         r.resetPending = p.notice.has_value();
         r.queuedCommands = p.size;
+        r.resultSlotsInUse = b.results.load(std::memory_order_relaxed);
         r.controlSlots = 2;
 
         for (const auto &slot : p.results) {
@@ -2920,6 +3669,35 @@ struct MuxQueue::State {
      * @return Paired current mapping or null for a retired/unrequested projection.
      */
     Mapping *mapping(Client &c, core::SubscriptionKey key, QueueWork &work) {
+        if (ledger->lane && ticker) {
+            const auto *desired = ticker->desired(c.ticker);
+
+            if (!desired)
+                return nullptr;
+
+            const auto entries = desired->entries();
+            const auto comparisons = std::bit_width(entries.size());
+            // One fixed provenance check precedes the bounded key comparisons.
+            spend(work, sum(comparisons, 1), 0, product(product(key.symbol.size(), comparisons), 2));
+            const auto *entry = core::detail::SubscriptionStateAccess::find(*desired, key);
+
+            if (!entry)
+                return nullptr;
+
+            const auto position = static_cast<std::size_t>(entry - entries.data());
+
+            if (position >= c.mappingCount)
+                return nullptr;
+
+            auto &m = c.mapping[position];
+            auto current = interest.isCurrent(c.interest, m.mux, work.interest);
+
+            if (!current)
+                throw sourceFailure(current.error());
+
+            return *current ? &m : nullptr;
+        }
+
         spend(work, c.mappingCount, 0, product(c.mappingCount, key.symbol.size()));
 
         for (std::size_t i = 0; i < c.mappingCount; ++i) {
@@ -2997,6 +3775,81 @@ struct MuxQueue::State {
         return {};
     }
 
+    /** Publish local failures only after the shared HISTORY collector commits the complete source frame. */
+    void failHistoryViews() noexcept {
+        for (auto &c : clients) {
+            if (c && !c->closing && history->viewState(c->history) == collectors::HistoryViewState::FAILED) {
+                const auto failure = history->viewFailure(c->history);
+                fail(*c, {QueueError::RESOURCE_LIMIT,
+                          failure ? std::optional<QueueSourceError>{failure->cause} : std::nullopt});
+
+                if (failure) {
+                    count(c->counts.discarded, failure->pendingItemsDiscarded, c->counts.saturated);
+                    count(counts.discarded, failure->pendingItemsDiscarded, counts.saturated);
+                    c->unknownEligibility = failure->initialIncomplete || failure->unknownFollowingLoss;
+                }
+            }
+        }
+    }
+
+    /** Stage before the source relinquishes ownership. Temporary refusal lets the scheduler drain older data. */
+    void stageFamily(protocol::LiveEvent &event, QueueWork &work) {
+        core::detail::RecordBlockError pressure = core::detail::RecordBlockError::INVALID_RANGE;
+        std::optional<QueueFailure> rejected;
+
+        if (stream) {
+            const auto staged =
+                collectors::detail::StreamReplaceAccess::stage(*stream, std::move(event), work.stream, &pressure);
+
+            if (!staged) {
+                if (staged.error() == collectors::StreamError::ALLOCATION_FAILURE) {
+                    throw QueueError::ALLOCATION_FAILURE;
+                }
+
+                rejected = sourceFailure(staged.error());
+            } else {
+                pendingRecords = stream->queuedRecords();
+                pendingPhase = pendingRecords ? Pending::ROUTING : Pending::NONE;
+            }
+        } else if (ticker) {
+            const auto staged =
+                collectors::detail::TickerCollectorAccess::stage(*ticker, std::move(event), work.ticker, &pressure);
+
+            if (!staged) {
+                if (staged.error() == collectors::TickerError::ALLOCATION_FAILURE) {
+                    throw QueueError::ALLOCATION_FAILURE;
+                }
+
+                rejected = sourceFailure(staged.error());
+            }
+        } else {
+            const auto staged =
+                collectors::detail::HistoryReplaceAccess::stage(*history, std::move(event), work.history, &pressure);
+
+            if (!staged) {
+                if (staged.error().error == collectors::HistoryError::ALLOCATION_FAILURE) {
+                    throw QueueError::ALLOCATION_FAILURE;
+                }
+
+                rejected = sourceFailure(staged.error().error);
+            } else {
+                failHistoryViews();
+            }
+        }
+
+        if (rejected) {
+            if (pressure == core::detail::RecordBlockError::WOULD_BLOCK) {
+                throw QueueError::BUSY;
+            }
+
+            if (rejected->error != QueueError::WORK_LIMIT) {
+                failAll(*rejected);
+            }
+
+            throw *rejected;
+        }
+    }
+
     /** Release a sole pending event only after complete current conservative disposal preflight.
      * @param work Remaining caller work.
      * @param discarded Whether this is explicit loss rather than zero-selection/control release.
@@ -3022,6 +3875,10 @@ struct MuxQueue::State {
         };
 
         if (stream && pendingPhase == Pending::ROUTING) {
+            if (ledger->lane) {
+                preflightStreamScratchRetirement(work);
+            }
+
             // Retained pure roots can become the final backing owners after collector discard.
             // Fund that cleanup before invalidating the borrowed offer, including a WORK_LIMIT retry.
             if (routeOffer.active) {
@@ -3062,6 +3919,12 @@ struct MuxQueue::State {
             pending.reset();
             pendingRecords = 0;
             pendingPhase = Pending::NONE;
+
+            if (ledger->lane) {
+                retireStreamScratch();
+            }
+
+            releaseStreamCommands();
 
             return;
         }
@@ -3149,6 +4012,11 @@ struct MuxQueue::State {
         const auto charge = sum(
             c.port->budget->context->controlBytes[static_cast<std::size_t>(detail::ControlKind::RECORD)], arenaBytes);
         bound(charge, l.recordBytes);
+
+        if (ledger->lane && charge > l.recordBytes - c.budget->recordBytes.load(std::memory_order_relaxed)) {
+            throw core::detail::RecordBlockError::WOULD_BLOCK;
+        }
+
         spend(work, sum(fieldCount, 4), product(fieldCount, 2), product(sum(units, key.symbol.size()), 3),
               sum(product(charge, 3), product(bytes, 2)));
         auto out = detail::shared<detail::QueueRecord>(
@@ -3522,9 +4390,8 @@ struct MuxQueue::State {
             detail::clientScope(c.port->budget, detail::AllocationTag::STREAM_RUN), c.port->budget);
         run->rows.reserve(rows);
         run->payloads.reserve(pins);
-        const auto &first = input.records.front();
         run->common.family = family;
-        run->common.context = first.context;
+        run->common.context = input.context;
         run->common.symbol = input.payloads.front()->symbol();
         run->common.membership = selected.physical;
         run->common.projections = selected;
@@ -3570,9 +4437,8 @@ struct MuxQueue::State {
 
         run->payloads.reserve(payloadCount);
         previous = nullptr;
-        const auto &first = rows.front();
         run->common.family = family;
-        run->common.context = first.context;
+        run->common.context = input.context;
         run->common.symbol = input.payloads.front()->symbol();
         run->common.membership = selected.physical;
         run->common.projections = selected;
@@ -3717,6 +4583,8 @@ struct MuxQueue::State {
      * @param retainedOnly Route/select only newly constructed cached initial projections for callbacks.
      * @return Whether the phase advanced, or typed rejection without fabricated completion.
      */
+    std::expected<bool, QueueFailure> callbackNativeFamily(Client &c, QueueWork &work, bool retainedOnly,
+                                                           detail::QueuePreOfferWork turnStart);
     std::expected<bool, QueueFailure> callback(Client &c, QueueWork &work, bool retainedOnly,
                                                detail::QueuePreOfferWork turnStart);
     /** Apply or cancel one whole accepted ordinary command.
@@ -3798,6 +4666,129 @@ std::expected<MuxQueue, QueueFailure> MuxQueue::createStream(const core::LocalSc
         return std::unexpected(e);
     } catch (QueueError e) {
         return std::unexpected(QueueFailure{e, {}});
+    } catch (const std::bad_alloc &) {
+        return std::unexpected(QueueFailure{QueueError::ALLOCATION_FAILURE, {}});
+    }
+}
+
+std::expected<MuxQueue, QueueFailure>
+detail::QueueReplaceAccess::createStreamBytes(const collectors::detail::NativeFamilyCatalog &catalog,
+                                              const NativeLaneByteDomains &lane,
+                                              core::SubscriptionSelectorPolicy policy, QueueByteResourcePolicy quanta,
+                                              QueueWork &work, core::detail::RecordBlockError *pressure) {
+    try {
+        debit(work.operations, 1);
+        auto state = MuxQueue::State::createFamily(catalog, lane, core::SubscriptionFamily::STREAM, quanta, policy,
+                                                   work, pressure);
+        auto collector = collectors::detail::StreamReplaceAccess::createBytes(catalog, lane.collector, policy,
+                                                                              work.stream, pressure);
+
+        if (!collector) {
+            return std::unexpected(sourceFailure(collector.error()));
+        }
+
+        state->stream =
+            detail::object<collectors::StreamCollector>(detail::ownerScope(state->ledger), std::move(*collector));
+
+        if (state->ledger->bootstrap.size() || state->ledger->fixed.load() != state->ledger->fixedCapacity) {
+            throw QueueError::INVALID_CONFIGURATION;
+        }
+
+        state->ledger->building = false;
+
+        return MuxQueue(std::move(state));
+    } catch (core::detail::RecordBlockError error) {
+        if (pressure) {
+            *pressure = error;
+        }
+
+        return std::unexpected(QueueFailure{QueueError::RESOURCE_LIMIT, {}});
+    } catch (QueueFailure failure) {
+        return std::unexpected(failure);
+    } catch (QueueError error) {
+        return std::unexpected(QueueFailure{error, {}});
+    } catch (const std::bad_alloc &) {
+        return std::unexpected(QueueFailure{QueueError::ALLOCATION_FAILURE, {}});
+    }
+}
+
+std::expected<MuxQueue, QueueFailure>
+detail::QueueReplaceAccess::createTickerBytes(const collectors::detail::NativeFamilyCatalog &catalog,
+                                              const NativeLaneByteDomains &lane, collectors::TickerOptions options,
+                                              QueueByteResourcePolicy quanta, QueueWork &work,
+                                              core::detail::RecordBlockError *pressure) {
+    try {
+        debit(work.operations, 1);
+        auto state = MuxQueue::State::createFamily(catalog, lane, core::SubscriptionFamily::TICKER, quanta,
+                                                   options.selectorPolicy, work, pressure);
+        auto collector = collectors::detail::TickerCollectorAccess::createBytes(catalog, lane.collector, options,
+                                                                                work.ticker, pressure);
+
+        if (!collector) {
+            return std::unexpected(sourceFailure(collector.error()));
+        }
+
+        state->ticker =
+            detail::object<collectors::TickerCollector>(detail::ownerScope(state->ledger), std::move(*collector));
+
+        if (state->ledger->bootstrap.size() || state->ledger->fixed.load() != state->ledger->fixedCapacity) {
+            throw QueueError::INVALID_CONFIGURATION;
+        }
+
+        state->ledger->building = false;
+
+        return MuxQueue(std::move(state));
+    } catch (core::detail::RecordBlockError error) {
+        if (pressure) {
+            *pressure = error;
+        }
+
+        return std::unexpected(QueueFailure{QueueError::RESOURCE_LIMIT, {}});
+    } catch (QueueFailure failure) {
+        return std::unexpected(failure);
+    } catch (QueueError error) {
+        return std::unexpected(QueueFailure{error, {}});
+    } catch (const std::bad_alloc &) {
+        return std::unexpected(QueueFailure{QueueError::ALLOCATION_FAILURE, {}});
+    }
+}
+
+std::expected<MuxQueue, QueueFailure>
+detail::QueueReplaceAccess::createHistoryBytes(const collectors::detail::NativeFamilyCatalog &catalog,
+                                               const NativeLaneByteDomains &lane, collectors::HistoryOptions options,
+                                               QueueByteResourcePolicy quanta, QueueWork &work,
+                                               core::detail::RecordBlockError *pressure) {
+    try {
+        debit(work.operations, 1);
+        auto state = MuxQueue::State::createFamily(catalog, lane, core::SubscriptionFamily::HISTORY, quanta,
+                                                   options.selectorPolicy, work, pressure);
+        auto collector = collectors::detail::HistoryReplaceAccess::createBytes(catalog, lane.collector, options,
+                                                                               work.history, pressure);
+
+        if (!collector) {
+            return std::unexpected(sourceFailure(collector.error().error));
+        }
+
+        state->history =
+            detail::object<collectors::HistoryCollector>(detail::ownerScope(state->ledger), std::move(*collector));
+
+        if (state->ledger->bootstrap.size() || state->ledger->fixed.load() != state->ledger->fixedCapacity) {
+            throw QueueError::INVALID_CONFIGURATION;
+        }
+
+        state->ledger->building = false;
+
+        return MuxQueue(std::move(state));
+    } catch (core::detail::RecordBlockError error) {
+        if (pressure) {
+            *pressure = error;
+        }
+
+        return std::unexpected(QueueFailure{QueueError::RESOURCE_LIMIT, {}});
+    } catch (QueueFailure failure) {
+        return std::unexpected(failure);
+    } catch (QueueError error) {
+        return std::unexpected(QueueFailure{error, {}});
     } catch (const std::bad_alloc &) {
         return std::unexpected(QueueFailure{QueueError::ALLOCATION_FAILURE, {}});
     }
@@ -3907,7 +4898,17 @@ std::expected<MuxHandle, QueueFailure> MuxQueue::openImpl(ClientLimits limits,
             throw QueueError::CLOSING;
         }
 
+        if (s.ledger->lane && s.stream && s.pendingPhase == State::Pending::ROUTING) {
+            throw QueueError::BUSY;
+        }
+
         const bool bytePolicy = s.limits.resourcePolicy.has_value();
+        const bool native = static_cast<bool>(s.ledger->lane);
+
+        if (native &&
+            (limits.commandEntries || limits.commandSymbolUnits || limits.resultSlots || limits.commandSlots)) {
+            throw QueueError::INVALID_CONFIGURATION;
+        }
 
         if (bytePolicy) {
             requirePolicySetting(!limits.dataItems, QueueResourceSetting::CLIENT_DATA_ITEMS);
@@ -3938,7 +4939,7 @@ std::expected<MuxHandle, QueueFailure> MuxQueue::openImpl(ClientLimits limits,
             }
         }
 
-        if (slot == s.clients.size()) {
+        if (slot == s.clients.size() && !native) {
             throw QueueError::RESOURCE_LIMIT;
         }
 
@@ -3969,13 +4970,14 @@ std::expected<MuxHandle, QueueFailure> MuxQueue::openImpl(ClientLimits limits,
                     : std::min(s.limits.batchRecords, (limits.batchBytes - batchControl) / sizeof(MuxRecordView));
         }
 
-        const auto streamSlots = streamSlotBytes ? limits.dataItems : 0;
-        const auto dataBacking = product(limits.dataItems, dataSlotBytes);
+        const auto initialItems = native ? 0 : limits.dataItems;
+        const auto streamSlots = streamSlotBytes ? initialItems : 0;
+        const auto dataBacking = product(initialItems, dataSlotBytes);
         fixed = sum(fixedControl, dataBacking);
         const auto metadataReservation = bytePolicy ? limits.metadataBytes : fixed;
-        const auto reservation = sum(metadataReservation, sum(limits.recordBytes, limits.batchBytes));
+        const auto reservation = s.mixedOpen ? 0 : sum(metadataReservation, sum(limits.recordBytes, limits.batchBytes));
         const auto initializedSlots = sum(
-            sum(sum(s.interestLimits.entries, product(limits.dataItems, 3)), streamSlots),
+            sum(sum(s.interestLimits.entries, product(initialItems, 3)), streamSlots),
             sum(product(limits.commandSlots, sum(product(limits.commandEntries, 2), sum(limits.commandSymbolUnits, 1))),
                 sum(product(limits.resultSlots, 2), s.contexts.size())));
         constexpr std::size_t fixedPortObjects = 3; ///< Client, budget and port object initialization/disposal.
@@ -3985,6 +4987,36 @@ std::expected<MuxHandle, QueueFailure> MuxQueue::openImpl(ClientLimits limits,
                   product(sum(fixedPortObjects, reservationAxes), 2)),
               0, product(limits.commandSlots, limits.commandSymbolUnits),
               sum(product(sum(fixed, sizeof(detail::ContextLedger)), 2), sizeof(State)));
+
+        detail::Vector<State::ClientOwner> added(s.clients.get_allocator());
+        detail::Vector<std::size_t> discards(s.resetDiscards.get_allocator());
+        core::detail::RecordByteReservation nativeGrant;
+
+        if (native) {
+            const auto grows = slot == s.clients.size();
+            const auto count = grows ? sum(slot, 1) : 0;
+            const auto axes = product(count, sum(sizeof(State::ClientOwner), sizeof(std::size_t)));
+
+            if (sum(sum(s.ledger->ownerFloor(), axes), reservation) > s.ledger->lane->capacity) {
+                throw core::detail::RecordBlockError::CAPACITY_EXCEEDED;
+            }
+
+            if (!s.mixedOpen) {
+                nativeGrant = core::detail::RecordByteReservation(s.ledger->lane, reservation);
+            }
+
+            if (grows) {
+                spend(work, product(count, 2), 0, 0, axes);
+                added.resize(count);
+                discards.resize(count);
+            }
+
+            const auto arena = limits.recordBytes - layout[static_cast<std::size_t>(detail::ControlKind::RECORD)];
+            limits.recordFields = arena / sizeof(std::int32_t);
+            limits.recordSymbolUnits = limits.recordFieldUnits = arena / sizeof(char16_t);
+            limits.recordByteUnits = limits.recordArenaBytes = arena;
+            limits.compactRecordArena = true;
+        }
 
         struct Charge {
             std::atomic<std::size_t> *counter;
@@ -4002,6 +5034,13 @@ std::expected<MuxHandle, QueueFailure> MuxQueue::openImpl(ClientLimits limits,
                                        {&l.reservedCommands, limits.commandSlots, s.limits.commandSlots},
                                        {&l.reservedResults, limits.resultSlots, s.limits.resultSlots},
                                        {&l.reservedControls, 2, s.limits.controlSlots}}};
+
+        if (s.mixedOpen) {
+            // Generation and terminal control ownership remain local. All data and metadata bytes follow real requests.
+            for (std::size_t axis = 2; axis + 1 < charges.size(); ++axis) {
+                charges[axis].amount = 0;
+            }
+        }
 
         struct Rollback {
             std::array<Charge, 9> &charges;
@@ -4022,9 +5061,29 @@ std::expected<MuxHandle, QueueFailure> MuxQueue::openImpl(ClientLimits limits,
             charge.done = true;
         }
 
+        detail::NativeBytePair budgetBacking;
+
+        if (s.mixedOpen) {
+            if (s.mixedOpen->backing.consumer.size() != fixed) {
+                throw QueueError::INVALID_CONFIGURATION;
+            }
+
+            budgetBacking = s.mixedOpen->backing.split(sizeof(detail::ClientBudget));
+        }
+
         auto *rawBudget = new detail::ClientBudget;
+        budgetBacking.handToAllocator();
         auto budget = detail::BudgetLease::adopt(rawBudget);
         budget->context = s.ledger;
+
+        if (s.mixedOpen) {
+            budget->logical = s.mixedOpen->consumer;
+            budget->sliceLane = s.mixedOpen->physical;
+            budget->opening = s.mixedOpen;
+            budget->logicalFixed = s.mixedOpen->fixedTotal;
+        }
+
+        budget->queueGrant = std::move(nativeGrant);
         budget->limits = limits;
         budget->fixedReservation = metadataReservation;
         budget->reservation = reservation;
@@ -4076,11 +5135,15 @@ std::expected<MuxHandle, QueueFailure> MuxQueue::openImpl(ClientLimits limits,
         c->preOffer = preparation;
         c->publisherStream = publisherStream;
         c->statistics = consumer->deliveryStatistics();
-        c->interest = s.fixedClients[slot];
-        c->records.resize(limits.dataItems);
+
+        if (!native) {
+            c->interest = s.fixedClients[slot];
+        }
+
+        c->records.resize(initialItems);
         c->streamRange.ranges.resize(streamSlots);
-        c->selection.resize(limits.dataItems);
-        c->remaining.resize(limits.dataItems);
+        c->selection.resize(initialItems);
+        c->remaining.resize(initialItems);
         c->mapping.resize(s.interestLimits.entries);
         c->desiredRevision = s.interest.revision();
         c->mappingRevision = c->desiredRevision;
@@ -4089,12 +5152,100 @@ std::expected<MuxHandle, QueueFailure> MuxQueue::openImpl(ClientLimits limits,
         if (budget->fixedLive.load() != fixed)
             throw QueueError::INVALID_CONFIGURATION;
 
+        if (s.mixedOpen && s.mixedOpen->backing.consumer.size()) {
+            throw QueueError::INVALID_CONFIGURATION;
+        }
+
+        budget->opening = nullptr;
         budget = {};
         c->fixedReferences =
             c->budget->references
                 .load(); // This is the final fallible component operation; no published MUX mutation needs rollback.
 
-        if (s.ticker) {
+        if (native) {
+            struct ViewOpen {
+                State &owner;
+                State::Client &client;
+                QueueWork &work;
+                std::optional<QueueFailure> failure;
+                core::detail::RecordBlockError pressure = core::detail::RecordBlockError::INVALID_RANGE;
+            } operation{s, *c, work};
+
+            const auto createView = [](void *argument, const MuxClient &,
+                                       bool &retryIndex) noexcept -> std::expected<void, MuxError> {
+                auto &op = *static_cast<ViewOpen *>(argument);
+                op.failure.reset();
+                op.pressure = core::detail::RecordBlockError::INVALID_RANGE;
+
+                if (op.owner.stream) {
+                    return {};
+                } else if (op.owner.ticker) {
+                    auto view = collectors::detail::TickerCollectorAccess::open(
+                        *op.owner.ticker, op.work.ticker, op.client.statistics, &op.pressure, &retryIndex);
+
+                    if (view) {
+                        op.client.ticker = std::move(*view);
+
+                        return {};
+                    }
+
+                    if (!retryIndex) {
+                        op.failure = view.error() == collectors::TickerError::ALLOCATION_FAILURE
+                                         ? QueueFailure{QueueError::ALLOCATION_FAILURE, {}}
+                                         : sourceFailure(view.error());
+                    }
+                } else {
+                    auto view = collectors::detail::HistoryReplaceAccess::open(
+                        *op.owner.history, {true}, op.work.history, &op.pressure, &retryIndex);
+
+                    if (view) {
+                        op.client.history = std::move(*view);
+
+                        return {};
+                    }
+
+                    if (!retryIndex) {
+                        const bool allocation =
+                            view.error().error == collectors::HistoryError::ALLOCATION_FAILURE ||
+                            view.error().subscriptionError == core::SubscriptionError::ALLOCATION_FAILURE;
+                        op.failure = allocation ? QueueFailure{QueueError::ALLOCATION_FAILURE, {}}
+                                                : sourceFailure(view.error().error);
+                    }
+                }
+
+                return std::unexpected(MuxError::INVALID_STATE);
+            };
+            auto muxPressure = core::detail::RecordBlockError::INVALID_RANGE;
+            auto token = detail::MuxStateAccess::createClientWith(s.interest, work.interest, &operation, createView,
+                                                                  s.viewIndexBytes, &muxPressure);
+
+            if (!token) {
+                if (muxPressure == core::detail::RecordBlockError::WOULD_BLOCK ||
+                    operation.pressure == core::detail::RecordBlockError::WOULD_BLOCK && operation.failure) {
+                    throw QueueError::BUSY;
+                }
+
+                if (token.error() == MuxError::ALLOCATION_FAILURE) {
+                    throw QueueError::ALLOCATION_FAILURE;
+                }
+
+                throw operation.failure.value_or(sourceFailure(token.error()));
+            }
+
+            c->interest = std::move(*token);
+            c->desiredRevision = s.interest.revision();
+            c->mappingRevision = c->desiredRevision;
+
+            if (!added.empty()) {
+                std::move(s.clients.begin(), s.clients.end(), added.begin());
+                s.clients.swap(added);
+                s.resetDiscards.swap(discards);
+                s.ledger->permanentOwnerBytes.store(sum(sum(s.ledger->fixedCapacity, s.ledger->provenanceBytes),
+                                                        sum(product(s.clients.capacity(), sizeof(State::ClientOwner)),
+                                                            product(s.resetDiscards.capacity(), sizeof(std::size_t)))),
+                                                    std::memory_order_release);
+            }
+        } else if (s.ticker) {
             auto view = s.ticker->openObservedView(work.ticker, c->statistics);
 
             if (!view) {
@@ -4104,7 +5255,7 @@ std::expected<MuxHandle, QueueFailure> MuxQueue::openImpl(ClientLimits limits,
             c->ticker = std::move(*view);
         }
 
-        if (s.history) {
+        if (!native && s.history) {
             auto view = s.history->openView({true}, work.history);
 
             if (!view) {
@@ -4121,6 +5272,9 @@ std::expected<MuxHandle, QueueFailure> MuxQueue::openImpl(ClientLimits limits,
         s.clients[slot] = std::move(c);
 
         return MuxHandle(std::move(port));
+    } catch (core::detail::RecordBlockError error) {
+        return std::unexpected(QueueFailure{
+            error == core::detail::RecordBlockError::WOULD_BLOCK ? QueueError::BUSY : QueueError::RESOURCE_LIMIT, {}});
     } catch (QueueFailure e) {
         return std::unexpected(e);
     } catch (QueueError e) {
@@ -4128,6 +5282,142 @@ std::expected<MuxHandle, QueueFailure> MuxQueue::openImpl(ClientLimits limits,
     } catch (const std::bad_alloc &) {
         return std::unexpected(QueueFailure{QueueError::ALLOCATION_FAILURE, {}});
     }
+}
+
+std::expected<detail::QueueClientStorageGeometry, QueueFailure>
+detail::QueueReplaceAccess::nativeStorageGeometry(std::size_t contexts, std::size_t entries, const ClientLimits &limits,
+                                                  bool stream) noexcept {
+    if constexpr (!core::detail::qualifiedAllocatorControlBytes<QueuePort, QueueAllocator<QueuePort>>()) {
+        return std::unexpected(QueueFailure{QueueError::INVALID_CONFIGURATION, {}});
+    }
+
+    try {
+        return MuxQueue::State::clientStorage(contexts, entries, limits, stream, nativeControlLayout());
+    } catch (QueueError error) {
+        return std::unexpected(QueueFailure{error, {}});
+    }
+}
+
+std::expected<std::array<detail::NativeOpenSlice, 3>, QueueFailure>
+detail::QueueReplaceAccess::prepareOpen(std::span<const NativeQueueOpen> lanes,
+                                        const NativeConsumerBytes::Owner &logical) {
+    using Error = core::detail::RecordBlockError;
+    try {
+        std::array<NativeOpenSlice, 3> slices;
+
+        if (!logical || lanes.empty() || lanes.size() > slices.size()) {
+            throw QueueError::INVALID_CONFIGURATION;
+        }
+
+        std::array<std::size_t, 3> bytes{};
+        std::array<std::size_t, 3> directory{};
+        std::size_t total = 0;
+        constexpr auto control = core::detail::qualifiedRecordControlBytes<NativeConsumerBytes>();
+
+        if (!control) {
+            throw QueueError::INVALID_CONFIGURATION;
+        }
+
+        for (std::size_t i = 0; i < lanes.size(); ++i) {
+            const auto &entry = lanes[i];
+
+            if (!entry.queue || !entry.queue->state_ || !entry.lane ||
+                entry.limits.metadataBytes > sum(logical->metadata.capacity, *control) ||
+                entry.limits.recordBytes != logical->records.capacity ||
+                entry.limits.batchBytes != logical->batches.capacity) {
+                throw QueueError::INVALID_CONFIGURATION;
+            }
+
+            auto &s = *entry.queue->state_;
+
+            if (!s.limits.resourcePolicy || (!s.stream && !s.ledger->lane) ||
+                (s.ledger->lane && s.ledger->lane != entry.lane) || s.executing || s.mixedOpen) {
+                throw QueueError::INVALID_CONFIGURATION;
+            }
+
+            for (std::size_t j = 0; j < i; ++j) {
+                if (lanes[j].queue->state_->family == s.family) {
+                    throw QueueError::INVALID_CONFIGURATION;
+                }
+            }
+
+            const auto shape = MuxQueue::State::clientStorage(s.contexts.size(), s.interestLimits.entries, entry.limits,
+                                                              s.stream != nullptr, s.ledger->controlBytes);
+            bytes[i] = shape.fixedControlBytes;
+
+            if (s.stream && !s.ledger->lane) {
+                // The existing STREAM port initializes its declared FIFO at open. Price that exact representation here.
+                if (entry.limits.metadataBytes < bytes[i] ||
+                    entry.limits.metadataBytes - bytes[i] < shape.dataSlotBytes) {
+                    throw QueueError::RESOURCE_LIMIT;
+                }
+
+                const auto rows = (entry.limits.metadataBytes - bytes[i]) / shape.dataSlotBytes;
+                bytes[i] = sum(bytes[i], product(rows, shape.dataSlotBytes));
+            } else if (std::ranges::none_of(s.clients, [](const auto &client) {
+                           return !client;
+                       })) {
+                directory[i] =
+                    product(sum(s.clients.size(), 1), sum(sizeof(MuxQueue::State::ClientOwner), sizeof(std::size_t)));
+            }
+
+            total = sum(total, bytes[i]);
+        }
+
+        core::detail::RecordByteReservation all({logical, &logical->metadata}, total);
+
+        for (std::size_t i = 0; i < lanes.size(); ++i) {
+            const auto &entry = lanes[i];
+            auto &s = *entry.queue->state_;
+            const auto laneFixed = sum(bytes[i], directory[i]);
+
+            if (s.ledger->lane && sum(s.ledger->ownerFloor(), laneFixed) > entry.lane->capacity) {
+                throw QueueError::RESOURCE_LIMIT;
+            }
+
+            core::detail::RecordByteReservation physical(entry.lane, laneFixed);
+            auto client = std::move(*physical.split(bytes[i]));
+            slices[i] = {s.origin,
+                         logical,
+                         entry.lane,
+                         {std::move(*all.split(bytes[i])), std::move(client)},
+                         std::move(physical),
+                         entry.limits,
+                         total};
+        }
+
+        return slices;
+    } catch (Error error) {
+        return std::unexpected(
+            QueueFailure{error == Error::WOULD_BLOCK ? QueueError::BUSY : QueueError::RESOURCE_LIMIT, {}});
+    } catch (QueueError error) {
+        return std::unexpected(QueueFailure{error, {}});
+    }
+}
+
+std::expected<MuxHandle, QueueFailure>
+detail::QueueReplaceAccess::openPrepared(MuxQueue &queue, NativeOpenSlice &slice,
+                                         const std::shared_ptr<MuxConsumer> &consumer, QueueWork &work,
+                                         const std::shared_ptr<QueuePreOffer> &preparation) {
+    if (!queue.state_ || queue.state_->mixedOpen || !slice.consumer || !slice.backing.consumer.size() ||
+        slice.queueIdentity != queue.state_->origin) {
+        return std::unexpected(QueueFailure{QueueError::INVALID_CONFIGURATION, {}});
+    }
+
+    auto &s = *queue.state_;
+    s.mixedOpen = &slice;
+    s.ledger->openingOwner = &slice.ownerArrays;
+
+    struct Reset {
+        MuxQueue::State &state;
+
+        ~Reset() {
+            state.ledger->openingOwner = nullptr;
+            state.mixedOpen = nullptr;
+        }
+    } reset{s};
+
+    return queue.openImpl(slice.limits, consumer, work, false, preparation);
 }
 
 std::expected<detail::QueueClientStorageGeometry, QueueFailure>
@@ -4191,7 +5481,9 @@ detail::QueueScheduleAccess::setPreOffer(MuxQueue &queue, const MuxHandle &handl
 }
 
 std::expected<MuxQueue::State::Replacement, QueueFailure>
-MuxQueue::State::prepareReplace(Client &c, std::span<const core::SubscriptionRequest> input, QueueWork &work) {
+MuxQueue::State::prepareReplace(Client &c, std::span<const core::SubscriptionRequest> input, QueueWork &work,
+                                detail::QueueCommandKind kind, std::span<const core::SubscriptionKey> keys,
+                                std::size_t commandBacking) try {
     debit(work.operations, 1);
     debit(work.commands, 1);
     spend(work,
@@ -4201,10 +5493,48 @@ MuxQueue::State::prepareReplace(Client &c, std::span<const core::SubscriptionReq
           sum(product(interestLimits.entries, product(sum(sizeof(Mapping), sizeof(core::SubscriptionRequest)), 2)),
               product(clients.size(), sizeof(Client))));
 
-    auto next = detail::MuxStateAccess::prepareReplace(interest, c.interest, input, work.interest);
+    core::detail::RecordBlockError pressure = core::detail::RecordBlockError::INVALID_RANGE;
+    using Access = detail::MuxStateAccess;
+    const auto intrinsicSourceBytes = [&]() -> std::size_t {
+        if (!ledger->lane)
+            return 0;
 
-    if (!next)
+        const core::SubscriptionState *sourceDesired = nullptr;
+
+        if (stream)
+            sourceDesired = stream->desired();
+        else if (ticker)
+            sourceDesired = ticker->desired(c.ticker);
+        else if (history)
+            sourceDesired = history->desired(c.history);
+
+        // The current source desired state cannot retire before this Mux candidate commits or is abandoned.
+        return sourceDesired ? core::detail::SubscriptionStateAccess::ownedIndexBytes(*sourceDesired) : 0;
+    }();
+    auto next = [&] {
+        switch (kind) {
+        case detail::QueueCommandKind::ADD:
+            return Access::prepareAdd(interest, c.interest, input, work.interest, &pressure, intrinsicSourceBytes);
+        case detail::QueueCommandKind::REMOVE:
+            return Access::prepareRemove(interest, c.interest, keys, work.interest, &pressure, intrinsicSourceBytes);
+        case detail::QueueCommandKind::REPLACE:
+            return Access::prepareReplace(interest, c.interest, input, work.interest, &pressure, intrinsicSourceBytes);
+        case detail::QueueCommandKind::CLEAR:
+            return Access::prepareReplace(interest, c.interest, {}, work.interest, &pressure, intrinsicSourceBytes);
+        }
+
+        std::terminate();
+    }();
+
+    if (!next) {
+        if (pressure == core::detail::RecordBlockError::WOULD_BLOCK) {
+            return std::unexpected(QueueFailure{QueueError::BUSY, {}});
+        }
+
         return std::unexpected(sourceFailure(next.error()));
+    }
+
+    StagedInterest staged(ledger->lane ? &interest : nullptr, *next);
 
     using Stream = Replacement::Stream;
     using Ticker = Replacement::Ticker;
@@ -4259,23 +5589,62 @@ MuxQueue::State::prepareReplace(Client &c, std::span<const core::SubscriptionReq
         c.selection[i] = static_cast<std::uint8_t>(*mask & c.remaining[slot]);
     }
 
+    // Both Mux banks must survive source preparation; other INDEX owners may release their own occupancy.
+    const auto intrinsicSiblingBytes = ledger->lane ? interest.storageBytes() : 0;
+
     if (stream) {
         const auto aggregate = detail::MuxStateAccess::aggregate(interest, *next);
 
         if (!aggregate)
             return std::unexpected(sourceFailure(aggregate.error()));
 
-        auto source = Stream::prepare(*stream, *aggregate, work.desired);
+        auto source = Stream::prepare(*stream, *aggregate, work.desired, &pressure, intrinsicSiblingBytes);
+
+        if (!source && pressure == core::detail::RecordBlockError::WOULD_BLOCK) {
+            return std::unexpected(QueueFailure{QueueError::BUSY, {}});
+        }
 
         if (!source)
             return std::unexpected(sourceFailure(source.error()));
 
-        return Replacement{this, &c, *next, Source(std::move(*source)), false, 0};
+        return Replacement{this, &c, std::move(staged), Source(std::move(*source)), {}, false, 0};
+    }
+
+    detail::Vector<core::SubscriptionRequest> temporary(requests.get_allocator());
+    auto &buffer = ledger->lane ? temporary : requests;
+    std::optional<detail::Vector<Mapping>> mapping;
+    std::size_t mappingSymbolUnits = 0;
+
+    if (ledger->lane) {
+        const auto count = desired->size();
+        const auto visits = ticker ? 0 : product(count, count);
+        std::size_t text = 0;
+        spend(work, count);
+
+        for (const auto &entry : *desired) {
+            text = sum(text, entry.key.symbol.size());
+        }
+
+        mappingSymbolUnits = text;
+        spend(work, sum(product(visits, 2), product(count, 4)), 0, ticker ? 0 : product(text, product(count, 2)),
+              product(count, sum(sizeof(Mapping), sizeof(core::SubscriptionRequest))));
+        const auto oldMapping = product(c.mapping.capacity(), sizeof(Mapping));
+        const auto newMapping = count != c.mapping.size() ? product(count, sizeof(Mapping)) : 0;
+        // This head and the active arrays cannot retire until the replacement is published or rejected.
+        detail::requireMetadataCapacity(
+            *c.budget, sum(commandBacking, sum(c.budget->dataMetadataBytes, sum(oldMapping, newMapping))),
+            product(count, sizeof(core::SubscriptionRequest)));
+        buffer.resize(count);
+
+        if (count != c.mapping.size()) {
+            mapping.emplace(c.mapping.get_allocator());
+            mapping->resize(count);
+        }
     }
 
     for (std::size_t i = 0; i < desired->size(); ++i) {
         const auto &entry = (*desired)[i];
-        requests[i] = {entry.key, entry.historyBound, entry.projectionMask};
+        buffer[i] = {entry.key, entry.historyBound, entry.projectionMask};
     }
 
     struct ResetRequests {
@@ -4284,10 +5653,11 @@ MuxQueue::State::prepareReplace(Client &c, std::span<const core::SubscriptionReq
         ~ResetRequests() {
             std::ranges::fill(inputs, core::SubscriptionRequest{});
         }
-    } cleanup{std::span(requests).first(desired->size())};
+    } cleanup{std::span(buffer).first(desired->size())};
 
     auto matches = [&](std::span<const core::SubscriptionEntry> entries) {
-        return entries.size() <= c.mapping.size() && std::ranges::all_of(entries, [&](const auto &entry) {
+        return entries.size() <= (mapping ? mapping->size() : c.mapping.size()) &&
+               std::ranges::all_of(entries, [&](const auto &entry) {
                    return std::ranges::any_of(*desired, [&](const auto &wanted) {
                        return entry.key.selector == wanted.key.selector &&
                               entry.key.context.matches(wanted.key.context) && entry.key.symbol == wanted.key.symbol;
@@ -4296,22 +5666,51 @@ MuxQueue::State::prepareReplace(Client &c, std::span<const core::SubscriptionReq
     };
 
     if (ticker) {
-        auto source = Ticker::prepareReplace(*ticker, c.ticker, cleanup.inputs, work.desired, work.ticker);
+        auto source = Ticker::prepareReplace(*ticker, c.ticker, cleanup.inputs, work.desired, work.ticker, &pressure,
+                                             intrinsicSiblingBytes);
 
         if (!source) {
+            if (pressure == core::detail::RecordBlockError::WOULD_BLOCK) {
+                return std::unexpected(QueueFailure{QueueError::BUSY, {}});
+            }
+
             return std::unexpected(source.error().subscription ? sourceFailure(*source.error().subscription)
                                                                : sourceFailure(source.error().error));
         }
 
-        if (!matches(Ticker::entries(*ticker, *source)))
-            return std::unexpected(QueueFailure{QueueError::INVALID_STATE, {}});
+        if (ledger->lane) {
+            const auto entries = Ticker::entries(*ticker, *source);
+            const auto comparisons = std::bit_width(entries.size());
+            // Fund validation and publication, each with one provenance check and at most bit_width(M)
+            // key comparisons. Each comparison inspects at most two copies of the queried UTF-16 text.
+            constexpr std::size_t LOOKUP_PASSES = 2;
+            const auto visits = product(product(desired->size(), sum(comparisons, 1)), LOOKUP_PASSES);
+            const auto symbolUnits = product(product(mappingSymbolUnits, comparisons), 2 * LOOKUP_PASSES);
+            spend(work, visits, 0, symbolUnits);
+            std::size_t found = 0;
 
-        return Replacement{this, &c, *next, Source(std::move(*source)), false, 0};
+            for (const auto &wanted : *desired) {
+                if (Ticker::find(*ticker, *source, wanted.key))
+                    ++found;
+            }
+
+            if (entries.size() > (mapping ? mapping->size() : c.mapping.size()) || found != entries.size())
+                return std::unexpected(QueueFailure{QueueError::INVALID_STATE, {}});
+        } else if (!matches(Ticker::entries(*ticker, *source))) {
+            return std::unexpected(QueueFailure{QueueError::INVALID_STATE, {}});
+        }
+
+        return Replacement{this, &c, std::move(staged), Source(std::move(*source)), std::move(mapping), false, 0};
     }
 
-    auto source = History::prepare(*history, c.history, cleanup.inputs, work.desired, work.history, restart);
+    auto source = History::prepare(*history, c.history, cleanup.inputs, work.desired, work.history, restart, &pressure,
+                                   intrinsicSiblingBytes);
 
     if (!source) {
+        if (pressure == core::detail::RecordBlockError::WOULD_BLOCK) {
+            return std::unexpected(QueueFailure{QueueError::BUSY, {}});
+        }
+
         return std::unexpected(source.error().subscriptionError ? sourceFailure(*source.error().subscriptionError)
                                                                 : sourceFailure(source.error().error));
     }
@@ -4319,10 +5718,18 @@ MuxQueue::State::prepareReplace(Client &c, std::span<const core::SubscriptionReq
     if (!matches(History::entries(*source)))
         return std::unexpected(QueueFailure{QueueError::INVALID_STATE, {}});
 
-    return Replacement{this, &c, *next, Source(std::move(*source)), restart, discarded};
+    return Replacement{this, &c, std::move(staged), Source(std::move(*source)), std::move(mapping), restart, discarded};
+} catch (core::detail::RecordBlockError error) {
+    return std::unexpected(QueueFailure{
+        error == core::detail::RecordBlockError::WOULD_BLOCK ? QueueError::BUSY : QueueError::RESOURCE_LIMIT, {}});
+} catch (const std::bad_alloc &) {
+    return std::unexpected(QueueFailure{QueueError::ALLOCATION_FAILURE, {}});
+} catch (QueueError error) {
+    return std::unexpected(QueueFailure{error, {}});
 }
 
-void MuxQueue::State::publishReplace(Replacement replacement, std::size_t selectors, std::uint64_t revision) noexcept {
+MuxChange MuxQueue::State::publishReplace(Replacement replacement, std::size_t selectors, std::uint64_t revision,
+                                          bool countCommand) noexcept {
     auto &s = *replacement.owner;
     auto &c = *replacement.client;
     using Stream = Replacement::Stream;
@@ -4354,6 +5761,10 @@ void MuxQueue::State::publishReplace(Replacement replacement, std::size_t select
     }
 
     if (view) {
+        if (replacement.mapping) {
+            c.mapping.swap(*replacement.mapping);
+        }
+
         const auto desired = s.interest.clientEntries(c.interest);
 
         for (auto &old : c.mapping)
@@ -4361,18 +5772,41 @@ void MuxQueue::State::publishReplace(Replacement replacement, std::size_t select
 
         c.mappingCount = 0;
 
-        for (const auto &entry : view->entries()) {
-            const auto match = std::ranges::find_if(*desired, [&](const auto &wanted) {
-                return entry.key.selector == wanted.key.selector && entry.key.context.matches(wanted.key.context) &&
-                       entry.key.symbol == wanted.key.symbol;
-            });
-            c.mapping[c.mappingCount++] = {entry.key,
-                                           entry.membership,
-                                           match->membership,
-                                           entry.historyBound,
-                                           view->revision(),
-                                           epoch,
-                                           {match->membership, match->projectionMask, match->projectionMemberships}};
+        if (s.ledger->lane && s.ticker) {
+            // Commit may replace the source backing. Reacquire its entries and preserve their encounter order.
+            const auto entries = view->entries();
+            c.mappingCount = entries.size();
+
+            for (const auto &wanted : *desired) {
+                const auto *entry = core::detail::SubscriptionStateAccess::find(*view, wanted.key);
+
+                if (!entry)
+                    continue;
+
+                const auto position = static_cast<std::size_t>(entry - entries.data());
+                c.mapping[position] = {entry->key,
+                                       entry->membership,
+                                       wanted.membership,
+                                       entry->historyBound,
+                                       view->revision(),
+                                       epoch,
+                                       {wanted.membership, wanted.projectionMask, wanted.projectionMemberships}};
+            }
+        } else {
+            for (const auto &entry : view->entries()) {
+                const auto match = std::ranges::find_if(*desired, [&](const auto &wanted) {
+                    return entry.key.selector == wanted.key.selector && entry.key.context.matches(wanted.key.context) &&
+                           entry.key.symbol == wanted.key.symbol;
+                });
+                c.mapping[c.mappingCount++] = {
+                    entry.key,
+                    entry.membership,
+                    match->membership,
+                    entry.historyBound,
+                    view->revision(),
+                    epoch,
+                    {match->membership, match->projectionMask, match->projectionMemberships}};
+            }
         }
     }
 
@@ -4410,9 +5844,15 @@ void MuxQueue::State::publishReplace(Replacement replacement, std::size_t select
     c.candidateLogicalRevision = revision;
     c.historyReplay = c.historyReplayCommitted = replacement.restartHistory;
     c.sync = false;
-    count(c.counts.commandsApplied, 1, c.counts.saturated);
-    count(s.counts.commandsApplied, 1, s.counts.saturated);
+
+    if (countCommand) {
+        count(c.counts.commandsApplied, 1, c.counts.saturated);
+        count(s.counts.commandsApplied, 1, s.counts.saturated);
+    }
+
     s.publishState(c);
+
+    return *applied;
 }
 
 std::expected<void, QueueFailure> detail::QueueReplaceAccess::replace(std::span<const QueueReplacement> replacements,
@@ -4490,12 +5930,17 @@ std::expected<void, QueueFailure> detail::QueueReplaceAccess::replace(std::span<
             owners[i]->publishMapping(*clients[i]);
 
         return {};
+    } catch (core::detail::RecordBlockError error) {
+        return std::unexpected(QueueFailure{
+            error == core::detail::RecordBlockError::WOULD_BLOCK ? QueueError::BUSY : QueueError::RESOURCE_LIMIT, {}});
+    } catch (const std::bad_alloc &) {
+        return std::unexpected(QueueFailure{QueueError::ALLOCATION_FAILURE, {}});
     } catch (QueueError error) {
         return std::unexpected(QueueFailure{error, {}});
     }
 }
 
-std::expected<bool, QueueFailure> MuxQueue::State::sync(Client &c, QueueWork &work) {
+std::expected<bool, QueueFailure> MuxQueue::State::sync(Client &c, QueueWork &work) try {
     if (!c.sync || c.closing || routeOffer.active) {
         return false;
     }
@@ -4510,6 +5955,31 @@ std::expected<bool, QueueFailure> MuxQueue::State::sync(Client &c, QueueWork &wo
 
     if (!desired) {
         return std::unexpected(sourceFailure(desired.error()));
+    }
+
+    if (ledger->lane) {
+        detail::Vector<core::SubscriptionRequest> input(requests.get_allocator());
+        spend(work, desired->size(), 0, 0, product(desired->size(), sizeof(core::SubscriptionRequest)));
+        input.reserve(desired->size());
+
+        for (const auto &entry : *desired) {
+            input.push_back({entry.key, entry.historyBound, entry.projectionMask});
+        }
+
+        auto staged = prepareReplace(c, input, work);
+
+        if (!staged) {
+            if (staged.error().error == QueueError::BUSY) {
+                return false;
+            }
+
+            return std::unexpected(staged.error());
+        }
+
+        publishReplace(std::move(*staged), c.candidateLogicalSelectors, c.candidateLogicalRevision, false);
+        publishMapping(c);
+
+        return true;
     }
 
     if (stream) {
@@ -4701,6 +6171,12 @@ std::expected<bool, QueueFailure> MuxQueue::State::sync(Client &c, QueueWork &wo
     publishState(c);
 
     return true;
+} catch (core::detail::RecordBlockError error) {
+    if (error == core::detail::RecordBlockError::WOULD_BLOCK) {
+        return false;
+    }
+
+    return std::unexpected(QueueFailure{QueueError::RESOURCE_LIMIT, {}});
 }
 
 std::expected<bool, QueueFailure> MuxQueue::State::command(Client &c, QueueWork &work) {
@@ -4718,16 +6194,63 @@ std::expected<bool, QueueFailure> MuxQueue::State::command(Client &c, QueueWork 
             return false;
         }
 
-        cmd = &p.commands[p.head];
+        cmd = p.firstNative ? static_cast<detail::QueueCommand *>(p.firstNative.get()) : &p.commands[p.head];
     }
-    debit(work.commands, 1);
+    const bool native = static_cast<bool>(ledger->lane);
+
+    if (!native || c.closing || p.stop.load()) {
+        debit(work.commands, 1);
+    }
+
     spend(work, sum(cmd->count, 4), 0, 0,
           sum(sizeof(MuxCommandResult),
               sum(sizeof(Client),
                   product(cmd->count, sum(sizeof(core::SubscriptionKey), sizeof(core::SubscriptionRequest))))));
     MuxCommandResult result{cmd->completion->id, CommandStatus::CANCELLED_CLOSING, interest.revision(), false, {}};
 
-    if (!c.closing && !p.stop.load()) {
+    if (native && !c.closing && !p.stop.load()) {
+        const auto input = std::span(cmd->requests).first(cmd->count);
+        const auto keys = std::span(cmd->keys).first(cmd->count);
+        const auto control = ledger->controlBytes[static_cast<std::size_t>(detail::ControlKind::COMPLETION)];
+        const auto commandBacking = sum(sum(sizeof(detail::NativeCommand), control),
+                                        sum(product(cmd->requests.capacity(), sizeof(core::SubscriptionRequest)),
+                                            sum(product(cmd->keys.capacity(), sizeof(core::SubscriptionKey)),
+                                                product(cmd->text.capacity(), sizeof(char16_t)))));
+        auto staged = prepareReplace(c, input, work, cmd->kind, keys, commandBacking);
+
+        if (!staged) {
+            const auto error = staged.error();
+
+            if (error.error == QueueError::BUSY) {
+                return false;
+            }
+
+            if (error.error == QueueError::WORK_LIMIT || error.error == QueueError::ALLOCATION_FAILURE) {
+                return std::unexpected(error);
+            }
+
+            result.status = CommandStatus::REJECTED;
+            const auto *cause = error.source ? std::get_if<MuxError>(&*error.source) : nullptr;
+            result.error = cause ? *cause : MuxError::RESOURCE_LIMIT;
+            count(c.counts.commandsRejected, 1, c.counts.saturated);
+            count(counts.commandsRejected, 1, counts.saturated);
+        } else {
+            auto selectors = c.candidateLogicalSelectors;
+            auto revision = c.candidateLogicalRevision;
+
+            if (c.statistics) {
+                std::lock_guard lock(c.statistics->mutex);
+                selectors = c.statistics->submittedSelectors;
+                revision = c.statistics->submittedDesiredRevision;
+            }
+
+            const auto applied = publishReplace(std::move(*staged), selectors, revision);
+            publishMapping(c);
+            result.status = CommandStatus::APPLIED;
+            result.revision = applied.revision;
+            result.changed = applied.changed;
+        }
+    } else if (!c.closing && !p.stop.load()) {
         const auto input = std::span<const core::SubscriptionRequest>(cmd->requests.data(), cmd->count);
         const auto keys = std::span<const core::SubscriptionKey>(cmd->keys.data(), cmd->count);
         std::expected<MuxChange, MuxError> applied = std::unexpected(MuxError::INVALID_STATE);
@@ -4794,6 +6317,7 @@ std::expected<bool, QueueFailure> MuxQueue::State::command(Client &c, QueueWork 
     }
 
     auto completion = cmd->completion;
+    detail::Object<detail::NativeCommand> retired;
     {
         std::lock_guard lock(completion->mutex);
         completion->result = result;
@@ -4801,15 +6325,25 @@ std::expected<bool, QueueFailure> MuxQueue::State::command(Client &c, QueueWork 
     {
         std::lock_guard lock(p.mutex);
 
-        for (std::size_t i = 0; i < cmd->count; ++i) {
-            cmd->requests[i] = {};
-            cmd->keys[i] = {};
+        if (p.firstNative) {
+            retired = std::move(p.firstNative);
+            p.firstNative = std::move(retired->next);
+
+            if (!p.firstNative) {
+                p.lastNative = nullptr;
+            }
+        } else {
+            for (std::size_t i = 0; i < cmd->count; ++i) {
+                cmd->requests[i] = {};
+                cmd->keys[i] = {};
+            }
+
+            cmd->count = 0;
+            cmd->completion.reset();
+            cmd->occupied = false;
+            p.head = (p.head + 1) % p.commands.size();
         }
 
-        cmd->count = 0;
-        cmd->completion.reset();
-        cmd->occupied = false;
-        p.head = (p.head + 1) % p.commands.size();
         --p.size;
     }
 
@@ -4824,6 +6358,7 @@ std::expected<bool, QueueFailure> MuxQueue::State::route(Client &c, QueueWork &w
     spend(work, 4, 0, 0, sum(sizeof(Client), sizeof(QueueCounts)));
     try {
         std::shared_ptr<const detail::QueueRecord> value;
+        FifoGrowth growth(c);
         bool unwanted = false, overflow = false;
         std::size_t offeredWeight = 0, businessWeight = 0;
 
@@ -4887,6 +6422,7 @@ std::expected<bool, QueueFailure> MuxQueue::State::route(Client &c, QueueWork &w
 
             if (m) {
                 try {
+                    growth.prepare(c, work);
                     const auto &original = o.value.rawSourceRecord ? *o.value.rawSourceRecord : r;
                     const RawSourceMetadata raw{
                         original.senderId,  original.cipher,           original.eventFlags,       original.removalTime,
@@ -4946,6 +6482,7 @@ std::expected<bool, QueueFailure> MuxQueue::State::route(Client &c, QueueWork &w
 
             if (m) {
                 try {
+                    growth.prepare(c, work);
                     std::optional<RawSourceMetadata> raw;
                     std::span<const std::int32_t> legacy;
 
@@ -5016,6 +6553,7 @@ std::expected<bool, QueueFailure> MuxQueue::State::route(Client &c, QueueWork &w
             count(c.counts.withdrawn, 1, c.counts.saturated);
             count(counts.withdrawn, 1, counts.saturated);
         } else {
+            growth.publish(c);
             enqueue(c, std::move(value));
 
             if (ticker && c.statistics && !c.closing) {
@@ -5029,6 +6567,12 @@ std::expected<bool, QueueFailure> MuxQueue::State::route(Client &c, QueueWork &w
         }
 
         return true;
+    } catch (core::detail::RecordBlockError error) {
+        if (error == core::detail::RecordBlockError::WOULD_BLOCK) {
+            return false;
+        }
+
+        return std::unexpected(QueueFailure{QueueError::RESOURCE_LIMIT, {}});
     } catch (QueueFailure e) {
         return std::unexpected(e);
     } catch (QueueError e) {
@@ -5138,7 +6682,7 @@ std::expected<bool, QueueFailure> MuxQueue::State::routeStream(QueueWork &work) 
             if (range) {
                 const auto &first = range->records.front();
                 auto selected =
-                    interest.selectProjections(c->interest, {first.context, first.symbol}, {}, work.interest);
+                    interest.selectProjections(c->interest, {range->context, first.symbol}, {}, work.interest);
 
                 if (!selected)
                     return std::unexpected(sourceFailure(selected.error()));
@@ -5174,9 +6718,9 @@ std::expected<bool, QueueFailure> MuxQueue::State::routeStream(QueueWork &work) 
                                                         r.removalTime,      r.fieldTime, range->bindingGeneration,
                                                         r.tapeMessageTimeMs};
                             candidates[v * limits.routeRecords + i] =
-                                record(*c, {r.context, r.symbol}, {}, r.eventFlags, r.values, r.typedValues, *selected,
-                                       range->revision, raw, {}, work, false, false, false, {}, std::move(lease),
-                                       share ? payload.get() : nullptr);
+                                record(*c, {range->context, r.symbol}, {}, r.eventFlags, r.values, r.typedValues,
+                                       *selected, range->revision, raw, {}, work, false, false, false, {},
+                                       std::move(lease), share ? payload.get() : nullptr);
                         }
                     }
                 } catch (QueueError error) {
@@ -5333,7 +6877,16 @@ std::expected<bool, QueueFailure> MuxQueue::State::routeStream(QueueWork &work) 
 
 std::expected<bool, QueueFailure> MuxQueue::State::routeStreamBytes(QueueWork &work) {
     try {
+        // Native receiving carries the typed field shape, as the other native families do.
+        const auto legacy = [this](const protocol::LiveRecordView &row) {
+            return ledger->lane && !row.typedValues.empty() ? std::span<const std::int32_t>{} : row.values;
+        };
+
         if (!routeOffer.active) {
+            if (ledger->lane && !prepareNativeStreamRoute(work)) {
+                return false;
+            }
+
             spend(work, sum(clients.size(), limits.routeRecords), 0, 0,
                   sum(product(clients.size(), sizeof(RouteClientCursor)),
                       product(limits.routeRecords, sizeof(collectors::StreamDelivery))));
@@ -5365,7 +6918,7 @@ std::expected<bool, QueueFailure> MuxQueue::State::routeStreamBytes(QueueWork &w
             for (; prefix < size; ++prefix) {
                 const auto &r = range ? range->records[prefix] : *offers[prefix].record;
                 spend(work, 1, r.typedValues.size());
-                const auto rowBytes = sum(scratch, recordArenaBytes(r.symbol, r.values, r.typedValues));
+                const auto rowBytes = sum(scratch, recordArenaBytes(r.symbol, legacy(r), r.typedValues));
                 const auto quantum = limits.resourcePolicy->routeWorkBytes;
 
                 if (prefix && (bytes >= quantum || rowBytes > quantum - bytes))
@@ -5398,19 +6951,31 @@ std::expected<bool, QueueFailure> MuxQueue::State::routeStreamBytes(QueueWork &w
                 size = prefix;
             }
 
-            if (!range)
+            if (!range && !ledger->lane)
                 collectors::detail::StreamRetentionAccess::retainPrepared(
                     *stream, std::span<const collectors::StreamDelivery>(offers).first(size), sourcePayloads);
 
-            routeOffer = {true, std::move(range), size, 0, 0};
+            // Classification may exhaust work. Publish only these snapshots after every query succeeds.
+            // An ABORT after its snapshot leaves the participant active for the ordinary exclusion frontier.
+            constexpr std::size_t EXCLUDED_PARTICIPANT = 1;
+            constexpr std::size_t EXCLUDED_WITH_GAP = 2;
 
             for (std::size_t slot = 0; slot < clients.size(); ++slot) {
                 const auto &c = clients[slot];
                 const bool excluded =
                     !c || c->sourceClosed || (c->closing && c->stopMode == 2) || c->port->stop.load() == 2;
+                const bool gap = excluded && c && !c->sourceClosed && size && excludedStreamMaySelect(*c, 0, work);
+                candidateCounts[slot] = (excluded ? EXCLUDED_PARTICIPANT : 0) | (gap ? EXCLUDED_WITH_GAP : 0);
+            }
+
+            routeOffer = {true, std::move(range), size, 0, 0};
+
+            for (std::size_t slot = 0; slot < clients.size(); ++slot) {
+                const auto &c = clients[slot];
+                const bool excluded = (candidateCounts[slot] & EXCLUDED_PARTICIPANT) != 0;
                 routeClients[slot] = {c ? c->port->generation : 0, 0, excluded};
 
-                if (excluded && c && !c->sourceClosed && size) {
+                if ((candidateCounts[slot] & EXCLUDED_WITH_GAP) != 0) {
                     c->hadGap = c->epochGap = true;
                     c->unknownEligibility = true;
                 }
@@ -5431,7 +6996,8 @@ std::expected<bool, QueueFailure> MuxQueue::State::routeStreamBytes(QueueWork &w
                 c->port->stop.load() == 2) {
                 if (!cursor.excluded && c && c->port->generation == cursor.generation &&
                     (cursor.next < routeOffer.count ||
-                     stream->queuedRecords() > routeOffer.count - routeOffer.consumed)) {
+                     stream->queuedRecords() > routeOffer.count - routeOffer.consumed) &&
+                    excludedStreamMaySelect(*c, cursor.next - routeOffer.consumed, work)) {
                     c->hadGap = c->epochGap = true;
                     c->unknownEligibility = true;
                 }
@@ -5460,7 +7026,8 @@ std::expected<bool, QueueFailure> MuxQueue::State::routeStreamBytes(QueueWork &w
 
                 for (auto i = routeOffer.consumed; i < end; ++i) {
                     const auto &r = routeOffer.range ? routeOffer.range->records[i] : *offers[i].record;
-                    auto selected = interest.selectProjections(c->interest, {r.context, r.symbol}, {}, work.interest);
+                    const auto &context = routeOffer.range ? routeOffer.range->context : r.context;
+                    auto selected = interest.selectProjections(c->interest, {context, r.symbol}, {}, work.interest);
 
                     if (!selected)
                         return std::unexpected(sourceFailure(selected.error()));
@@ -5473,6 +7040,10 @@ std::expected<bool, QueueFailure> MuxQueue::State::routeStreamBytes(QueueWork &w
                 for (auto i = routeOffer.consumed; i < watermark; ++i)
                     if (sourcePayloads[i])
                         releaseBytes = sum(releaseBytes, sourcePayloads[i]->residentBytes());
+            }
+
+            if (ledger->lane && watermark == routeOffer.count) {
+                preflightStreamScratchRetirement(work);
             }
 
             spend(work, watermark - routeOffer.consumed, 0, 0, releaseBytes);
@@ -5503,229 +7074,328 @@ std::expected<bool, QueueFailure> MuxQueue::State::routeStreamBytes(QueueWork &w
             if (watermark == routeOffer.count) {
                 routeOffer = {};
 
+                if (ledger->lane) {
+                    retireStreamScratch();
+                }
+
                 if (!pendingRecords) {
                     pending.reset();
                     pendingPhase = Pending::NONE;
+                    releaseStreamCommands();
                 }
             }
 
             return true;
         }
 
+        const auto firstParticipant = routeOffer.participant;
+
         for (std::size_t examined = 0; examined < clients.size(); ++examined) {
-            const auto slot = (routeOffer.participant + examined) % clients.size();
+            const auto slot = (firstParticipant + examined) % clients.size();
             auto &cursor = routeClients[slot];
 
             if (cursor.excluded || cursor.next == routeOffer.count)
                 continue;
 
             auto &c = *clients[slot];
-            auto &budget = *c.port->budget;
-            const auto &l = budget.limits;
-            const auto begin = cursor.next;
-            std::size_t next = begin, prepared = 0, weight = 0, pins = 0;
-            detail::StreamRange run;
+            try {
+                auto &budget = *c.port->budget;
+                const auto &l = budget.limits;
+                const auto begin = cursor.next;
+                std::size_t next = begin, prepared = 0, weight = 0, pins = 0;
+                detail::StreamRange run;
 
-            struct Clear {
-                State &owner;
-                std::size_t slot;
-                std::size_t &count;
-                std::size_t &pins;
+                struct Clear {
+                    State &owner;
+                    std::size_t slot;
+                    std::size_t &count;
+                    std::size_t &pins;
 
-                ~Clear() {
-                    for (std::size_t i = 0; i < count; ++i)
-                        owner.candidates[slot * owner.limits.routeRecords + i].reset();
-
-                    for (std::size_t i = 0; i < pins; ++i)
-                        owner.routePins[i].reset();
-                }
-            } clear{*this, slot, prepared, pins};
-
-            auto rowAt = [&](std::size_t i) -> const protocol::LiveRecordView & {
-                return routeOffer.range ? routeOffer.range->records[i] : *offers[i].record;
-            };
-            auto releasable = [&] {
-                return !c.paused && !c.sync && c.consumer && !c.port->advertisedNotice.load() &&
-                       (c.size || c.streamRange.count);
-            };
-            bool pressure = false;
-            auto region = QueueResourceSetting::CLIENT_RECORD_BYTES;
-
-            // A packed run occupies one physical range slot, independent of its logical row count.
-            // A single linear plan pins every group before one Run construction; the weak batch hint is not authority.
-            if (routeOffer.range && l.compactRecordArena && !routeOffer.range->payloads[begin]->selectionSensitive() &&
-                !c.size && c.streamRange.size < c.streamRange.ranges.size() &&
-                sum(ledger->controlBytes[static_cast<std::size_t>(detail::ControlKind::BATCH)],
-                    sum(sizeof(MuxRecordView), sizeof(detail::StreamRange))) <= l.batchBytes) {
-                auto selected = interest.selectProjections(c.interest, {rowAt(begin).context, rowAt(begin).symbol}, {},
-                                                           work.interest);
-
-                if (!selected)
-                    return std::unexpected(sourceFailure(selected.error()));
-
-                if (!selected->mask) {
-                    next = routeOffer.count;
-                } else {
-                    auto range = *routeOffer.range;
-                    range.records = range.records.subspan(begin);
-                    range.payloads = range.payloads.subspan(begin);
-                    try {
-                        run = byteStreamRun(c, range, *selected, work, pins);
-                        next += run.count;
-                        prepared = run.count;
-                        weight = product(run.count, selected->count());
-                    } catch (QueueError error) {
-                        if (error != QueueError::RESOURCE_LIMIT)
-                            throw;
+                    ~Clear() {
+                        for (std::size_t i = 0; i < count; ++i)
+                            owner.candidates[slot * owner.limits.routeRecords + i].reset();
 
                         for (std::size_t i = 0; i < pins; ++i)
-                            routePins[i].reset();
-
-                        pins = 0;
-                        // A selected independent row can still fit when a whole-owner/run representation cannot.
+                            owner.routePins[i].reset();
                     }
-                }
-            }
+                } clear{*this, slot, prepared, pins};
 
-            if (!run.count && next == begin) {
-                const auto freeSlots = c.records.size() - c.size;
-                bool shareRange = false;
+                auto rowAt = [&](std::size_t i) -> const protocol::LiveRecordView & {
+                    return routeOffer.range ? routeOffer.range->records[i] : *offers[i].record;
+                };
+                // Range rows may defer their schema context to the paid range owner.
+                auto contextAt = [&](std::size_t i) -> const core::RecordContext & {
+                    return routeOffer.range ? routeOffer.range->context : rowAt(i).context;
+                };
+                auto releasable = [&] {
+                    return !c.paused && !c.sync && c.consumer && !c.port->advertisedNotice.load() &&
+                           (c.size || c.streamRange.count);
+                };
+                bool pressure = false;
+                auto region = QueueResourceSetting::CLIENT_RECORD_BYTES;
 
+                // A packed run occupies one physical range slot, independent of its logical row count.
+                // A single linear plan pins every group before one Run construction; the weak batch hint is not
+                // authority.
                 if (routeOffer.range && l.compactRecordArena &&
-                    routeOffer.range->payloads[begin]->selectionSensitive()) {
-                    auto suffix = *routeOffer.range;
-                    suffix.records = suffix.records.subspan(begin);
-                    suffix.payloads = suffix.payloads.subspan(begin);
-                    shareRange = receiveRangeFits(c, suffix, work);
-                }
-
-                for (; next < routeOffer.count; ++next) {
-                    const auto &r = rowAt(next);
-                    auto selected = interest.selectProjections(c.interest, {r.context, r.symbol}, {}, work.interest);
+                    !routeOffer.range->payloads[begin]->selectionSensitive() && !c.size &&
+                    c.streamRange.size < c.streamRange.ranges.size() &&
+                    sum(ledger->controlBytes[static_cast<std::size_t>(detail::ControlKind::BATCH)],
+                        sum(sizeof(MuxRecordView), sizeof(detail::StreamRange))) <= l.batchBytes) {
+                    auto selected = interest.selectProjections(c.interest, {contextAt(begin), rowAt(begin).symbol}, {},
+                                                               work.interest);
 
                     if (!selected)
                         return std::unexpected(sourceFailure(selected.error()));
 
-                    if (!selected->mask)
-                        continue;
+                    if (!selected->mask) {
+                        next = routeOffer.count;
+                    } else {
+                        auto range = *routeOffer.range;
+                        range.records = range.records.subspan(begin);
+                        range.payloads = range.payloads.subspan(begin);
+                        try {
+                            run = byteStreamRun(c, range, *selected, work, pins);
+                            next += run.count;
+                            prepared = run.count;
+                            weight = product(run.count, selected->count());
+                        } catch (QueueError error) {
+                            if (error != QueueError::RESOURCE_LIMIT)
+                                throw;
 
-                    if (prepared == freeSlots) {
-                        pressure = true;
-                        region = QueueResourceSetting::CLIENT_METADATA_BYTES;
-                        break;
+                            for (std::size_t i = 0; i < pins; ++i)
+                                routePins[i].reset();
+
+                            pins = 0;
+                            // A selected independent row can still fit when a whole-owner/run representation cannot.
+                        }
+                    }
+                }
+
+                if (!run.count && next == begin) {
+                    FifoGrowth growth(c);
+
+                    auto freeSlots = c.records.size() - c.size;
+                    bool shareRange = false;
+
+                    if (!ledger->lane && routeOffer.range && l.compactRecordArena &&
+                        routeOffer.range->payloads[begin]->selectionSensitive()) {
+                        auto suffix = *routeOffer.range;
+                        suffix.records = suffix.records.subspan(begin);
+                        suffix.payloads = suffix.payloads.subspan(begin);
+                        shareRange = receiveRangeFits(c, suffix, work);
                     }
 
-                    try {
-                        const auto &payload =
-                            routeOffer.range ? routeOffer.range->payloads[next] : sourcePayloads[next];
-                        auto plan = planPayload(c, payload, work);
-                        bool share = payload && (plan.lease || !payload->selectionSensitive() || shareRange);
-                        const auto control = [&](detail::ControlKind kind) {
-                            return ledger->controlBytes[static_cast<std::size_t>(kind)];
-                        };
+                    for (; next < routeOffer.count; ++next) {
+                        const auto &r = rowAt(next);
+                        auto selected =
+                            interest.selectProjections(c.interest, {contextAt(next), r.symbol}, {}, work.interest);
 
-                        if (plan.lease &&
-                            (control(detail::ControlKind::RECORD) > l.recordBytes - budget.recordBytes.load() ||
-                             control(detail::ControlKind::RECORD) > limits.recordBytes - ledger->recordBytes.load())) {
-                            pressure = true;
-                            break;
+                        if (!selected)
+                            return std::unexpected(sourceFailure(selected.error()));
+
+                        if (!selected->mask)
+                            continue;
+
+                        if (ledger->lane && budget.logical && !prepared) {
+                            const auto slotBytes = sum(sizeof(std::shared_ptr<const detail::QueueRecord>),
+                                                       sum(sizeof(core::DeliveryProjectionMask), sizeof(std::uint8_t)));
+                            const auto controls = sum(
+                                ledger->controlBytes[static_cast<std::size_t>(detail::ControlKind::RECORD)],
+                                sum(ledger->controlBytes[static_cast<std::size_t>(detail::ControlKind::BATCH)],
+                                    sum(sizeof(std::shared_ptr<const detail::QueueRecord>), sizeof(MuxRecordView))));
+                            const auto scratch =
+                                sum(routeScratchBytes(clients.size()),
+                                    product(clients.size(), sum(sizeof(RouteClientCursor), sizeof(std::size_t))));
+                            const auto delivery = sum(controls, recordArenaBytes(r.symbol, legacy(r), r.typedValues));
+                            const auto minimum = sum(nativeStreamFloor(work),
+                                                     sum(scratch, sum(c.records.empty() ? slotBytes : 0, delivery)));
+
+                            if (minimum > ledger->lane->capacity) {
+                                throw core::detail::RecordBlockError::CAPACITY_EXCEEDED;
+                            }
                         }
 
-                        if (share && !plan.lease) {
-                            const auto metadata = control(detail::ControlKind::RECORD);
-                            share = sum(metadata, plan.consumer) <= l.recordBytes - budget.recordBytes.load() &&
-                                    sum(metadata, plan.physical) <= limits.recordBytes - ledger->recordBytes.load();
-                        }
+                        if (ledger->lane && !prepared && !freeSlots) {
+                            try {
+                                growth.prepare(c, work);
+                                freeSlots = growth.records.size() - c.size;
+                            } catch (QueueError error) {
+                                if (error != QueueError::RESOURCE_LIMIT)
+                                    throw;
 
-                        if (!share) {
-                            // Copy fallback must not keep an otherwise releasable whole accounting owner pinned.
-                            plan = {};
-                            spend(work, 1, r.typedValues.size());
-                            const auto arena = l.compactRecordArena
-                                                   ? recordArenaBytes(r.symbol, r.values, r.typedValues)
-                                                   : l.recordArenaBytes;
-                            const auto copied = sum(control(detail::ControlKind::RECORD), arena);
-
-                            // Proven byte pressure needs neither a candidate allocation nor an exception.
-                            // Borrowed fields are still validated afresh when a later attempt can construct it.
-                            if (copied > l.recordBytes - budget.recordBytes.load() ||
-                                copied > limits.recordBytes - ledger->recordBytes.load()) {
                                 pressure = true;
+                                region = QueueResourceSetting::CLIENT_METADATA_BYTES;
                                 break;
                             }
                         }
 
-                        auto lease = share ? acquirePayload(c, payload, plan, work)
-                                           : std::shared_ptr<detail::ClientPayloadLease>{};
-                        const auto binding =
-                            routeOffer.range ? routeOffer.range->bindingGeneration : offers[next].bindingGeneration;
-                        const auto revision = routeOffer.range ? routeOffer.range->revision : offers[next].revision;
-                        const RawSourceMetadata raw{r.senderId,  r.cipher, r.eventFlags,       r.removalTime,
-                                                    r.fieldTime, binding,  r.tapeMessageTimeMs};
-                        candidates[slot * limits.routeRecords + prepared] = record(
-                            c, {r.context, r.symbol}, {}, r.eventFlags, r.values, r.typedValues, *selected, revision,
-                            raw, {}, work, false, false, false, {}, std::move(lease), share ? payload.get() : nullptr);
-                        weight = sum(weight, selected->count());
-                        ++prepared;
-                    } catch (QueueError error) {
-                        if (error != QueueError::RESOURCE_LIMIT)
-                            throw;
+                        if (prepared == freeSlots) {
+                            pressure = true;
+                            region = QueueResourceSetting::CLIENT_METADATA_BYTES;
+                            break;
+                        }
 
-                        pressure = true;
-                        break;
+                        try {
+                            const auto &payload =
+                                routeOffer.range ? routeOffer.range->payloads[next] : sourcePayloads[next];
+                            // Native receiving copies each selected row into its independently paid client record.
+                            // The legacy publisher cache owns a separate fixed index and keeps its existing share path.
+                            auto plan = ledger->lane ? PayloadPlan{} : planPayload(c, payload, work);
+                            bool share = !ledger->lane && payload &&
+                                         (plan.lease || !payload->selectionSensitive() || shareRange);
+                            const auto control = [&](detail::ControlKind kind) {
+                                return ledger->controlBytes[static_cast<std::size_t>(kind)];
+                            };
+
+                            if (plan.lease &&
+                                (control(detail::ControlKind::RECORD) > l.recordBytes - budget.recordBytes.load() ||
+                                 control(detail::ControlKind::RECORD) >
+                                     limits.recordBytes - ledger->recordBytes.load())) {
+                                pressure = true;
+                                break;
+                            }
+
+                            if (share && !plan.lease) {
+                                const auto metadata = control(detail::ControlKind::RECORD);
+                                share = sum(metadata, plan.consumer) <= l.recordBytes - budget.recordBytes.load() &&
+                                        sum(metadata, plan.physical) <= limits.recordBytes - ledger->recordBytes.load();
+                            }
+
+                            if (!share) {
+                                // Copy fallback must not keep an otherwise releasable whole accounting owner pinned.
+                                plan = {};
+                                spend(work, 1, r.typedValues.size());
+                                const auto arena = l.compactRecordArena
+                                                       ? recordArenaBytes(r.symbol, legacy(r), r.typedValues)
+                                                       : l.recordArenaBytes;
+                                const auto copied = sum(control(detail::ControlKind::RECORD), arena);
+
+                                if (ledger->lane && budget.logical) {
+                                    const auto callback = sum(
+                                        control(detail::ControlKind::BATCH),
+                                        sum(sizeof(std::shared_ptr<const detail::QueueRecord>), sizeof(MuxRecordView)));
+                                    const auto available = ledger->lane->capacity - ledger->lane->used.load();
+
+                                    // Every published row leaves a physically constructible first drain callback.
+                                    // A work-only routing turn must not consume that margin with another client's row.
+                                    if (sum(copied, callback) > available) {
+                                        throw core::detail::RecordBlockError::WOULD_BLOCK;
+                                    }
+                                }
+
+                                // Proven byte pressure needs neither a candidate allocation nor an exception.
+                                // Borrowed fields are still validated afresh when a later attempt can construct it.
+                                if (!ledger->lane && (copied > l.recordBytes - budget.recordBytes.load() ||
+                                                      copied > limits.recordBytes - ledger->recordBytes.load())) {
+                                    pressure = true;
+                                    break;
+                                }
+                            }
+
+                            auto lease = share ? acquirePayload(c, payload, plan, work)
+                                               : std::shared_ptr<detail::ClientPayloadLease>{};
+                            const auto binding =
+                                routeOffer.range ? routeOffer.range->bindingGeneration : offers[next].bindingGeneration;
+                            const auto revision = routeOffer.range ? routeOffer.range->revision : offers[next].revision;
+                            const RawSourceMetadata raw{r.senderId,  r.cipher, r.eventFlags,       r.removalTime,
+                                                        r.fieldTime, binding,  r.tapeMessageTimeMs};
+                            candidates[slot * limits.routeRecords + prepared] =
+                                record(c, {contextAt(next), r.symbol}, {}, r.eventFlags, legacy(r), r.typedValues,
+                                       *selected, revision, raw, {}, work, false, false, false, {}, std::move(lease),
+                                       share ? payload.get() : nullptr);
+                            weight = sum(weight, selected->count());
+                            ++prepared;
+                        } catch (core::detail::RecordBlockError error) {
+                            if (error == core::detail::RecordBlockError::WOULD_BLOCK && prepared) {
+                                pressure = true;
+                                break;
+                            }
+
+                            throw;
+                        } catch (QueueError error) {
+                            if (error != QueueError::RESOURCE_LIMIT)
+                                throw;
+
+                            pressure = true;
+                            break;
+                        }
+                    }
+
+                    if (prepared) {
+                        growth.publish(c);
                     }
                 }
-            }
 
-            // Every allocation and work debit precedes this client's publication. Another client's earlier
-            // publication and its cursor survive a later action's WORK_LIMIT or allocation failure.
-            if (c.port->generation != cursor.generation || c.port->stop.load(std::memory_order_acquire) == 2 ||
-                (c.closing && c.stopMode == 2)) {
-                if (c.port->generation == cursor.generation) {
-                    c.hadGap = c.epochGap = true;
-                    c.unknownEligibility = true;
+                // Every allocation and work debit precedes this client's publication. Another client's earlier
+                // publication and its cursor survive a later action's WORK_LIMIT or allocation failure.
+                if (c.port->generation != cursor.generation || c.port->stop.load(std::memory_order_acquire) == 2 ||
+                    (c.closing && c.stopMode == 2)) {
+                    if (c.port->generation == cursor.generation &&
+                        excludedStreamMaySelect(c, cursor.next - routeOffer.consumed, work)) {
+                        c.hadGap = c.epochGap = true;
+                        c.unknownEligibility = true;
+                    }
+
+                    cursor.excluded = true;
+                    routeOffer.participant = (slot + 1) % clients.size();
+
+                    return true;
                 }
 
-                cursor.excluded = true;
+                if (next == begin && pressure) {
+                    if (releasable())
+                        continue;
+
+                    fail(c, {QueueError::RESOURCE_LIMIT, {}, region});
+                    c.unknownEligibility = true;
+                    cursor.excluded = true;
+                    routeOffer.participant = (slot + 1) % clients.size();
+
+                    return true;
+                }
+
+                if (run.count) {
+                    c.streamRange.push(std::move(run));
+                    count(c.counts.queueAdmitted, prepared, c.counts.saturated);
+                    count(counts.queueAdmitted, prepared, counts.saturated);
+                    core::detail::updateDelivery(c.statistics, [&](auto &s) {
+                        s.admittedEvents.add(weight);
+                        s.pendingEvents += weight;
+                    });
+                } else {
+                    for (std::size_t i = 0; i < prepared; ++i)
+                        enqueue(c, std::move(candidates[slot * limits.routeRecords + i]));
+                }
+
+                cursor.next = next;
                 routeOffer.participant = (slot + 1) % clients.size();
 
                 return true;
-            }
+            } catch (core::detail::RecordBlockError error) {
+                routeOffer.participant = (slot + 1) % clients.size();
 
-            if (next == begin && pressure) {
-                if (releasable())
+                if (error == core::detail::RecordBlockError::WOULD_BLOCK) {
                     continue;
+                }
 
-                fail(c, {QueueError::RESOURCE_LIMIT, {}, region});
+                fail(c, {QueueError::RESOURCE_LIMIT, {}, QueueResourceSetting::CLIENT_METADATA_BYTES});
                 c.unknownEligibility = true;
                 cursor.excluded = true;
-                routeOffer.participant = (slot + 1) % clients.size();
 
                 return true;
             }
-
-            if (run.count) {
-                c.streamRange.push(std::move(run));
-                count(c.counts.queueAdmitted, prepared, c.counts.saturated);
-                count(counts.queueAdmitted, prepared, counts.saturated);
-                core::detail::updateDelivery(c.statistics, [&](auto &s) {
-                    s.admittedEvents.add(weight);
-                    s.pendingEvents += weight;
-                });
-            } else {
-                for (std::size_t i = 0; i < prepared; ++i)
-                    enqueue(c, std::move(candidates[slot * limits.routeRecords + i]));
-            }
-
-            cursor.next = next;
-            routeOffer.participant = (slot + 1) % clients.size();
-
-            return true;
         }
 
         return false;
     } catch (QueueFailure error) {
         return std::unexpected(error);
+    } catch (core::detail::RecordBlockError error) {
+        if (error == core::detail::RecordBlockError::WOULD_BLOCK) {
+            return false;
+        }
+
+        return std::unexpected(QueueFailure{QueueError::RESOURCE_LIMIT, {}});
     } catch (QueueError error) {
         return std::unexpected(QueueFailure{error, {}});
     } catch (const std::bad_alloc &) {
@@ -5962,9 +7632,17 @@ std::expected<bool, QueueFailure> MuxQueue::State::callback(Client &c, QueueWork
                             sum(ledger->controlBytes[static_cast<std::size_t>(detail::ControlKind::BATCH)],
                                 product(selected + 1, sum(sizeof(MuxRecordView),
                                                           sizeof(std::shared_ptr<const detail::QueueRecord>))));
-                        const auto available = clientBudget.limits.batchBytes - clientBudget.batchBytes.load();
+                        auto available = clientBudget.limits.batchBytes - clientBudget.batchBytes.load();
+
+                        if (stream && ledger->lane && clientBudget.logical) {
+                            available = std::min(available, ledger->lane->capacity - ledger->lane->used.load());
+                        }
 
                         if (composite > available) {
+                            if (!selected && stream && ledger->lane && composite <= clientBudget.limits.batchBytes) {
+                                throw core::detail::RecordBlockError::WOULD_BLOCK;
+                            }
+
                             if (!selected)
                                 throw QueueError::RESOURCE_LIMIT;
 
@@ -6361,6 +8039,25 @@ std::expected<bool, QueueFailure> MuxQueue::State::callback(Client &c, QueueWork
     }
 }
 
+/** A native generation may wait for a sibling retained batch in its single logical quota.
+ * Both the initial candidate and the sealed prefix are built before consume. On temporary pressure the same
+ * queue prefix and source acknowledgements remain available to a later scheduler turn.
+ */
+std::expected<bool, QueueFailure> MuxQueue::State::callbackNativeFamily(Client &c, QueueWork &work, bool retainedOnly,
+                                                                        detail::QueuePreOfferWork turnStart) {
+    try {
+        return callback(c, work, retainedOnly, turnStart);
+    } catch (core::detail::RecordBlockError error) {
+        if (error == core::detail::RecordBlockError::WOULD_BLOCK) {
+            return false;
+        }
+
+        fail(c, {QueueError::RESOURCE_LIMIT, {}});
+
+        return true;
+    }
+}
+
 std::expected<bool, QueueFailure> MuxQueue::State::close(Client &c, QueueWork &work, bool retainedOnly) {
     if (!c.closing) {
         return false;
@@ -6544,7 +8241,8 @@ std::expected<bool, QueueFailure> MuxQueue::State::close(Client &c, QueueWork &w
             return false;
 
         spend(work, clients.size(), 0, 0, product(clients.size(), sizeof(Client)));
-        auto cleared = interest.clear(c.interest, work.interest);
+        auto cleared =
+            ledger->lane ? interest.removeClient(c.interest, work.interest) : interest.clear(c.interest, work.interest);
 
         if (!cleared) {
             if (cleared.error() == MuxError::WORK_LIMIT)
@@ -6683,6 +8381,10 @@ QueueCapacity MuxQueue::capacity() const noexcept {
     auto result = state_->capacity;
     result.resourcePolicy = state_->limits.resourcePolicy;
     result.fixedBytes = state_->ledger->fixedCapacity;
+
+    if (const auto &lane = state_->ledger->lane) {
+        result.fixedBytes = state_->ledger->ownerFloor() + result.queueBytes - lane->capacity;
+    }
 
     if (state_->stream) {
         const auto source = state_->stream->capacity();
@@ -6995,6 +8697,7 @@ std::expected<QueueProgress, QueueFailure> MuxQueue::State::resetStep(QueueWork 
         reset.globalAcknowledged = stream != nullptr;
         ++epochGeneration;
         sourceIdentity.reset();
+        epochFunding = {};
         reset.phase = ResetPhase::NOTICE_PUBLICATION_PENDING;
         resetCursor = 0;
 
@@ -7140,19 +8843,22 @@ std::expected<QueueAdmission, QueueFailure> MuxQueue::admit(protocol::LiveEvent 
         if (data && event.messageType() != type)
             throw QueueError::INVALID_EVENT;
 
-        if (!s.limits.resourcePolicy && event.records().size() > s.limits.sourceRecords)
+        const auto rows = protocol::detail::SharedRecordAccess::rows(event);
+
+        if (!s.limits.resourcePolicy && rows.records.size() > s.limits.sourceRecords)
             throw QueueError::RESOURCE_LIMIT;
 
-        if (s.limits.resourcePolicy && data && event.residentBytes() > s.stream->capacity().stagedBytes)
+        if (!s.ledger->lane && s.limits.resourcePolicy && s.stream && data &&
+            event.residentBytes() > s.stream->capacity().stagedBytes)
             throw QueueFailure{QueueError::RESOURCE_LIMIT, {}, QueueResourceSetting::SOURCE_STAGED_BYTES};
 
-        spend(work, product(event.records().size(), s.contexts.size()));
+        spend(work, product(rows.records.size(), s.contexts.size()));
 
-        for (const auto &record : event.records()) {
+        for (const auto &record : rows.records) {
             bool matched = false;
 
             for (const auto &entry : s.contexts) {
-                if (entry.id == record.localId && entry.context.matches(record.context)) {
+                if (entry.id == record.localId && rows.matches(record, entry.context)) {
                     matched = true;
                     break;
                 }
@@ -7162,13 +8868,15 @@ std::expected<QueueAdmission, QueueFailure> MuxQueue::admit(protocol::LiveEvent 
                 throw QueueError::INVALID_CONTEXT;
         }
 
-        for (const auto &payload : protocol::detail::SharedRecordAccess::payloads(event, event.records())) {
-            spend(work, 1);
+        if (!s.ledger->lane) {
+            for (const auto &payload : protocol::detail::SharedRecordAccess::payloads(event, rows.records)) {
+                spend(work, 1);
 
-            if (payload && payload->fixedOwnerIdentity() &&
-                (s.ledger->publicationBinding.get() != payload->fixedOwnerIdentity() ||
-                 s.ledger->publicationBindingBytes != payload->fixedOwnerBytes())) {
-                throw QueueError::INVALID_CONFIGURATION;
+                if (payload && payload->fixedOwnerIdentity() &&
+                    (s.ledger->publicationBinding.get() != payload->fixedOwnerIdentity() ||
+                     s.ledger->publicationBindingBytes != payload->fixedOwnerBytes())) {
+                    throw QueueError::INVALID_CONFIGURATION;
+                }
             }
         }
 
@@ -7177,17 +8885,79 @@ std::expected<QueueAdmission, QueueFailure> MuxQueue::admit(protocol::LiveEvent 
         if (s.sourceIdentity && !s.sourceIdentity->sameEpoch(identity))
             throw QueueError::INVALID_EPOCH;
 
-        const auto n = event.records().size();
+        const auto n = rows.records.size();
         const auto kind = data ? AdmissionKind::DATA : AdmissionKind::RELEASE_ONLY;
+
+        if (s.ledger->lane) {
+            struct StreamCommands {
+                State *owner;
+                bool committed = false;
+
+                ~StreamCommands() {
+                    if (owner && !committed) {
+                        owner->releaseStreamCommands();
+                    }
+                }
+            } commands{s.stream && data ? &s : nullptr};
+
+            if (commands.owner) {
+                for (const auto &client : s.clients) {
+                    if (!client || client->closing || client->sourceClosed) {
+                        continue;
+                    }
+
+                    std::lock_guard lock(client->port->mutex);
+
+                    if (client->port->size) {
+                        throw QueueError::BUSY;
+                    }
+
+                    client->port->streamRouting.store(true, std::memory_order_release);
+                }
+            }
+
+            core::detail::RecordByteReservation candidateEpoch;
+
+            if (!s.sourceIdentity) {
+                const auto bytes = collectors::detail::nativeEpochBackingBytes(identity, work.visits);
+
+                if (sum(s.ledger->ownerFloor(), bytes) > s.ledger->lane->capacity) {
+                    throw QueueError::RESOURCE_LIMIT;
+                }
+
+                candidateEpoch = core::detail::RecordByteReservation(s.ledger->lane, bytes);
+            }
+
+            spend(work, sum(s.clients.size(), 1), 0, 0, event.releaseBytes());
+
+            if (data) {
+                s.stageFamily(event, work);
+            }
+
+            protocol::LiveEvent consumed(std::move(event));
+
+            if (!s.sourceIdentity) {
+                s.epochFunding = std::move(candidateEpoch);
+            }
+
+            commands.committed = s.stream && s.pendingPhase == State::Pending::ROUTING;
+        } else {
+            s.pending.emplace(std::move(event));
+            s.pendingRecords = n;
+            s.pendingPhase = data ? State::Pending::UNSTAGED : State::Pending::RELEASE_ONLY;
+        }
+
         s.sourceIdentity = identity;
-        s.pending.emplace(std::move(event));
-        s.pendingRecords = n;
-        s.pendingPhase = data ? State::Pending::UNSTAGED : State::Pending::RELEASE_ONLY;
         s.canAdmit = false;
         count(s.counts.acceptedFrames, 1, s.counts.saturated);
         count(s.counts.acceptedRecords, n, s.counts.saturated);
 
         return QueueAdmission{kind, n, s.epoch()};
+    } catch (const collectors::detail::NativeFrameWorkLimit &) {
+        return std::unexpected(QueueFailure{QueueError::WORK_LIMIT, {}});
+    } catch (core::detail::RecordBlockError error) {
+        return std::unexpected(QueueFailure{
+            error == core::detail::RecordBlockError::WOULD_BLOCK ? QueueError::BUSY : QueueError::RESOURCE_LIMIT, {}});
     } catch (QueueFailure failure) {
         return std::unexpected(failure);
     } catch (QueueError e) {
@@ -7320,19 +9090,7 @@ std::expected<QueueProgress, QueueFailure> MuxQueue::progressImpl(QueueWork &wor
                 staged = true;
                 s.pendingPhase = s.pending->residentBytes() ? State::Pending::RELEASE_ONLY : State::Pending::NONE;
 
-                for (auto &c : s.clients) {
-                    if (c && !c->closing && s.history->viewState(c->history) == collectors::HistoryViewState::FAILED) {
-                        const auto failure = s.history->viewFailure(c->history);
-                        s.fail(*c, {QueueError::RESOURCE_LIMIT,
-                                    failure ? std::optional<QueueSourceError>{failure->cause} : std::nullopt});
-
-                        if (failure) {
-                            count(c->counts.discarded, failure->pendingItemsDiscarded, c->counts.saturated);
-                            count(s.counts.discarded, failure->pendingItemsDiscarded, s.counts.saturated);
-                            c->unknownEligibility = failure->initialIncomplete || failure->unknownFollowingLoss;
-                        }
-                    }
-                }
+                s.failHistoryViews();
             }
 
             if (s.pendingPhase == State::Pending::NONE) {
@@ -7431,8 +9189,11 @@ std::expected<QueueProgress, QueueFailure> MuxQueue::progressImpl(QueueWork &wor
 
             kind = QueueProgressKind::COMMAND;
         } else if (activePhase == 2) {
-            if (c && mode != ProgressMode::DEFER_CALLBACKS)
-                action = s.callback(*c, work, retainedOnly, turnStart);
+            if (c && mode != ProgressMode::DEFER_CALLBACKS) {
+                const bool nativeFamily = s.ledger->lane && (c->budget->logical || s.stream);
+                action = nativeFamily ? s.callbackNativeFamily(*c, work, retainedOnly, turnStart)
+                                      : s.callback(*c, work, retainedOnly, turnStart);
+            }
 
             kind = QueueProgressKind::CALLBACK;
         } else if (activePhase == 3) {
@@ -7848,6 +9609,7 @@ detail::QueueScheduleAccess::bindPublicationSchema(MuxQueue &queue, std::shared_
         }
 
         ledger.fixedCapacity = fixed;
+        ledger.permanentOwnerBytes.fetch_add(bytes, std::memory_order_release);
         ledger.fixed.fetch_add(bytes);
         ledger.publicationBindingBytes = bytes;
         ledger.publicationBinding = std::move(binding);
@@ -7902,6 +9664,14 @@ QueueResources MuxQueue::resources() const noexcept {
     r.fixedBytes = l.fixed.load();
     r.residentBytes = l.fixed.load() + l.clientFixed.load() + l.recordBytes.load() + l.batchBytes.load();
     r.reservedBytes = l.reservedBytes.load();
+
+    if (l.lane) {
+        const auto bootstrap = s.capacity.queueBytes - l.lane->capacity;
+        r.fixedBytes += bootstrap + l.provenanceBytes;
+        r.residentBytes += bootstrap + l.provenanceBytes;
+        r.reservedBytes = bootstrap + l.lane->used.load(std::memory_order_relaxed);
+    }
+
     r.generations = l.generations.load();
     r.dataItems = l.records.load();
     r.recordBytes = l.recordBytes.load();
@@ -8014,6 +9784,7 @@ MuxQueue::State::~State() {
     ticker.reset();
     history.reset();
     sourceIdentity.reset();
+    epochFunding = {};
     {
         auto retired = std::move(interest);
     }
@@ -8059,6 +9830,7 @@ MuxQueue::State::~State() {
         result.unknownEligibility = true;
         result.unknownUpstreamLoss = true;
         result.reset = reset;
+        detail::Object<detail::NativeCommand> retired;
         std::lock_guard lock(c->port->mutex);
 
         for (auto &cmd : c->port->commands)
@@ -8079,6 +9851,14 @@ MuxQueue::State::~State() {
                 cmd.count = 0;
             }
 
+        for (auto *cmd = c->port->firstNative.get(); cmd; cmd = cmd->next.get()) {
+            std::lock_guard complete(cmd->completion->mutex);
+            cmd->completion->result =
+                MuxCommandResult{cmd->completion->id, CommandStatus::CANCELLED_CLOSING, c->desiredRevision, false, {}};
+        }
+
+        retired = std::move(c->port->firstNative);
+        c->port->lastNative = nullptr;
         c->port->size = 0;
         c->port->terminal = result;
         c->port->state = QueueClientState::TERMINAL;

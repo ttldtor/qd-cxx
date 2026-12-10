@@ -78,12 +78,8 @@ void validateReceivingLane(const std::optional<ReceivingLaneBytes> &lane, bool s
 }
 
 void validateReceivingPolicy(const EndpointOptions &options) {
-    if (!options.receivingResourcePolicy)
-        return;
-
-    const auto *policy = std::get_if<ReceivingByteResourcePolicy>(&*options.receivingResourcePolicy);
-
-    if (!policy)
+    if (options.receivingResourcePolicy &&
+        std::holds_alternative<ReceivingLegacyCountPolicy>(*options.receivingResourcePolicy))
         return;
 
     if (options.batchRecords != EndpointOptions::MAXIMUM_BATCH_RECORDS)
@@ -91,6 +87,11 @@ void validateReceivingPolicy(const EndpointOptions &options) {
 
     if (options.pendingRecords != EndpointOptions::MAXIMUM_PENDING_RECORDS)
         reject(ErrorCode::INVALID_ARGUMENT, "receiving-byte-pending-records-conflict");
+
+    if (!options.receivingResourcePolicy)
+        return;
+
+    const auto *policy = std::get_if<ReceivingByteResourcePolicy>(&*options.receivingResourcePolicy);
 
     if (!policy->decodedFrameBytes || policy->decodedFrameBytes > policy->inputBytes)
         reject(ErrorCode::INVALID_ARGUMENT, "receiving-byte-input");
@@ -376,7 +377,7 @@ void validateEndpointOptions(const EndpointOptions &options) {
     const auto durationValid = [](std::chrono::milliseconds value) {
         return value.count() > 0 && value.count() <= INT_MAX;
     };
-    const auto bytePolicy = options.receivingResourcePolicy &&
+    const auto bytePolicy = !options.receivingResourcePolicy ||
                             std::holds_alternative<ReceivingByteResourcePolicy>(*options.receivingResourcePolicy);
     const auto receiveBytes = options.maximumReceiveMessageBytes;
     const auto receiveBodyValid = bytePolicy ? receiveBytes != 0 && receiveBytes <= INT_MAX

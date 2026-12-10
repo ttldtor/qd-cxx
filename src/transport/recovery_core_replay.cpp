@@ -1,6 +1,8 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
+#include "../core/funded_record_array.hpp"
 #include "recovery_core_support.hpp"
+#include "source_replay.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -154,6 +156,50 @@ void candidate(RecoveryReplay &replay, std::optional<std::size_t> removed, const
     next.revision = replay.banks[0].revision;
 }
 
+/** Temporary normalized HISTORY REMOVE requests. The loan outlives the copied provenance/text views. */
+struct HistoryRemovePrefix {
+    core::detail::RecordByteReservation backing;           ///< Physical array debt, released after request destruction.
+    std::unique_ptr<core::SubscriptionRequest[]> requests; ///< Metadata copies borrowing only stable bank text.
+};
+
+/** Copy a bounded withdrawal prefix without changing the old emitted bank.
+ * @param requests Stable contiguous old-bank requests, borrowed through the synchronous compose only.
+ * @param source Actual source OUTPUT owner and mandatory same-epoch footprint.
+ * @param work Actual copy/default-initialization/disposal work, retained on failure.
+ * @return Prepaid temporary requests, or empty when its physical debt cannot coexist; single-item fallback is legal.
+ */
+std::optional<HistoryRemovePrefix> historyRemovePrefix(std::span<const core::SubscriptionRequest> requests,
+                                                       const SourceRecoveryState &source, RecoveryWork &work) {
+    try {
+        const auto bytes = core::detail::recordArrayBytes<core::SubscriptionRequest>(requests.size());
+        const auto &output = source.profile.domains.output();
+        const auto fixed = core::detail::recordByteSum(source.epochOutputFixed, source.heldOutputBytes());
+
+        if (fixed > output->capacity || bytes > output->capacity - fixed)
+            return std::nullopt;
+
+        HistoryRemovePrefix result;
+        result.backing = core::detail::RecordByteReservation::adopt(output, 0);
+
+        if (!result.backing.tryGrowTo(bytes))
+            return std::nullopt;
+
+        recoveryDebit(recoveryProduct(requests.size(), 4), work.visits);
+        recoveryDebit(recoveryProduct(bytes, 2), work.bytes);
+        result.requests = core::detail::prepaidRecordArray<core::SubscriptionRequest>(requests.size(), bytes);
+        static_assert(std::is_nothrow_copy_assignable_v<core::SubscriptionRequest>);
+
+        for (std::size_t i = 0; i < requests.size(); ++i) {
+            result.requests[i] = requests[i];
+            result.requests[i].historyBound.reset();
+        }
+
+        return std::optional<HistoryRemovePrefix>{std::move(result)};
+    } catch (core::detail::RecordBlockError) {
+        return std::nullopt;
+    }
+}
+
 } // namespace
 
 RecoveryObservation RecoveryCore::replay(RecoveryTicket ticket, RecoveryTurnWork &work) {
@@ -172,48 +218,75 @@ RecoveryObservation RecoveryCore::replay(RecoveryTicket ticket, RecoveryTurnWork
             continue;
 
         auto &maps = configuration_.replay[family];
-        snapshot(*queue, maps, work.recovery);
-        const auto &latest = maps.banks[0];
-        const auto &emitted = maps.banks[1];
-        std::optional<std::size_t> removed;
-        std::optional<std::size_t> replaced;
-        const core::SubscriptionRequest *added = nullptr;
+        core::SubscriptionRequest request{};
+        bool remove = false;
 
-        for (std::size_t index = 0; index != emitted.size; ++index) {
-            const auto target = find(latest, emitted.entries[index], work.recovery);
+        if (auto *source = configuration_.source) {
+            auto &bank = source->replay[family];
+            const auto fixed = core::detail::recordByteSum(source->epochOutputFixed, source->heldOutputBytes());
 
-            if (!target) {
-                removed = index;
-                break;
+            if (auto refreshed = bank.refresh(queue->aggregateEntries(), queue->revision(),
+                                              source->profile.domains.output(), fixed, work.recovery);
+                !refreshed) {
+                if (refreshed.error() == core::detail::RecordBlockError::WOULD_BLOCK)
+                    return recoveryResult(ticket, RecoveryCompletion::OUTPUT_BLOCKED);
+
+                recoveryRefuse(RecoveryError::RESOURCE_LIMIT, "source-replay-backing");
             }
 
-            if (latest.entries[*target].historyBound != emitted.entries[index].historyBound) {
-                // HISTORY ADD replaces this key's lower bound; do not withdraw healthy overlapping views.
-                replaced = index;
-                added = &latest.entries[*target];
-                break;
-            }
-        }
+            backend_.sourceReplayBytes(source->heldOutputBytes());
 
-        if (!removed && !replaced) {
-            for (std::size_t index = 0; index != latest.size; ++index) {
-                if (!find(emitted, latest.entries[index], work.recovery)) {
-                    added = &latest.entries[index];
+            if (!bank.count) {
+                converged_[family] = true;
+                continue;
+            }
+
+            converged_[family] = false;
+        } else {
+            snapshot(*queue, maps, work.recovery);
+            const auto &latest = maps.banks[0];
+            const auto &emitted = maps.banks[1];
+            std::optional<std::size_t> removed;
+            std::optional<std::size_t> replaced;
+            const core::SubscriptionRequest *added = nullptr;
+
+            for (std::size_t index = 0; index != emitted.size; ++index) {
+                const auto target = find(latest, emitted.entries[index], work.recovery);
+
+                if (!target) {
+                    removed = index;
+                    break;
+                }
+
+                if (latest.entries[*target].historyBound != emitted.entries[index].historyBound) {
+                    // HISTORY ADD replaces this key's lower bound; do not withdraw healthy overlapping views.
+                    replaced = index;
+                    added = &latest.entries[*target];
                     break;
                 }
             }
+
+            if (!removed && !replaced) {
+                for (std::size_t index = 0; index != latest.size; ++index) {
+                    if (!find(emitted, latest.entries[index], work.recovery)) {
+                        added = &latest.entries[index];
+                        break;
+                    }
+                }
+            }
+
+            if (!removed && !added) {
+                converged_[family] = true;
+                continue;
+            }
+
+            converged_[family] = false;
+            candidate(maps, removed ? removed : replaced, added, work.recovery);
+            request = removed ? emitted.entries[*removed] : *added;
+            remove = removed.has_value();
         }
 
-        if (!removed && !added) {
-            converged_[family] = true;
-            continue;
-        }
-
-        converged_[family] = false;
-        candidate(maps, removed ? removed : replaced, added, work.recovery);
-        auto request = removed ? emitted.entries[*removed] : *added;
-
-        if (removed)
+        if (remove)
             request.historyBound.reset();
 
         constexpr std::array adds{protocol::SubscriptionMessage::TICKER_ADD, protocol::SubscriptionMessage::STREAM_ADD,
@@ -221,8 +294,63 @@ RecoveryObservation RecoveryCore::replay(RecoveryTicket ticket, RecoveryTurnWork
         constexpr std::array removes{protocol::SubscriptionMessage::TICKER_REMOVE,
                                      protocol::SubscriptionMessage::STREAM_REMOVE,
                                      protocol::SubscriptionMessage::HISTORY_REMOVE};
-        // A single-entry chunk is a whole frame. An individually unrepresentable legal entry fails terminally.
-        const auto admitted = backend_.subscribe(removed ? removes[family] : adds[family], {&request, 1}, work.session);
+        std::size_t selected = 1;
+        const auto subscribe = [&](bool single) -> std::expected<void, RecoveryDiagnostic> {
+            auto *source = configuration_.source;
+
+            if (!source)
+                return backend_.subscribe(remove ? removes[family] : adds[family], {&request, 1}, work.session);
+
+            auto &bank = source->replay[family];
+            std::span<const core::SubscriptionRequest> prefix;
+
+            if (single) {
+                recoveryDebit(1, work.recovery.visits);
+                prefix = {&bank.next(remove), 1};
+            } else {
+                const auto body = std::min(source->profile.outputFrameBytes,
+                                           static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()));
+                prefix = bank.nextPrefix(body, remove, work.recovery);
+            }
+
+            selected = prefix.size();
+            const auto message = remove ? removes[family] : adds[family];
+
+            if (message != protocol::SubscriptionMessage::HISTORY_REMOVE)
+                return backend_.subscribe(message, prefix, work.session);
+
+            if (selected > 1) {
+                if (auto normalized = historyRemovePrefix(prefix, *source, work.recovery)) {
+                    const auto held = source->heldOutputBytes();
+                    struct RestoreFloor {
+                        RecoveryBackend &backend;
+                        std::size_t held;
+
+                        ~RestoreFloor() {
+                            backend.sourceReplayBytes(held);
+                        }
+                    } restore{backend_, held};
+                    backend_.sourceReplayBytes(core::detail::recordByteSum(held, normalized->backing.size()));
+
+                    return backend_.subscribe(message, {normalized->requests.get(), selected}, work.session);
+                }
+            }
+
+            // The existing one-request stack copy needs no temporary array. Low OUTPUT must not turn its own
+            // optional normalization scratch into an intrinsic failure or a self-owned WOULD_BLOCK retry loop.
+            selected = 1;
+            auto withdrawal = prefix.front();
+            withdrawal.historyBound.reset();
+
+            return backend_.subscribe(message, {&withdrawal, 1}, work.session);
+        };
+        auto admitted = subscribe(false);
+
+        // A legal singleton can fit while a larger frame or its HISTORY normalization scratch cannot coexist.
+        // All borrowed spans and temporary loans from the failed attempt have retired before this exact fallback.
+        if (!cutoff_ && configuration_.source && selected > 1 && !admitted &&
+            admitted.error().error == RecoveryError::RESOURCE_LIMIT)
+            admitted = subscribe(true);
 
         if (cutoff_)
             return recoveryResult(ticket, RecoveryCompletion::DEFERRED);
@@ -246,7 +374,12 @@ RecoveryObservation RecoveryCore::replay(RecoveryTicket ticket, RecoveryTurnWork
             return result;
         }
 
-        std::swap(maps.banks[1], maps.banks[2]);
+        if (auto *source = configuration_.source) {
+            source->replay[family].commit(selected);
+            backend_.sourceReplayBytes(source->heldOutputBytes());
+        } else
+            std::swap(maps.banks[1], maps.banks[2]);
+
         result.outputAdmitted = true;
 
         return result;

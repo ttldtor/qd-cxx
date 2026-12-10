@@ -29,6 +29,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -391,7 +392,7 @@ TEST_CASE("fixed byte tape uses accepted catalog field limits rather than networ
         q::core::LocalProfile::BINARY_FIELDS_V1);
     REQUIRE(partial);
 
-    for (const auto *schema : {&profile.schema, &*partial}) {
+    for (const auto *schema : {&profile.schema.get(), &*partial}) {
         CAPTURE(schema->records().size());
         auto work = tapeWork();
         api::detail::TapeFileSource baseline(RAW_QUOTE, {}, *schema, limits, profile.family, work);
@@ -628,8 +629,8 @@ TEST_CASE("real RAW tape routes IBM Quote through ordinary STREAM and TICKER sub
         } else {
             REQUIRE(latest);
             CHECK(latest->symbol == u"IBM");
-            CHECK(latest->bidPrice.raw == received.front().bidPrice.raw);
-            CHECK(latest->eventTime == received.front().eventTime);
+            CHECK(latest->bidPrice.raw == received.back().bidPrice.raw);
+            CHECK(latest->eventTime == received.back().eventTime);
         }
 
         CHECK_FALSE(observedLatestWhileClosing);
@@ -1099,7 +1100,11 @@ TEST_CASE("tape restart cancels a queued old callback and reopens from byte zero
     REQUIRE(stale);
     CHECK(subscription->getStatistics().sourceEpoch == 1);
     endpoint->restartTape();
-    REQUIRE(endpoint->awaitState(api::EndpointState::CONNECTED, Clock::now() + 5s).status == api::WaitStatus::REACHED);
+    const auto restarted = endpoint->awaitState(api::EndpointState::CONNECTED, Clock::now() + 5s);
+    INFO("restart status=", static_cast<unsigned>(restarted.status), ", state=", static_cast<unsigned>(restarted.state),
+         ", code=", static_cast<unsigned>(restarted.diagnostic.code), ", stage=", restarted.diagnostic.stage,
+         ", nativeCode=", restarted.diagnostic.nativeCode, ", detailCode=", restarted.diagnostic.detailCode);
+    REQUIRE(restarted.status == api::WaitStatus::REACHED);
     auto first = policy->take();
     REQUIRE(first);
     CHECK(stale->run() == api::CallbackTaskRunResult::CANCELLED);
@@ -1163,7 +1168,11 @@ TEST_CASE("tape restart invalidates old HISTORY coverage and rebuilds it on a ne
     REQUIRE(firstComplete);
     CHECK(events.load() == 3);
     endpoint->restartTape();
-    REQUIRE(endpoint->awaitState(api::EndpointState::CONNECTED, Clock::now() + 5s).status == api::WaitStatus::REACHED);
+    const auto restarted = endpoint->awaitState(api::EndpointState::CONNECTED, Clock::now() + 5s);
+    INFO("restart status=", static_cast<unsigned>(restarted.status), ", state=", static_cast<unsigned>(restarted.state),
+         ", code=", static_cast<unsigned>(restarted.diagnostic.code), ", stage=", restarted.diagnostic.stage,
+         ", nativeCode=", restarted.diagnostic.nativeCode, ", detailCode=", restarted.diagnostic.detailCode);
+    REQUIRE(restarted.status == api::WaitStatus::REACHED);
     const auto between = subscription->getHistorySnapshot();
     CHECK_FALSE(complete(between, 1));
     CHECK_FALSE(complete(between, 2));
@@ -1279,11 +1288,15 @@ TEST_CASE("funded tape CONTROL admits its complete newly retained descriptor and
     api::EndpointOptions options;
     options.contract = api::DeliveryContract::STREAM;
     auto profile = api::detail::prepareReceivingProfile(runtimeOptions(), options, {}, 0, true);
-    auto origin = std::make_shared<const q::core::LocalSchema>(std::move(profile.schema));
+    auto origin = std::make_shared<const q::core::LocalSchema>(profile.schema.get());
     auto limits = profile.endpoint.settings().budgets.session;
+    limits.snapshotBytes = 0;
     const auto fee = *q::core::detail::qualifiedRecordControlBytes<q::core::detail::RecordByteState>();
     TemporaryTape tape;
     const auto path = tape.writeQuoteDescription();
+    auto legacyWork = tapeWork();
+    CHECK_THROWS_AS(api::detail::TapeFileSource(path, {}, *origin, limits, profile.family, legacyWork),
+                    std::invalid_argument);
     constexpr std::size_t maximum = 16 * 1024 * 1024;
     auto check = [&](std::size_t decodedCap, bool fits) {
         auto domains = q::core::detail::SourceByteDomains::create(maximum, fee);
@@ -1326,8 +1339,9 @@ TEST_CASE("funded tape stops without EOF and charges every retained metadata ret
     api::EndpointOptions options;
     options.contract = api::DeliveryContract::STREAM;
     auto profile = api::detail::prepareReceivingProfile(runtimeOptions(), options, {}, 0, true);
-    auto origin = std::make_shared<const q::core::LocalSchema>(std::move(profile.schema));
+    auto origin = std::make_shared<const q::core::LocalSchema>(profile.schema.get());
     auto limits = profile.endpoint.settings().budgets.session;
+    limits.snapshotBytes = 0;
     const auto fee = *q::core::detail::qualifiedRecordControlBytes<q::core::detail::RecordByteState>();
     constexpr std::size_t maximum = 16 * 1024 * 1024;
     TemporaryTape tape;
@@ -1453,7 +1467,7 @@ TEST_CASE("funded binary file and frame share the endpoint root across two real 
     api::EndpointOptions options;
     options.contract = api::DeliveryContract::STREAM;
     auto profile = api::detail::prepareReceivingProfile(runtimeOptions(), options, {}, 0, true);
-    auto origin = std::make_shared<const q::core::LocalSchema>(std::move(profile.schema));
+    auto origin = std::make_shared<const q::core::LocalSchema>(profile.schema.get());
     auto limits = profile.endpoint.settings().budgets.session;
     limits.frame = {65536, 65545};
     constexpr std::size_t decodedBytes = 32 * 1024 * 1024;
@@ -1515,7 +1529,7 @@ TEST_CASE("funded tape retries one whole frame under occupied INPUT and rejects 
     api::EndpointOptions options;
     options.contract = api::DeliveryContract::STREAM;
     auto profile = api::detail::prepareReceivingProfile(runtimeOptions(), options, {}, 0, true);
-    auto origin = std::make_shared<const q::core::LocalSchema>(std::move(profile.schema));
+    auto origin = std::make_shared<const q::core::LocalSchema>(profile.schema.get());
     auto limits = profile.endpoint.settings().budgets.session;
     limits.frame = {65536, 65545};
     constexpr std::size_t maximum = 16 * 1024 * 1024;

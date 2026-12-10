@@ -128,10 +128,12 @@ TcpOptions tcpOptions(const client::EndpointSettings &settings, TlsDnsOptions dn
  * ownership, and its destructor drains every native borrower before destroying the engine.
  */
 struct TlsRuntime::Impl {
-    client::EndpointOptions endpoint; ///< Retained immutable schema/settings/provider owner.
-    TlsRequirements requirements;     ///< Exact copied immutable proof shape and all phase vectors.
-    TlsWorkVector disposal;           ///< Factory-prepaid owned retirement credit; never aliases caller work.
-    TlsResources reservation;         ///< Conservative simultaneous requested backing, unchanged after close.
+    core::detail::RecordByteReservation inputBacking; ///< Released after native drain and private SDK retirement.
+    core::detail::RecordByteReservation tokenBacking; ///< Released after the authorization staging buffer.
+    client::EndpointOptions endpoint;                 ///< Retained immutable schema/settings/provider owner.
+    TlsRequirements requirements;                     ///< Exact copied immutable proof shape and all phase vectors.
+    TlsWorkVector disposal;   ///< Factory-prepaid owned retirement credit; never aliases caller work.
+    TlsResources reservation; ///< Conservative simultaneous requested backing, unchanged after close.
     detail::TlsCredentialAttempt credentialAttempt;     ///< Optional Feed fence captured at this attempt's factory.
     std::thread::id owner = std::this_thread::get_id(); ///< Immutable serialized owner affinity.
     std::unique_ptr<char16_t[]> token;                  ///< Fresh per-attempt bounded credential backing.
@@ -147,10 +149,12 @@ struct TlsRuntime::Impl {
     bool abortRequested = false; ///< Request-only cutoff, applied by the next safe poll/destruction.
     bool explicitAbort = false;  ///< User request/public retirement, distinct from an internally observed failure.
     bool initialFunded = false;  ///< Once-only H was copied from a successful admission.
-    bool authorizationAttempted = false; ///< Provider is never called again for this attempt.
-    bool credentialSuperseded = false;   ///< Feed will apply its newer logical cutoff before another native turn.
-    bool verifiedObserved = false;       ///< Authentication deadline was installed exactly once.
-    std::size_t pendingPlaintext = 0;    ///< Last known unaccepted application suffix before native retirement.
+    bool authorizationAttempted = false;         ///< Provider is never called again for this attempt.
+    std::optional<std::size_t> stagedTokenUnits; ///< Source-only token retained across foreign OUTPUT pressure.
+    protocol::LiveIdentity stagedTokenIdentity;  ///< Exact epoch/generation captured before the provider call.
+    bool credentialSuperseded = false; ///< Feed will apply its newer logical cutoff before another native turn.
+    bool verifiedObserved = false;     ///< Authentication deadline was installed exactly once.
+    std::size_t pendingPlaintext = 0;  ///< Last known unaccepted application suffix before native retirement.
 
     /** Retain immutable inputs before any SDK construction.
      * @param source Explicit immutable endpoint.
@@ -294,7 +298,7 @@ struct TlsRuntime::Impl {
 
         const auto &tls = *endpoint.settings().tls;
 
-        if (authorizationAttempted) {
+        if (authorizationAttempted && !stagedTokenUnits) {
             fail(diagnostic(TlsError::AUTHENTICATION_DENIED, "tls-authentication-denied"));
 
             return {};
@@ -313,7 +317,10 @@ struct TlsRuntime::Impl {
         const auto capacity = *tls.tokenUnits;
         // authorize scans once, UTFString scans twice, and the adapter initializes/scans once.
         // UTF-8 staging, final compaction and fixed property/envelope prefixes are precharged too.
-        const protocol::LiveWork need{1, 1, 4 * capacity + 26, 8 * capacity + 256};
+        const bool sourceAuthorization = protocol::detail::SourceSession::outputQuota(*core->session) != nullptr;
+        const protocol::LiveWork need = sourceAuthorization
+                                            ? protocol::LiveWork{1, 2, 6 * capacity + 52, 16 * capacity + 512}
+                                            : protocol::LiveWork{1, 1, 4 * capacity + 26, 8 * capacity + 256};
 
         if (work.operations < need.operations || work.visits < need.visits || work.textUnits < need.textUnits ||
             work.bytes < need.bytes) {
@@ -325,19 +332,24 @@ struct TlsRuntime::Impl {
         work.textUnits -= need.textUnits;
         work.bytes -= need.bytes;
         auto admitted = need;
-        authorizationAttempted = true;
-        std::fill_n(token.get(), capacity, char16_t{});
         admitted.bytes -= capacity * sizeof(char16_t);
         const auto originalPeer = core->peer();
-        const auto originalIdentity = originalPeer.identity();
+        const auto originalIdentity = stagedTokenUnits ? stagedTokenIdentity : originalPeer.identity();
         const auto provider = tls.credentials;
         std::expected<std::size_t, client::CredentialError> supplied =
             std::unexpected(client::CredentialError::UNAVAILABLE);
         bool threw = false;
-        try {
-            supplied = provider->basicToken({token.get(), capacity});
-        } catch (...) {
-            threw = true;
+
+        if (stagedTokenUnits) {
+            supplied = *stagedTokenUnits;
+        } else {
+            authorizationAttempted = true;
+            std::fill_n(token.get(), capacity, char16_t{});
+            try {
+                supplied = provider->basicToken({token.get(), capacity});
+            } catch (...) {
+                threw = true;
+            }
         }
 
         if (!publicOwnerLive || abortRequested) {
@@ -371,7 +383,21 @@ struct TlsRuntime::Impl {
             if (!value.starts_with(u"Basic ") || value.size() <= std::u16string_view(u"Basic ").size()) {
                 failure = diagnostic(TlsError::CREDENTIAL_FAILURE, "tls-credential-prefix");
             } else {
-                prepared = protocol::detail::LiveAuthorization::prepare(*core->session, value, admitted);
+                auto *quota = protocol::detail::SourceSession::outputQuota(*core->session);
+
+                if (quota) {
+                    stagedTokenUnits = *supplied;
+                    stagedTokenIdentity = originalIdentity;
+                    auto pressure = core::detail::RecordBlockError::INVALID_RANGE;
+                    prepared = quota->observe(pressure, [&] {
+                        return protocol::detail::LiveAuthorization::prepare(*core->session, value, admitted);
+                    });
+
+                    if (!prepared && pressure == core::detail::RecordBlockError::WOULD_BLOCK)
+                        return std::unexpected(fromTransport({TcpError::RESOURCE_LIMIT, "source-output-occupied"}));
+                } else {
+                    prepared = protocol::detail::LiveAuthorization::prepare(*core->session, value, admitted);
+                }
             }
         }
 
@@ -400,8 +426,11 @@ struct TlsRuntime::Impl {
                 !value.identity.matches(attempt.core->peer().identity()))
                 return;
 
-            if (value.output)
+            if (value.output) {
                 protocol::detail::LiveAuthorization::commit(*attempt.core->session);
+                attempt.stagedTokenUnits.reset();
+                attempt.stagedTokenIdentity = {};
+            }
 
             if (auto result = attempt.core->adoptOutput(std::move(value.output)); !result)
                 attempt.fail(fromTransport(result.error()));
@@ -472,15 +501,53 @@ detail::TlsRuntimeFactory::create(const BootstrapLease &lease, const client::End
     return create(lease.state_, endpoint, std::move(composer), options, tlsWork, sessionWork, credentials);
 }
 
+std::expected<TlsRuntime, TlsDiagnostic> detail::TlsRuntimeFactory::createForSource(
+    const BootstrapLease &lease, const client::EndpointOptions &endpoint, protocol::detail::SourceSession &source,
+    TlsOptions options, TlsWork &tlsWork, protocol::LiveWork &sessionWork, core::detail::RecordBlockError *pressure,
+    SourceSdkEntry entry, TlsCredentialAttempt credentials) {
+    return create(lease.state_, endpoint, std::move(source.writer.composer), options, tlsWork, sessionWork, credentials,
+                  &source, pressure, entry);
+}
+
+protocol::detail::SourceOutputQuota *detail::TlsRuntimeFactory::sourceOutput(TlsRuntime &runtime) noexcept {
+    return protocol::detail::SourceSession::outputQuota(*runtime.impl_->core->session);
+}
+
+std::optional<std::size_t> detail::TlsRuntimeFactory::sourcePrivateCppBytes() noexcept {
+    constexpr auto CONTROL = core::detail::qualifiedRecordControlBytes<TlsRuntime::Impl>();
+    // The qualified SDK envelope already includes these inline engine windows.
+    constexpr auto ENGINE_BYTES =
+        sizeof(detail::TlsEngine) - detail::TLS_RECORD_CAPACITY - detail::TLS_PLAINTEXT_CAPACITY;
+    constexpr auto OTHER_BYTES = sizeof(detail::TlsPolicy) + ENGINE_BYTES;
+
+    if (!CONTROL || OTHER_BYTES > std::numeric_limits<std::size_t>::max() - *CONTROL)
+        return std::nullopt;
+
+    return *CONTROL + OTHER_BYTES;
+}
+
+std::size_t detail::TlsRuntimeFactory::sourceFixedInputBytes(const TlsRuntime &runtime) noexcept {
+    return runtime.impl_ && runtime.impl_->core && runtime.impl_->core->session
+               ? protocol::detail::SourceSession::fixedInputBytes(*runtime.impl_->core->session)
+               : 0;
+}
+
+std::weak_ptr<const void> detail::TlsRuntimeFactory::weakControl(const TlsRuntime &runtime) noexcept {
+    return runtime.impl_;
+}
+
 std::expected<TlsRuntime, TlsDiagnostic>
 detail::TlsRuntimeFactory::create(RuntimeBootstrap::State *bootstrap, const client::EndpointOptions &endpoint,
                                   protocol::SubscriptionWriter &&composer, TlsOptions options, TlsWork &tlsWork,
-                                  protocol::LiveWork &sessionWork, TlsCredentialAttempt credentials) {
+                                  protocol::LiveWork &sessionWork, TlsCredentialAttempt credentials,
+                                  protocol::detail::SourceSession *source, core::detail::RecordBlockError *pressure,
+                                  SourceSdkEntry entry) {
     using Impl = TlsRuntime::Impl;
     const auto &settings = endpoint.settings();
 
     if (settings.security != client::EndpointSecurity::TLS || !settings.tls ||
-        settings.runtime != client::EndpointRuntime::CALLER_DRIVEN_TCP || settings.retry.maximumAttempts != 1) {
+        settings.runtime != client::EndpointRuntime::CALLER_DRIVEN_TCP ||
+        (!source && settings.retry.maximumAttempts != 1)) {
         return std::unexpected(diagnostic(TlsError::INVALID_CONFIGURATION, "tls-endpoint-profile"));
     }
 
@@ -499,9 +566,10 @@ detail::TlsRuntimeFactory::create(RuntimeBootstrap::State *bootstrap, const clie
     }
 
     const auto tokenUnits = tls.tokenUnits.value_or(0);
-    constexpr auto MAXIMUM_TOKEN_UNITS = (std::numeric_limits<std::size_t>::max() - 256) / 8;
+    const auto maximumTokenUnits = source ? (std::numeric_limits<std::size_t>::max() - 512) / 16
+                                          : (std::numeric_limits<std::size_t>::max() - 256) / 8;
 
-    if (tokenUnits > MAXIMUM_TOKEN_UNITS ||
+    if (tokenUnits > maximumTokenUnits ||
         (tls.credentials && (3 * tokenUnits + 64 > settings.budgets.session.outputBytes ||
                              3 * tokenUnits + 64 > settings.budgets.session.frame.maximumBodyBytes))) {
         return std::unexpected(diagnostic(TlsError::RESOURCE_LIMIT, "tls-token-envelope"));
@@ -521,13 +589,24 @@ detail::TlsRuntimeFactory::create(RuntimeBootstrap::State *bootstrap, const clie
         return std::unexpected(diagnostic(TlsError::RESOURCE_LIMIT, "tls-resident-arithmetic"));
     }
 
-    reservation.totalBytes = reservation.adapterBytes;
+    if (source) {
+        // INPUT already funds private TLS/native owners and the instance SDK. OUTPUT funds composer/authentication.
+        // Count each complete grant once; the same-image SDK allowance remains external to both domains.
+        reservation.totalBytes = source->domains.input()->capacity;
 
-    if (!add(reservation.totalBytes, reservation.snapshotBytes) ||
-        !add(reservation.totalBytes, settings.budgets.tcp.residentBytes) ||
-        !add(reservation.totalBytes, options.sdkInstanceBytes) ||
-        !add(reservation.totalBytes, options.sdkSharedBytes) || reservation.totalBytes > options.residentBytes) {
-        return std::unexpected(diagnostic(TlsError::RESOURCE_LIMIT, "tls-resident-allowance"));
+        if (!add(reservation.totalBytes, source->domains.output()->capacity) ||
+            !add(reservation.totalBytes, options.sdkSharedBytes) || reservation.totalBytes > options.residentBytes) {
+            return std::unexpected(diagnostic(TlsError::RESOURCE_LIMIT, "tls-resident-allowance"));
+        }
+    } else {
+        reservation.totalBytes = reservation.adapterBytes;
+
+        if (!add(reservation.totalBytes, reservation.snapshotBytes) ||
+            !add(reservation.totalBytes, settings.budgets.tcp.residentBytes) ||
+            !add(reservation.totalBytes, options.sdkInstanceBytes) ||
+            !add(reservation.totalBytes, options.sdkSharedBytes) || reservation.totalBytes > options.residentBytes) {
+            return std::unexpected(diagnostic(TlsError::RESOURCE_LIMIT, "tls-resident-allowance"));
+        }
     }
 
     reservation.peakBytes = reservation.totalBytes;
@@ -538,6 +617,110 @@ detail::TlsRuntimeFactory::create(RuntimeBootstrap::State *bootstrap, const clie
     }
 
     try {
+        if (source) {
+            using namespace core::detail;
+
+            if (tls.referenceIdentity.empty() || tls.referenceIdentity.size() > options.limits.identityBytes ||
+                tls.referenceIdentity.size() > 254)
+                return std::unexpected(diagnostic(TlsError::INVALID_CONFIGURATION, "tls-reference-envelope"));
+
+            if (const auto trust = detail::preparseTlsTrust(tls.trustPem, options.limits); !trust)
+                return std::unexpected(trust.error());
+
+            constexpr auto control = qualifiedRecordControlBytes<Impl>();
+
+            if (!control)
+                return std::unexpected(diagnostic(TlsError::INVALID_CONFIGURATION, "tls-source-control"));
+
+            const auto cppBytes = detail::TlsRuntimeFactory::sourcePrivateCppBytes();
+
+            if (!cppBytes)
+                return std::unexpected(diagnostic(TlsError::INVALID_CONFIGURATION, "tls-source-control"));
+
+            const auto inputBytes = recordByteSum(*cppBytes, requirements->sdk.instanceBytes);
+            const auto tokenBytes = tokenUnits * sizeof(char16_t);
+            const auto &input = source->domains.input();
+            const auto &output = source->domains.output();
+            const auto outputFixed =
+                recordByteSum(recordByteSum(*qualifiedRecordControlBytes<RecordByteState>(), source->otherOutputBytes),
+                              source->writer.epochBytes());
+            std::size_t authorizationBytes = 0;
+
+            if (tls.credentials) {
+                const auto maximum = protocol::detail::LiveAuthorization::sourceMaximumBytes(
+                    tokenUnits, settings.budgets.session, source->outputFrameBytes);
+
+                if (!maximum)
+                    return std::unexpected(diagnostic(TlsError::RESOURCE_LIMIT, "tls-source-authorization-envelope"));
+
+                authorizationBytes = *maximum;
+            }
+
+            const auto refuse = [&](RecordBlockError error, std::string_view stage) {
+                if (pressure)
+                    *pressure = error;
+
+                return std::unexpected(diagnostic(TlsError::RESOURCE_LIMIT, stage));
+            };
+
+            if (recordByteSum(source->permanentInputBytes, inputBytes) > input->capacity)
+                return refuse(RecordBlockError::CAPACITY_EXCEEDED, "tls-source-input");
+
+            if (recordByteSum(recordByteSum(outputFixed, tokenBytes), authorizationBytes) > output->capacity)
+                return refuse(RecordBlockError::CAPACITY_EXCEEDED, "tls-source-output");
+
+            if (auto admitted = input->tryReserve(inputBytes); !admitted)
+                return refuse(admitted.error(), "tls-source-input");
+
+            auto inputLoan = RecordByteReservation::adopt(input, inputBytes);
+
+            if (auto admitted = output->tryReserve(tokenBytes); !admitted)
+                return refuse(admitted.error(), "tls-source-output");
+
+            auto tokenLoan = RecordByteReservation::adopt(output, tokenBytes);
+
+            if (authorizationBytes != 0) {
+                const auto used = output->used.load(std::memory_order_relaxed);
+                const auto future = recordByteSum(sizeof(protocol::SubscriptionWriter), authorizationBytes);
+
+                if (used > output->capacity || future > output->capacity - used)
+                    return refuse(RecordBlockError::WOULD_BLOCK, "tls-source-output");
+            }
+
+            auto allocatorState = *inputLoan.transferToAllocator(*control);
+            auto impl = std::allocate_shared<Impl>(RecordBlockAllocator<Impl>{allocatorState, false, true}, endpoint,
+                                                   *requirements, reservation, credentials);
+            impl->inputBacking = std::move(inputLoan);
+            impl->tokenBacking = std::move(tokenLoan);
+
+            if (tokenUnits != 0)
+                impl->token = std::make_unique<char16_t[]>(tokenUnits);
+
+            auto engine = detail::TlsEngine::createBacking();
+            impl->engine = engine.get();
+            auto configuration = *source;
+            configuration.permanentInputBytes = recordByteSum(configuration.permanentInputBytes, inputBytes);
+            configuration.otherOutputBytes = recordByteSum(configuration.otherOutputBytes, tokenBytes);
+            auto limits = settings.budgets.session;
+            limits.credentials = protocol::LiveCredentialPolicy::VERIFIED_TLS_BASIC;
+            auto prepared = detail::RuntimeCore::createForSource(bootstrap, configuration, limits,
+                                                                 tcpOptions(settings, options.dns), sessionWork,
+                                                                 pressure, entry, std::move(engine));
+
+            if (!prepared)
+                return std::unexpected(fromTransport(prepared.error()));
+
+            impl->core = std::move(*prepared);
+
+            // All pure/native/TLS loans preceded the first native SDK entry above.
+            if (auto initialized = impl->engine->initialize(tls, options.limits); !initialized)
+                return std::unexpected(initialized.error());
+
+            impl->reservation.transport = impl->core->resources();
+
+            return TlsRuntime(std::move(impl));
+        }
+
         auto impl = std::make_shared<Impl>(endpoint, *requirements, reservation, credentials);
 
         if (tokenUnits != 0) {

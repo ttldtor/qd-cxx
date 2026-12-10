@@ -7,6 +7,7 @@
 #include "../transport/raw_byte_owner.hpp"
 
 #include <algorithm>
+#include <tuple>
 
 namespace org::ttldtor::qdcxx::api::detail {
 namespace {
@@ -16,14 +17,28 @@ constexpr Diagnostic NATIVE_FAILURE{ErrorCode::TRANSPORT_FAILURE, "ondemand-tran
 constexpr Diagnostic RESPONSE_TIMEOUT{ErrorCode::TRANSPORT_FAILURE, "ondemand-response-deadline"};
 constexpr Diagnostic TRUNCATED_RESPONSE{ErrorCode::PROTOCOL_FAILURE, "ondemand-response-truncated"};
 
-Diagnostic nativeError(transport::TcpDiagnostic failure) noexcept {
+using Physical = core::detail::RecordBlockError;
+
+ReceivingResourceCause physicalCause(Physical failure) noexcept {
+    return failure == Physical::WOULD_BLOCK ? ReceivingResourceCause::OCCUPIED : ReceivingResourceCause::OVERSIZED;
+}
+
+Diagnostic nativeError(transport::TcpDiagnostic failure, const Physical *pressure = nullptr) noexcept {
     switch (failure.error) {
     case transport::TcpError::WORK_LIMIT:
         return {ErrorCode::WORK_LIMIT, "ondemand-transport-work"};
     case transport::TcpError::ALLOCATION_FAILURE:
         return {ErrorCode::ALLOCATION_FAILURE, "ondemand-transport-storage"};
-    case transport::TcpError::RESOURCE_LIMIT:
-        return {ErrorCode::RESOURCE_LIMIT, "ondemand-transport-limit"};
+    case transport::TcpError::RESOURCE_LIMIT: {
+        Diagnostic result{ErrorCode::RESOURCE_LIMIT, "ondemand-transport-limit"};
+
+        if (pressure && (failure.stage == "raw-input" || failure.stage == "raw-output"))
+            result.receivingResource = ReceivingResourceRefusal{
+                failure.stage == "raw-input" ? ReceivingResourceDomain::INPUT : ReceivingResourceDomain::OUTPUT,
+                physicalCause(*pressure)};
+
+        return result;
+    }
     case transport::TcpError::DEADLINE:
         return RESPONSE_TIMEOUT;
     default:
@@ -31,12 +46,20 @@ Diagnostic nativeError(transport::TcpDiagnostic failure) noexcept {
     }
 }
 
-Diagnostic eventError(protocol::LiveError error) noexcept {
+Diagnostic eventError(protocol::LiveError error, const Physical *pressure = nullptr) noexcept {
     switch (error) {
     case protocol::LiveError::WORK_LIMIT:
-        return {ErrorCode::WORK_LIMIT, "ondemand-event-work"};
+        return {ErrorCode::WORK_LIMIT, "ondemand-event-work", 0, 0,
+                pressure ? std::optional{ReceivingResourceRefusal{ReceivingResourceDomain::INPUT,
+                                                                  ReceivingResourceCause::WORK_EXHAUSTED}}
+                         : std::nullopt};
     case protocol::LiveError::ALLOCATION_FAILURE:
         return {ErrorCode::ALLOCATION_FAILURE, "ondemand-event-storage"};
+    case protocol::LiveError::RESOURCE_LIMIT:
+        return {ErrorCode::RESOURCE_LIMIT, "ondemand-event-limit", 0, 0,
+                pressure
+                    ? std::optional{ReceivingResourceRefusal{ReceivingResourceDomain::INPUT, physicalCause(*pressure)}}
+                    : std::nullopt};
     default:
         return {ErrorCode::RESOURCE_LIMIT, "ondemand-event-limit"};
     }
@@ -55,12 +78,36 @@ std::chrono::milliseconds operationTimeout(std::chrono::milliseconds requested) 
     return std::min(requested, std::chrono::duration_cast<std::chrono::milliseconds>(ON_DEMAND_NETWORK_DEADLINE));
 }
 
+/** Form the existing numeric loopback route from explicit caller settings, without reading ambient configuration.
+ * @param request Owned loopback port and replay intent.
+ * @param options Original explicit native timeouts and polling preference.
+ * @param settings Validated native window/arena limits.
+ * @param residentBytes Legacy whole reservation or existing source-compatible setting.
+ * @return Pure finite options; no socket, resolver or new settings owner is created.
+ */
+transport::TcpOptions nativeOptions(const OnDemandRequest &request, const EndpointOptions &options,
+                                    const client::EndpointSettings &settings, std::size_t residentBytes) noexcept {
+    const auto &limits = settings.budgets.tcp;
+
+    return {"127.0.0.1",
+            request.port,
+            {},
+            53,
+            operationTimeout(options.dnsTimeout),
+            operationTimeout(options.connectTimeout),
+            operationTimeout(options.readTimeout),
+            operationTimeout(options.writeTimeout),
+            std::min(options.pollInterval, MAXIMUM_REPLAY_POLL_INTERVAL),
+            {limits.inputBytes, limits.writeBytes, limits.addresses, limits.cnameDepth, limits.contextBytes,
+             limits.handlerBytes, residentBytes}};
+}
+
 } // namespace
 
 OnDemandSource::OnDemandSource(const OnDemandRequest &request, const core::LocalSchema &schema,
                                const EndpointOptions &options, const client::EndpointSettings &settings,
                                const transport::detail::BootstrapLease &bootstrap, protocol::LiveWork &work)
-    : request_(request), context_(schema.recordContext(0)), owner_(eventOwner(settings.budgets.session, work)) {
+    : request_(request), owner_(eventOwner(settings.budgets.session, work)), context_(schema.recordContext(0)) {
     const auto &limits = settings.budgets.tcp;
 
     if (limits.residentBytes <= sizeof(ResponseBytes))
@@ -71,18 +118,7 @@ OnDemandSource::OnDemandSource(const OnDemandRequest &request, const core::Local
 
     work.bytes -= sizeof(ResponseBytes);
     received_ = std::make_unique_for_overwrite<ResponseBytes>();
-    const transport::TcpOptions tcp{"127.0.0.1",
-                                    request.port,
-                                    {},
-                                    53,
-                                    operationTimeout(options.dnsTimeout),
-                                    operationTimeout(options.connectTimeout),
-                                    operationTimeout(options.readTimeout),
-                                    operationTimeout(options.writeTimeout),
-                                    std::min(options.pollInterval, MAXIMUM_REPLAY_POLL_INTERVAL),
-                                    {limits.inputBytes, limits.writeBytes, limits.addresses, limits.cnameDepth,
-                                     limits.contextBytes, limits.handlerBytes,
-                                     limits.residentBytes - sizeof(ResponseBytes)}};
+    const auto tcp = nativeOptions(request, options, settings, limits.residentBytes - sizeof(ResponseBytes));
     auto made = transport::detail::RawByteOwner::create(bootstrap, tcp,
                                                         {MAXIMUM_RESPONSE_BYTES, ON_DEMAND_MAXIMUM_REQUEST}, work);
 
@@ -107,7 +143,129 @@ OnDemandSource::OnDemandSource(const OnDemandRequest &request, const core::Local
         throw Error(nativeError(started.error()));
 }
 
+OnDemandSource::OnDemandSource(const OnDemandRequest &request, core::RecordContext context, std::int32_t localId,
+                               protocol::detail::LocalEventOwner owner,
+                               std::unique_ptr<transport::detail::RawByteOwner> network,
+                               core::detail::RecordByteReservation responseBacking,
+                               std::unique_ptr<ResponseBytes> received, Clock::time_point deadline) noexcept
+    : request_(request), owner_(std::move(owner)), context_(std::move(context)), localId_(localId), funded_(true),
+      network_(std::move(network)), responseBacking_(std::move(responseBacking)), received_(std::move(received)),
+      deadline_(deadline) {
+}
+
+std::expected<OnDemandSource, Diagnostic> OnDemandSource::createForSource(
+    const OnDemandRequest &request, const core::RecordContext &context, const core::detail::FundedSchemaOrigin &origin,
+    const core::detail::SourceByteDomains &domains, std::size_t permanentInputBytes, std::size_t decodedFrameBytes,
+    const EndpointOptions &options, const client::EndpointSettings &settings,
+    const transport::detail::BootstrapLease &bootstrap, protocol::LiveWork &work,
+    core::detail::RecordBlockError *pressure) {
+    Physical localPressure = Physical::INVALID_RANGE;
+
+    if (!pressure)
+        pressure = &localPressure;
+
+    const auto localId = origin.schema ? origin.schema->recordId(context) : std::nullopt;
+    const auto counter = core::detail::qualifiedRecordControlBytes<core::detail::RecordByteState>();
+
+    if (!validOnDemandRequest(request) || !localId || !decodedFrameBytes || !counter || !domains.input() ||
+        !domains.output() || permanentInputBytes < *counter)
+        return std::unexpected(Diagnostic{ErrorCode::INVALID_ARGUMENT, "ondemand-source-profile"});
+
+    try {
+        const auto requestBytes = encodeOnDemandRequest(request);
+
+        if (!requestBytes)
+            return std::unexpected(requestBytes.error());
+
+        const auto fixedOwner = core::detail::recordByteSum(
+            permanentInputBytes, protocol::detail::LocalEventOwner::sourcePreparationBytes());
+        constexpr auto QUOTE_FIELDS = std::tuple_size_v<decltype(OnDemandRecord::fields)>;
+        const auto measured =
+            protocol::detail::LocalEventOwner::compactStorage(1, QUOTE_FIELDS, request.symbol().size(), 0, false, 0);
+
+        if (!measured) {
+            *pressure = Physical::SIZE_OVERFLOW;
+
+            return std::unexpected(eventError(measured.error(), pressure));
+        }
+
+        const auto capacity = domains.input()->capacity;
+
+        if (fixedOwner > capacity || measured->totalBytes > decodedFrameBytes ||
+            measured->totalBytes > capacity - fixedOwner) {
+            if (pressure)
+                *pressure = Physical::CAPACITY_EXCEEDED;
+
+            return std::unexpected(eventError(protocol::LiveError::RESOURCE_LIMIT, pressure));
+        }
+
+        const auto fixedInput = core::detail::recordByteSum(fixedOwner, sizeof(ResponseBytes));
+        const transport::detail::SourceRawAdmission admission{domains.inputBudget(), domains.outputBudget(), fixedInput,
+                                                              *counter};
+        const auto tcp = nativeOptions(request, options, settings, settings.budgets.tcp.residentBytes);
+        const auto checked = transport::detail::RawByteOwner::preflightForSource(
+            bootstrap, admission, tcp, {MAXIMUM_RESPONSE_BYTES, ON_DEMAND_MAXIMUM_REQUEST}, work, pressure);
+
+        if (!checked)
+            return std::unexpected(nativeError(checked.error(), pressure));
+
+        auto owner = protocol::detail::LocalEventOwner::createForSource(origin, domains.inputBudget(),
+                                                                        permanentInputBytes, decodedFrameBytes,
+                                                                        settings.budgets.session, work, pressure);
+
+        if (!owner)
+            return std::unexpected(eventError(owner.error(), pressure));
+
+        if (work.bytes < sizeof(ResponseBytes))
+            return std::unexpected(Diagnostic{
+                ErrorCode::WORK_LIMIT, "ondemand-response-preparation", 0, 0,
+                ReceivingResourceRefusal{ReceivingResourceDomain::INPUT, ReceivingResourceCause::WORK_EXHAUSTED}});
+
+        work.bytes -= sizeof(ResponseBytes);
+
+        // The receive array and raw/native input coexist until complete HTTP coverage and actual retirement.
+        core::detail::RecordByteReservation responseBacking(domains.input(), sizeof(ResponseBytes));
+        auto received = std::make_unique_for_overwrite<ResponseBytes>();
+        auto network = transport::detail::RawByteOwner::createForSource(
+            bootstrap, admission, tcp, {MAXIMUM_RESPONSE_BYTES, ON_DEMAND_MAXIMUM_REQUEST}, work, pressure);
+
+        if (!network)
+            return std::unexpected(nativeError(network.error(), pressure));
+
+        const auto written = (*network)->write(std::span(requestBytes->bytes).first(requestBytes->size), work);
+
+        if (!written)
+            return std::unexpected(nativeError(written.error(), pressure));
+
+        const auto deadline = Clock::now() + ON_DEMAND_NETWORK_DEADLINE;
+        const auto started = (*network)->start();
+
+        if (!started)
+            return std::unexpected(nativeError(started.error(), pressure));
+
+        return OnDemandSource(request, context, *localId, std::move(*owner), std::move(*network),
+                              std::move(responseBacking), std::move(received), deadline);
+    } catch (core::detail::RecordBlockError failure) {
+        if (pressure)
+            *pressure = failure;
+
+        return std::unexpected(
+            Diagnostic{ErrorCode::RESOURCE_LIMIT, "ondemand-source-backing", 0, 0,
+                       ReceivingResourceRefusal{ReceivingResourceDomain::INPUT, physicalCause(failure)}});
+    } catch (const std::bad_alloc &) {
+        return std::unexpected(Diagnostic{ErrorCode::ALLOCATION_FAILURE, "ondemand-source-storage"});
+    }
+}
+
+std::size_t OnDemandSource::fixedInputBytes() const noexcept {
+    if (!funded_)
+        return 0;
+
+    return owner_.fixedInputBytes() + responseBacking_.size() + (network_ ? network_->fixedInputBytes() : 0);
+}
+
 OnDemandSource::~OnDemandSource() = default;
+OnDemandSource::OnDemandSource(OnDemandSource &&other) noexcept = default;
 
 std::expected<void, Diagnostic> OnDemandSource::pollNetwork(transport::TcpWork &nativeWork, protocol::LiveWork &work,
                                                             Clock::time_point now) {
@@ -158,7 +316,11 @@ std::expected<void, Diagnostic> OnDemandSource::pollNetwork(transport::TcpWork &
 
             response_.emplace(std::move(*decoded));
             received_.reset();
+            responseBacking_ = {};
             static_cast<void>(network_->requestClose());
+
+            if (retired())
+                network_.reset();
 
             return {};
         }
@@ -181,8 +343,13 @@ std::expected<void, Diagnostic> OnDemandSource::progressNetwork(transport::TcpWo
     if (!response_)
         return pollNetwork(nativeWork, work, now);
 
-    if (!retired())
-        static_cast<void>(network_->poll(nativeWork, work));
+    if (network_) {
+        if (!retired())
+            static_cast<void>(network_->poll(nativeWork, work));
+
+        if (retired())
+            network_.reset();
+    }
 
     return {};
 }
@@ -191,9 +358,16 @@ void OnDemandSource::beginPlayback(Clock::time_point now) noexcept {
     playbackClock_.start(now);
 }
 
-std::expected<std::optional<protocol::LiveEvent>, Diagnostic> OnDemandSource::next(protocol::LiveWork &work) {
-    if (closing_ || !playbackClock_.started() || finished() || response_->records[next_].time > currentTime())
+std::expected<std::optional<protocol::LiveEvent>, Diagnostic>
+OnDemandSource::next(protocol::LiveWork &work, core::detail::RecordBlockError *pressure) {
+    if (closing_ || !response_ || !playbackClock_.started() || finished() ||
+        response_->records[next_].time > currentTime())
         return std::nullopt;
+
+    Physical localPressure = Physical::INVALID_RANGE;
+
+    if (funded_ && !pressure)
+        pressure = &localPressure;
 
     using Type = core::SerialFieldType;
     const auto &record = response_->records[next_];
@@ -208,10 +382,20 @@ std::expected<std::optional<protocol::LiveEvent>, Diagnostic> OnDemandSource::ne
          {Type::WIDE_DECIMAL, events::detail::projectPresentDecimal(Type::DECIMAL, field[6]).raw},
          {Type::WIDE_DECIMAL, events::detail::projectPresentDecimal(Type::COMPACT_INT, field[7]).raw}}};
     const protocol::FieldEventTime time{record.time / 1000, (record.time % 1000) << 22, next_};
-    auto event = owner_.quote(context_, request_.symbol, fields, time, work);
+    auto event = [&]() {
+        if (!funded_)
+            return owner_.quote(context_, request_.symbol(), fields, time, work);
+
+        std::array<core::FieldValueView, std::tuple_size_v<decltype(fields)>> views{};
+
+        for (std::size_t fieldIndex = 0; fieldIndex != fields.size(); ++fieldIndex)
+            views[fieldIndex] = {fields[fieldIndex].type, fields[fieldIndex].raw, {}, {}};
+
+        return owner_.quoteForSource(localId_, context_, request_.symbol(), views, time, work, pressure);
+    }();
 
     if (!event)
-        return std::unexpected(eventError(event.error()));
+        return std::unexpected(eventError(event.error(), funded_ ? pressure : nullptr));
 
     ++next_;
 
@@ -224,8 +408,13 @@ void OnDemandSource::close(transport::TcpWork &nativeWork, protocol::LiveWork &w
     if (retired())
         return;
 
-    static_cast<void>(network_->requestClose());
-    static_cast<void>(network_->poll(nativeWork, work));
+    if (network_) {
+        static_cast<void>(network_->requestClose());
+        static_cast<void>(network_->poll(nativeWork, work));
+
+        if (response_ && retired())
+            network_.reset();
+    }
 }
 
 bool OnDemandSource::covered() const noexcept {
@@ -237,7 +426,7 @@ bool OnDemandSource::finished() const noexcept {
 }
 
 bool OnDemandSource::retired() const noexcept {
-    return network_->core().state() == transport::TcpState::CLOSED;
+    return !network_ || network_->core().state() == transport::TcpState::CLOSED;
 }
 
 std::int64_t OnDemandSource::currentTime() const noexcept {
@@ -256,8 +445,10 @@ OnDemandPlayback OnDemandSource::playback(double speed, Clock::time_point now) n
 OnDemandSource::Clock::time_point OnDemandSource::nextWake(Clock::time_point now) const noexcept {
     auto wake = now + MAXIMUM_REPLAY_POLL_INTERVAL;
 
-    if (const auto native = network_->core().nextWake())
-        wake = std::min(wake, *native);
+    if (network_) {
+        if (const auto native = network_->core().nextWake())
+            wake = std::min(wake, *native);
+    }
 
     if (!closing_ && !response_)
         wake = std::min(wake, deadline_);

@@ -290,27 +290,57 @@ struct DnsPeer {
     explicit DnsPeer(DnsMode selected) : mode(selected) {
         try {
             constexpr std::size_t PAIR_ATTEMPTS = 64;
+            constexpr std::size_t REPORTED_CANDIDATES = 8;
+
+            struct RejectedBindings {
+                std::vector<NativeSocket> sockets;
+
+                ~RejectedBindings() {
+                    for (const auto socket : sockets)
+                        closeSocket(socket);
+                }
+            } rejected;
+
+            rejected.sockets.reserve(PAIR_ATTEMPTS);
+
+            std::array<std::uint16_t, REPORTED_CANDIDATES> firstCandidates{};
+            std::array<char, REPORTED_CANDIDATES> firstProtocols{};
+            firstProtocols.fill('-');
+            std::size_t reported = 0;
             int lastError = 0;
+            const char *lastStage = "none";
 
             for (std::size_t attempt = 0; attempt < PAIR_ATTEMPTS; ++attempt) {
                 tcp = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
                 udp = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
                 REQUIRE(tcp != NO_SOCKET);
                 REQUIRE(udp != NO_SOCKET);
+
                 sockaddr_in address{};
                 address.sin_family = AF_INET;
                 address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                const bool tcpFirst = attempt % 2 != 0;
+                const auto primary = tcpFirst ? tcp : udp;
+                const auto secondary = tcpFirst ? udp : tcp;
+                lastStage = tcpFirst ? "tcp-auto-bind" : "udp-auto-bind";
+                const bool primaryBound = bind(primary, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0;
 
-                // Reserve TCP first: a UDP ephemeral port need not be bindable in the separate TCP namespace.
-                if (bind(tcp, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0) {
+                if (primaryBound) {
 #ifdef _WIN32
                     int length = sizeof(address);
 #else
                     socklen_t length = sizeof(address);
 #endif
-                    REQUIRE(getsockname(tcp, reinterpret_cast<sockaddr *>(&address), &length) == 0);
+                    REQUIRE(getsockname(primary, reinterpret_cast<sockaddr *>(&address), &length) == 0);
 
-                    if (bind(udp, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0) {
+                    if (reported < REPORTED_CANDIDATES) {
+                        firstCandidates[reported] = ntohs(address.sin_port);
+                        firstProtocols[reported++] = tcpFirst ? 'T' : 'U';
+                    }
+
+                    lastStage = tcpFirst ? "udp-paired-bind" : "tcp-paired-bind";
+
+                    if (bind(secondary, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0) {
                         port = ntohs(address.sin_port);
                         break;
                     }
@@ -321,12 +351,27 @@ struct DnsPeer {
 #else
                 lastError = errno;
 #endif
+
+                if (primaryBound) {
+                    // Keep the rejected primary occupied so port0 must make progress in that protocol's namespace.
+                    rejected.sockets.push_back(primary);
+
+                    if (tcpFirst)
+                        tcp = NO_SOCKET;
+                    else
+                        udp = NO_SOCKET;
+                }
+
                 closeSocket(tcp);
                 closeSocket(udp);
                 tcp = udp = NO_SOCKET;
             }
 
-            INFO("dns-pair-bind-native=", lastError);
+            INFO("dns-pair-bind-native=", lastError, " stage=", lastStage, " first candidates=", firstProtocols[0], ':',
+                 firstCandidates[0], ' ', firstProtocols[1], ':', firstCandidates[1], ' ', firstProtocols[2], ':',
+                 firstCandidates[2], ' ', firstProtocols[3], ':', firstCandidates[3], ' ', firstProtocols[4], ':',
+                 firstCandidates[4], ' ', firstProtocols[5], ':', firstCandidates[5], ' ', firstProtocols[6], ':',
+                 firstCandidates[6], ' ', firstProtocols[7], ':', firstCandidates[7]);
             REQUIRE(port != 0);
             nonblocking(tcp);
             nonblocking(udp);
@@ -1094,15 +1139,7 @@ TEST_CASE("pending input cancellation drains every handler and each fresh run st
         CHECK_FALSE(run.terminal());
         retire(run);
         INFO("primary-stage=", run.terminal()->primary.stage, " native=", run.terminal()->primary.nativeCode);
-#ifdef _WIN32
-        // Owned close can complete a pending read with ambiguous ERROR_CONNECTION_ABORTED instead of 995.
-        const auto failure = run.terminal()->primary;
-        CHECK((failure.error == t::TcpError::NONE ||
-               (failure.error == t::TcpError::READ_FAILURE && failure.nativeCode == ERROR_CONNECTION_ABORTED &&
-                failure.stage == "socket-read")));
-#else
         CHECK(run.terminal()->primary.error == t::TcpError::NONE);
-#endif
         CHECK(run.terminal()->aborted);
         auto work = liveTurn();
         auto rejected = run.composeHeartbeat({}, work);
@@ -1822,11 +1859,11 @@ void completePauseProbe(td::RuntimeCore &core, bool reading, asio::error_code er
 }
 } // namespace
 
-TEST_CASE("actual plain pause orders owned cancellation after cutoff without erasing other evidence") {
+TEST_CASE("actual plain pause and close order owned cancellation after cutoff without erasing other evidence") {
     auto bootstrap = t::RuntimeBootstrap::create();
     REQUIRE(bootstrap);
 
-    for (unsigned scenario = 0; scenario != 8; ++scenario) {
+    for (unsigned scenario = 0; scenario != 12; ++scenario) {
         CAPTURE(scenario);
         auto lease = td::BootstrapLease::acquire(*bootstrap);
         REQUIRE(lease);
@@ -1869,9 +1906,14 @@ TEST_CASE("actual plain pause orders owned cancellation after cutoff without era
         } else if (scenario == 3) {
             REQUIRE(core.requestClose());
             CHECK_FALSE(core.pauseCancellation);
+            CHECK(core.closeApplied);
             completePauseProbe(core, true, cancelled);
+#ifdef _WIN32
+            CHECK(core.outcome.primary.error == t::TcpError::NONE);
+#else
             CHECK(core.outcome.primary.error == t::TcpError::READ_FAILURE);
             CHECK(core.outcome.primary.nativeCode == cancelled.value());
+#endif
         } else if (scenario == 4) {
             REQUIRE(core.requestPause());
             completePauseProbe(core, true, reset);
@@ -1887,7 +1929,7 @@ TEST_CASE("actual plain pause orders owned cancellation after cutoff without era
             // WSAECONNABORTED is distinct from the owned ERROR_CONNECTION_ABORTED system result.
             completePauseProbe(core, true, asio::error::connection_aborted);
             CHECK(core.outcome.primary.error == t::TcpError::READ_FAILURE);
-        } else {
+        } else if (scenario == 7) {
             std::optional<t::TcpDiagnostic> rejection;
             std::thread wrong([&] {
                 const auto result = core.requestPause();
@@ -1900,6 +1942,27 @@ TEST_CASE("actual plain pause orders owned cancellation after cutoff without era
             CHECK(rejection->error == t::TcpError::WRONG_THREAD);
             CHECK_FALSE(core.pauseCancellation);
             CHECK_FALSE(core.closeRequested);
+        } else if (scenario == 8) {
+            completePauseProbe(core, true, cancelled);
+            REQUIRE(core.requestClose());
+            CHECK(core.outcome.primary.error == t::TcpError::READ_FAILURE);
+            CHECK(core.outcome.primary.nativeCode == cancelled.value());
+        } else if (scenario == 9) {
+            REQUIRE(core.requestClose());
+            completePauseProbe(core, true, reset);
+            CHECK(core.outcome.primary.error == t::TcpError::READ_FAILURE);
+            CHECK(core.outcome.primary.nativeCode == reset.value());
+        } else if (scenario == 10) {
+            REQUIRE(core.requestClose());
+            completePauseProbe(core, false, cancelled);
+            CHECK(core.outcome.primary.error == t::TcpError::WRITE_FAILURE);
+            CHECK(core.outcome.primary.nativeCode == cancelled.value());
+        } else {
+            core.closeRequested = true;
+            CHECK_FALSE(core.closeApplied);
+            completePauseProbe(core, true, cancelled);
+            CHECK(core.outcome.primary.error == t::TcpError::READ_FAILURE);
+            CHECK(core.outcome.primary.nativeCode == cancelled.value());
         }
     }
 }

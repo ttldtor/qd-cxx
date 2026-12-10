@@ -5,6 +5,7 @@
 #include "recovery_copy_profile.hpp"
 #include "recovery_core.hpp"
 #include "recovery_core_support.hpp"
+#include "source_replay.hpp"
 #include "tls_recovery_factory.hpp"
 #include "tls_runtime_factory.hpp"
 
@@ -116,6 +117,7 @@ class TlsRecoveryBackend final : public detail::RecoveryBackend {
     detail::TlsCredentialGate credentials_; ///< Optional stable Feed credential fence and revision source.
     std::optional<TlsRuntime> runtime_;     ///< At most one actual active-or-retiring private SDK owner.
     TlsWork *turn_ = nullptr;       ///< Borrowed only in a checked public poll scope; cleared before its lease ends.
+    std::size_t fixedOutput_ = 0;   ///< Excludes the replay backing updated by the source core.
     TlsDiagnostic last_{};          ///< Actual direct failure, without a fabricated SDK return value.
     mutable TlsDiagnostic first_{}; ///< First actual terminal failure, including failed entered factory.
     mutable TlsDiagnostic secondary_{}; ///< First distinct subsequent actual failure.
@@ -154,6 +156,25 @@ class TlsRecoveryBackend final : public detail::RecoveryBackend {
         }
 
         return {};
+    }
+
+    template <class Compose> std::expected<void, RecoveryDiagnostic> output(Compose compose) {
+        auto *quota = fixedOutput_ ? detail::TlsRuntimeFactory::sourceOutput(*runtime_) : nullptr;
+
+        if (!quota)
+            return result(compose());
+
+        auto pressure = core::detail::RecordBlockError::INVALID_RANGE;
+        auto composed = quota->observe(pressure, compose);
+
+        if (!composed && pressure == core::detail::RecordBlockError::WOULD_BLOCK) {
+            last_ = {TlsError::RESOURCE_LIMIT, "source-output-occupied"};
+            last_.transport = {TcpError::RESOURCE_LIMIT, "source-output-occupied"};
+
+            return std::unexpected(common(last_));
+        }
+
+        return result(std::move(composed));
     }
 
     public:
@@ -223,6 +244,136 @@ class TlsRecoveryBackend final : public detail::RecoveryBackend {
         return {};
     }
 
+    void sourceReplayBytes(std::size_t bytes) noexcept override {
+        if (runtime_) {
+            if (auto *quota = detail::TlsRuntimeFactory::sourceOutput(*runtime_))
+                quota->fixed = fixedOutput_ + bytes;
+        }
+    }
+
+    std::size_t sourceFixedInputBytes() const noexcept override {
+        return runtime_ ? detail::TlsRuntimeFactory::sourceFixedInputBytes(*runtime_) : 0;
+    }
+
+    std::expected<void, RecoveryDiagnostic> prepareSource(detail::RecoveryConfiguration &configuration,
+                                                          RecoveryTurnWork &work, void *context,
+                                                          bool (*tryEnter)(void *) noexcept,
+                                                          core::detail::RecordBlockError &pressure) override {
+        using namespace protocol::detail;
+        using Error = core::detail::RecordBlockError;
+        const auto &source = configuration.source->profile;
+        const auto &settings = configuration.endpoint.settings();
+        const auto &output = source.domains.output();
+        const auto replay = configuration.source->heldOutputBytes();
+        const auto other = core::detail::recordByteSum(source.permanentOutputBytes, replay);
+        const auto fixed = core::detail::recordByteSum(
+            *core::detail::qualifiedRecordControlBytes<core::detail::RecordByteState>(), other);
+        auto schema = core::detail::copyFundedSchema(source.origin.schema, settings.budgets.schema, output, fixed);
+
+        if (!schema) {
+            using S = core::detail::SchemaCopyError;
+
+            if (schema.error() == S::OCCUPIED)
+                pressure = Error::WOULD_BLOCK;
+            else if (schema.error() == S::OVERSIZED)
+                pressure = Error::CAPACITY_EXCEEDED;
+
+            const auto code = schema.error() == S::ALLOCATION_FAILURE    ? RecoveryError::ALLOCATION_FAILURE
+                              : schema.error() == S::UNSUPPORTED_PROFILE ? RecoveryError::UNSUPPORTED_PROFILE
+                              : schema.error() == S::INVALID_INPUT       ? RecoveryError::INVALID_CONFIGURATION
+                                                                         : RecoveryError::RESOURCE_LIMIT;
+
+            return std::unexpected(RecoveryDiagnostic{code, "source-epoch-schema"});
+        }
+
+        auto layouts =
+            SourceWriterLayouts::copy(configuration.descriptions(), output,
+                                      core::detail::recordByteSum(fixed, schema->backing.size()), work.writer);
+
+        if (!layouts) {
+            using S = SourceLayoutError;
+
+            if (layouts.error() == S::OCCUPIED)
+                pressure = Error::WOULD_BLOCK;
+            else if (layouts.error() == S::OVERSIZED)
+                pressure = Error::CAPACITY_EXCEEDED;
+
+            const auto code = layouts.error() == S::WORK_LIMIT            ? RecoveryError::WORK_LIMIT
+                              : layouts.error() == S::ALLOCATION_FAILURE  ? RecoveryError::ALLOCATION_FAILURE
+                              : layouts.error() == S::UNSUPPORTED_PROFILE ? RecoveryError::UNSUPPORTED_PROFILE
+                              : layouts.error() == S::INVALID_LAYOUT      ? RecoveryError::INVALID_CONFIGURATION
+                                                                          : RecoveryError::RESOURCE_LIMIT;
+
+            return std::unexpected(RecoveryDiagnostic{code, "source-epoch-layout"});
+        }
+
+        SourceWriterInputs inputs{source.origin,
+                                  std::move(schema->backing),
+                                  std::move(layouts->backing),
+                                  std::move(schema->schema),
+                                  std::move(layouts->records),
+                                  output};
+        auto writer = SourceWriter::create(inputs, settings.budgets.layout, settings.budgets.writer, work.writer,
+                                           configuration.options.selectors, other, &pressure);
+
+        if (!writer) {
+            const auto code = writer.error() == protocol::SubscriptionWriterError::WORK_LIMIT
+                                  ? RecoveryError::WORK_LIMIT
+                              : writer.error() == protocol::SubscriptionWriterError::ALLOCATION_FAILURE
+                                  ? RecoveryError::ALLOCATION_FAILURE
+                              : writer.error() == protocol::SubscriptionWriterError::RESOURCE_LIMIT
+                                  ? RecoveryError::RESOURCE_LIMIT
+                                  : RecoveryError::INVALID_CONFIGURATION;
+            RecoveryDiagnostic diagnostic{code, "source-epoch-writer"};
+            diagnostic.writer = writer.error();
+
+            return std::unexpected(diagnostic);
+        }
+
+        SourceSession session{
+            source.domains, *writer, source.decodedFrameBytes, source.outputFrameBytes, source.permanentInputBytes,
+            other};
+        auto options = options_;
+        const auto &dns = configuration.options.dns;
+        options.dns = {{dns.servers.data(), dns.serverCount}, dns.port};
+
+        if (!turn_)
+            return std::unexpected(RecoveryDiagnostic{RecoveryError::INVALID_STATE, "tls-recovery-turn"});
+
+        struct Entry {
+            void *context;
+            bool (*tryEnter)(void *) noexcept;
+            bool entered = false;
+        } entry{context, tryEnter};
+
+        auto prepared = detail::TlsRuntimeFactory::createForSource(
+            bootstrap_, configuration.endpoint, session, options, *turn_, work.session, &pressure,
+            {&entry,
+             [](void *value) noexcept {
+                 auto &entry = *static_cast<Entry *>(value);
+                 entry.entered = !entry.tryEnter || entry.tryEnter(entry.context);
+
+                 return entry.entered;
+             }},
+            credentials_.forAttempt());
+
+        if (!prepared) {
+            last_ = prepared.error();
+
+            if (entry.entered)
+                record(last_, true);
+
+            return std::unexpected(common(last_));
+        }
+
+        runtime_.emplace(std::move(*prepared));
+        fixedOutput_ = detail::TlsRuntimeFactory::sourceOutput(*runtime_)->fixed - replay;
+        configuration.source->epochOutputFixed = fixedOutput_;
+        last_ = {};
+
+        return {};
+    }
+
     std::expected<void, RecoveryDiagnostic> start() override {
         return result(runtime_->start());
     }
@@ -246,22 +397,30 @@ class TlsRecoveryBackend final : public detail::RecoveryBackend {
 
     std::expected<void, RecoveryDiagnostic> protocol(protocol::LiveProtocolView descriptor,
                                                      protocol::LiveWork &work) override {
-        return result(runtime_->composeProtocol(descriptor, work));
+        return output([&] {
+            return runtime_->composeProtocol(descriptor, work);
+        });
     }
 
     std::expected<void, RecoveryDiagnostic> describe(std::span<const std::int32_t> ids,
                                                      protocol::LiveWork &work) override {
-        return result(runtime_->describe(ids, work));
+        return output([&] {
+            return runtime_->describe(ids, work);
+        });
     }
 
     std::expected<void, RecoveryDiagnostic> subscribe(protocol::SubscriptionMessage message,
                                                       std::span<const core::SubscriptionRequest> requests,
                                                       protocol::LiveWork &work) override {
-        return result(runtime_->subscribe(message, requests, work));
+        return output([&] {
+            return runtime_->subscribe(message, requests, work);
+        });
     }
 
     std::expected<void, RecoveryDiagnostic> heartbeat(protocol::LiveWork &work) override {
-        return result(runtime_->composeHeartbeat(protocol::LiveHeartbeat{false}, work));
+        return output([&] {
+            return runtime_->composeHeartbeat(protocol::LiveHeartbeat{false}, work);
+        });
     }
 
     void abort() noexcept override {
@@ -470,6 +629,79 @@ std::expected<TlsRecovery, RecoveryDiagnostic> detail::TlsRecoveryFactory::creat
         return TlsRecovery(std::move(impl));
     } catch (const std::bad_alloc &) {
         return std::unexpected(RecoveryDiagnostic{RecoveryError::ALLOCATION_FAILURE, "tls-recovery-owner-storage"});
+    }
+}
+
+std::expected<TlsRecovery, RecoveryDiagnostic>
+detail::TlsRecoveryFactory::createForSource(const BootstrapLease &bootstrap, SourceRecoveryProfile profile,
+                                            RecoveryQueues &&queues, const RecoveryOptions &options,
+                                            const TlsOptions &tls, RecoveryPreparationWork &work,
+                                            core::detail::RecordBlockError *pressure, TlsCredentialGate credentials) {
+    if (tls.host.failedPrivatePrefixes < OWN_PRIVATE_PREFIXES ||
+        tls.host.failedAmbientPrefixes < OWN_AMBIENT_PREFIXES || !compatibleDns(tls.dns, options.dns))
+        return std::unexpected(RecoveryDiagnostic{RecoveryError::INVALID_CONFIGURATION, "tls-recovery-host-or-route"});
+
+    struct Owner final : SourceRecoveryState, TlsRecovery::Impl {
+        static RecoveryConfiguration &&bind(RecoveryConfiguration &configuration, SourceRecoveryState &state) noexcept {
+            configuration.source = &state;
+
+            return std::move(configuration);
+        }
+
+        Owner(SourceRecoveryProfile &&p, BootstrapLease &&lease, RecoveryConfiguration &&c, RecoveryWork retirement,
+              const TlsOptions &tls, TlsCredentialGate credentials) noexcept
+            : SourceRecoveryState{std::move(p)},
+              TlsRecovery::Impl(std::move(lease), tls, bind(c, *this), retirement, credentials) {
+        }
+    };
+
+    constexpr auto bytes = core::detail::qualifiedRecordControlBytes<Owner>();
+
+    if (!bytes)
+        return std::unexpected(RecoveryDiagnostic{RecoveryError::UNSUPPORTED_PROFILE, "source-recovery-control"});
+
+    auto candidate =
+        RecoveryConfiguration::prepareSource(profile, queues, options, client::EndpointSecurity::TLS, work);
+
+    if (!candidate)
+        return std::unexpected(candidate.error());
+
+    auto retire = admitRecoveryOwner(*candidate, *bytes, work.recovery, profile.domains.input()->capacity);
+
+    if (!retire)
+        return std::unexpected(retire.error());
+
+    auto lease = BootstrapLease::acquire(bootstrap);
+
+    if (!lease)
+        return std::unexpected(recoveryTransportDiagnostic(lease.error()));
+
+    const auto &input = profile.domains.input();
+    auto admitted =
+        profile.permanentInputBytes > input->capacity || *bytes > input->capacity - profile.permanentInputBytes
+            ? std::expected<void, core::detail::RecordBlockError>(
+                  std::unexpected(core::detail::RecordBlockError::CAPACITY_EXCEEDED))
+            : input->tryReserve(*bytes);
+
+    if (!admitted) {
+        if (pressure)
+            *pressure = admitted.error();
+
+        return std::unexpected(RecoveryDiagnostic{RecoveryError::RESOURCE_LIMIT, "source-recovery-control"});
+    }
+
+    profile.permanentInputBytes += *bytes;
+    try {
+        auto alloc = core::detail::RecordBlockAllocator<Owner>{input, false, true};
+        auto owner = std::allocate_shared<Owner>(alloc, std::move(profile), std::move(*lease), std::move(*candidate),
+                                                 *retire, tls, credentials);
+
+        if (!owner->core.adopt({}, std::move(queues)))
+            std::terminate();
+
+        return TlsRecovery(std::move(owner));
+    } catch (const std::bad_alloc &) {
+        return std::unexpected(RecoveryDiagnostic{RecoveryError::ALLOCATION_FAILURE, "source-recovery-control"});
     }
 }
 

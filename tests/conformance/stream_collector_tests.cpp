@@ -1,8 +1,13 @@
 // Copyright (c) 2026 ttldtor.
 // SPDX-License-Identifier: BSL-1.0
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#if defined(QDCXX_TEST_FUNDED_CATALOG)
+#    include "../../src/api/receiving_byte_catalog.hpp"
+#endif
+#include "../../src/collectors/stream_replace.hpp"
 #include "../../src/collectors/stream_retention.hpp"
 #include "../../src/protocol/local_event_owner.hpp"
+#include "../../src/protocol/shared_record_access.hpp"
 #include "qd/collectors/stream.hpp"
 #include "qd/encoding/compact.hpp"
 #include "qd/encoding/utf_char.hpp"
@@ -36,6 +41,14 @@ namespace q = org::ttldtor::qdcxx::events;
 using Error = s::StreamError;
 bool failAllocations = false;         ///< Enabled only around an explicit production operation.
 std::size_t allocationsRemaining = 0; ///< Successful ordinary allocation requests allowed before failure.
+
+struct NativeFactoryRetirementProbe {
+    const c::detail::RecordByteState *index = nullptr;
+    const c::detail::RecordByteState *resident = nullptr;
+    std::size_t minimumResident = 0;
+    bool observed = false;
+    bool earlyRefund = false;
+} *factoryRetirement = nullptr;
 
 /** Narrow allocation failure injection, disabled before any assertion executes. */
 struct AllocationFault {
@@ -464,6 +477,11 @@ void *operator new(std::size_t bytes) {
  * @param pointer Previously allocated pointer.
  */
 void operator delete(void *pointer) noexcept {
+    if (pointer && factoryRetirement && factoryRetirement->index->used.load() != 0) {
+        factoryRetirement->observed = true;
+        factoryRetirement->earlyRefund |= factoryRetirement->resident->used.load() < factoryRetirement->minimumResident;
+    }
+
     std::free(pointer);
 }
 
@@ -473,7 +491,7 @@ void operator delete(void *pointer) noexcept {
  */
 void operator delete(void *pointer, std::size_t bytes) noexcept {
     static_cast<void>(bytes);
-    std::free(pointer);
+    ::operator delete(pointer);
 }
 
 /** Keep array requests in the same narrow ordinary-allocation fault domain.
@@ -497,6 +515,27 @@ void operator delete[](void *pointer) noexcept {
  */
 void operator delete[](void *pointer, std::size_t bytes) noexcept {
     ::operator delete(pointer, bytes);
+}
+
+/** Keep nonthrowing requests in the same observed ordinary allocation and release family. */
+void *operator new(std::size_t count, const std::nothrow_t &) noexcept {
+    try {
+        return ::operator new(count);
+    } catch (const std::bad_alloc &) {
+        return nullptr;
+    }
+}
+
+void *operator new[](std::size_t count, const std::nothrow_t &tag) noexcept {
+    return ::operator new(count, tag);
+}
+
+void operator delete(void *pointer, const std::nothrow_t &) noexcept {
+    ::operator delete(pointer);
+}
+
+void operator delete[](void *pointer, const std::nothrow_t &) noexcept {
+    ::operator delete[](pointer);
 }
 
 TEST_CASE("STREAM preserves identical consecutive records and interleaved source order without a cache") {
@@ -1991,3 +2030,420 @@ TEST_CASE("STREAM one private offer spans separate immutable publisher batches w
     REQUIRE(f.collector.acknowledgeBatch(work));
     CHECK(f.collector.queuedRecords() == 0);
 }
+
+TEST_CASE("bound STREAM ranges share provenance until a public row is offered") {
+    namespace d = c::detail;
+    using Range = p::detail::BoundLocalRange;
+    using Access = p::detail::SharedRecordAccess;
+    constexpr auto type = p::LiveDataMessage::STREAM_DATA;
+    c::RecordContext escaped, expected;
+    std::weak_ptr<const d::RecordBlockBinding> bindingLifetime;
+    {
+        auto f = fixture();
+        d::RecordByteBudget physical(1024 * 1024);
+        auto binding = d::RecordBlockBinding::create(c::LocalSchema(f.schema), {1, 1}, physical);
+        REQUIRE(binding);
+        bindingLifetime = *binding;
+        const auto zero = f.schema.recordContext(0);
+        const auto one = f.schema.recordContext(1);
+        const std::array fields{c::FieldValueView{c::SerialFieldType::COMPACT_INT, 0},
+                                c::FieldValueView{c::SerialFieldType::COMPACT_INT, 1},
+                                c::FieldValueView{c::SerialFieldType::COMPACT_INT, 10}};
+        auto tail = fields;
+        tail[2].raw = 12;
+        const std::array inputs{
+            d::RecordBlockInput{zero, u"ALPHA", fields, {}}, d::RecordBlockInput{one, u"ALPHA", fields, {}},
+            d::RecordBlockInput{zero, u"BETA", fields, {}}, d::RecordBlockInput{zero, u"ALPHA", tail, {}}};
+        auto block =
+            d::SharedRecordBlock::copy(*binding, inputs, physical, d::RecordPayloadResidency::SEPARATE_BINDING);
+        REQUIRE(block);
+        auto live = liveTurn();
+        auto owner = p::detail::LocalEventOwner::create(liveLimits(), live, *binding);
+        REQUIRE(owner);
+        const std::array all{Range{*block, 0, inputs.size()}};
+        auto event = owner->boundStream(all, type, live);
+        REQUIRE(event);
+        const auto raw = Access::rows(*event);
+        REQUIRE(raw.schema == &(*binding)->schema);
+        REQUIRE(raw.records.size() == inputs.size());
+
+        for (const auto &row : raw.records)
+            CHECK_FALSE(row.context.valid());
+
+        SUBCASE("public contiguous projection survives an earlier single-row projection and event move") {
+            const auto &published = Access::publicRow(*event, raw.records[1]);
+            escaped = published.context;
+            expected = one;
+            CHECK_FALSE(raw.records[0].context.valid());
+            CHECK_FALSE(escaped.matches(schema().recordContext(1)));
+            auto moved = std::move(*event);
+            const auto records = moved.records();
+            REQUIRE(records.size() == inputs.size());
+            CHECK(&records[1] == &published);
+            CHECK(records.data() == moved.records().data());
+
+            for (std::size_t i = 0; i < inputs.size(); ++i)
+                CHECK(records[i].context.matches(inputs[i].context));
+        }
+        SUBCASE("mixed IDs and symbols keep their own memberships in public batch offers") {
+            add(f, u"ALPHA", 1);
+            add(f, u"BETA", 0);
+            auto work = turn();
+            auto staged = f.collector.stage(std::move(*event), work);
+            REQUIRE(staged);
+            CHECK(staged->selected == 2);
+            CHECK(staged->ignored == 2);
+            std::array<s::StreamDelivery, 3> storage{};
+            auto offered = f.collector.prepareBatch(storage, work);
+            REQUIRE(offered);
+            REQUIRE(offered->size() == 2);
+            CHECK((*offered)[0].record->context.matches(one));
+            CHECK((*offered)[0].record->symbol == u"ALPHA");
+            CHECK((*offered)[1].record->context.matches(zero));
+            CHECK((*offered)[1].record->symbol == u"BETA");
+            escaped = (*offered)[0].record->context;
+            expected = one;
+            REQUIRE(f.collector.acknowledgeBatch(work));
+        }
+        SUBCASE("private suffix keeps its effective context after a partial acknowledgement") {
+            const std::array pieces{Range{*block, 0, 1}, Range{*block, 3, 1}};
+            auto sameKey = owner->boundStream(pieces, type, live);
+            REQUIRE(sameKey);
+            add(f, u"ALPHA");
+            auto work = turn();
+            REQUIRE(f.collector.stage(std::move(*sameKey), work));
+
+            for (const auto value : {10, 12}) {
+                auto range = s::detail::StreamRetentionAccess::prepareRange(f.collector, 1, work);
+                REQUIRE(range);
+                REQUIRE(*range);
+                REQUIRE((**range).records.size() == 1);
+                CHECK_FALSE((**range).records[0].context.valid());
+                CHECK((**range).context.matches(zero));
+                CHECK((**range).payloads.front()->fields()[2].raw == value);
+                escaped = (**range).context;
+                expected = zero;
+                REQUIRE(f.collector.acknowledgeBatch(work));
+            }
+
+            CHECK(f.collector.queuedRecords() == 0);
+        }
+        SUBCASE("invalid ranges, foreign bindings and exhausted work preserve the ready owner") {
+            const auto domain = Access::physicalState(*event);
+            const auto used = domain->used.load();
+            const auto invalid = [&](Range range) {
+                auto work = liveTurn();
+                auto result = owner->boundStream(std::span(&range, 1), type, work);
+                REQUIRE_FALSE(result);
+                CHECK(result.error() == p::LiveError::INVALID_CONFIGURATION);
+            };
+            invalid({});
+            invalid({*block, 0, 0});
+            invalid({*block, 3, std::numeric_limits<std::size_t>::max()});
+            auto foreign = d::RecordBlockBinding::create(c::LocalSchema(f.schema), {1, 2}, physical);
+            REQUIRE(foreign);
+            auto other = d::SharedRecordBlock::copy(*foreign, inputs, physical);
+            REQUIRE(other);
+            invalid({*other, 0, 1});
+            auto noWork = liveTurn();
+            noWork.bytes = 0;
+            auto refused = owner->boundStream(all, type, noWork);
+            REQUIRE_FALSE(refused);
+            CHECK(refused.error() == p::LiveError::WORK_LIMIT);
+            auto failed = [&] {
+                AllocationFault fault(0);
+
+                return owner->boundStream(all, type, live);
+            }();
+            REQUIRE_FALSE(failed);
+            CHECK(failed.error() == p::LiveError::ALLOCATION_FAILURE);
+            CHECK(domain->used.load() == used);
+            escaped = event->records().front().context;
+            expected = zero;
+        }
+    }
+    CHECK(bindingLifetime.expired());
+    CHECK(escaped.matches(expected));
+}
+
+#if defined(QDCXX_TEST_FUNDED_CATALOG)
+namespace {
+constexpr std::size_t NATIVE_STREAM_ROOM = 8 * 1024 * 1024;
+
+/** Use the endpoint's real prepaid registry receipt rather than a second schema copy. */
+s::detail::NativeFamilyCatalog nativeStreamCatalog(const c::LocalSchema &local) {
+    namespace api = org::ttldtor::qdcxx::api;
+    api::EventRegistryWork work{};
+    auto registry = api::EventRegistry::create(local, {}, {}, work);
+    REQUIRE(registry);
+    c::detail::RecordByteBudget input(NATIVE_STREAM_ROOM);
+    auto receipt = api::detail::retainReceivingRegistry(*registry, input.state());
+    REQUIRE(receipt);
+
+    return {api::detail::receivingSchemaOrigin(*receipt), input.state()};
+}
+
+/** Construct only empty native storage over the caller's independent persistent funds. */
+s::StreamCollector nativeStream(const s::detail::NativeFamilyCatalog &catalog,
+                                const s::detail::NativeCollectorDomains &domains) {
+    auto work = turn();
+    auto result =
+        s::detail::StreamReplaceAccess::createBytes(catalog, domains, c::SubscriptionSelectorPolicy::EXACT_ONLY, work);
+    REQUIRE(result);
+
+    return std::move(*result);
+}
+
+/** Publish one actual funded exact interest. */
+void requestNativeStream(s::StreamCollector &stream, const c::LocalSchema &local) {
+    const std::array<c::SubscriptionRequest, 1> wanted{{{{local.recordContext(0), u"ALPHA"}, {}}}};
+    auto work = command();
+    REQUIRE(stream.replace(wanted, work));
+}
+} // namespace
+
+TEST_CASE("native STREAM grows actual FIFO axes without a frame or occurrence admission ceiling" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    auto local = schema();
+    auto sourceLimits = largeLiveLimits(1024);
+    sourceLimits.dataEventBytes = sourceLimits.eventBytes;
+    auto source = session(local, sourceLimits);
+    const auto catalog = nativeStreamCatalog(local);
+    const auto inputBytes = catalog.input->used.load();
+    c::detail::RecordByteBudget index(NATIVE_STREAM_ROOM), resident(NATIVE_STREAM_ROOM), payload(NATIVE_STREAM_ROOM);
+    const auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+    auto stream = nativeStream(catalog, domains);
+    CHECK(catalog.input->used.load() == inputBytes);
+    CHECK(stream.capacity().frameSlots == 0);
+    CHECK(stream.capacity().recordSlots == 0);
+    CHECK(stream.capacity().metadataBackingBytes == 0);
+    requestNativeStream(stream, local);
+    std::vector<Input> rows;
+    std::vector<std::int32_t> expected;
+
+    for (std::size_t i = 0; i < 512; ++i) {
+        const auto value = static_cast<std::int32_t>(i / 2);
+        rows.push_back({0, u"ALPHA", static_cast<std::int64_t>(i), value});
+        expected.push_back(value);
+    }
+
+    auto first = admit(source, data(std::span<const Input>(rows)));
+    auto work = turn();
+    REQUIRE(stream.stage(std::move(first), work));
+    CHECK(stream.queuedRecords() == rows.size());
+
+    for (std::size_t i = 0; i < 16; ++i) {
+        auto front = stream.front(work);
+        REQUIRE(front);
+        REQUIRE(*front);
+        REQUIRE((**front).record->typedValues.size() == 3);
+        CHECK((**front).record->typedValues[2].raw == expected[i]);
+        REQUIRE(stream.pop(work));
+    }
+
+    expected.erase(expected.begin(), expected.begin() + 16);
+
+    // Each separate frame forces real frame-axis growth after the physical head has wrapped away from zero.
+    for (std::size_t i = 0; i < 65; ++i) {
+        const std::array<Input, 1> next{{{0, u"ALPHA", 1000, 777}}};
+        auto event = admit(source, data(std::span<const Input>(next)));
+        work = turn();
+        c::detail::RecordBlockError pressure = c::detail::RecordBlockError::INVALID_RANGE;
+        const auto staged = s::detail::StreamReplaceAccess::stage(stream, std::move(event), work, &pressure);
+        INFO("frame=", i, " pressure=", static_cast<int>(pressure), " resident=", resident.state()->used.load(),
+             " payload=", payload.state()->used.load());
+        REQUIRE(staged);
+        expected.push_back(777);
+    }
+
+    CHECK(stream.capacity().frameSlots >= 66);
+    CHECK(drain(stream) == expected);
+    CHECK(stream.capacity().metadataBackingBytes == 0);
+    CHECK(stream.capacity().frameSlots == 0);
+    CHECK(stream.capacity().recordSlots == 0);
+    CHECK(payload.state()->used.load() == 0);
+    const auto warm = resident.state()->used.load();
+
+    for (std::size_t i = 0; i < 8; ++i) {
+        const std::array<Input, 1> next{{{0, u"ALPHA", 2000, 888}}};
+        auto event = admit(source, data(std::span<const Input>(next)));
+        work = turn();
+        REQUIRE(stream.stage(std::move(event), work));
+        CHECK(drain(stream) == std::vector<std::int32_t>{888});
+        CHECK(resident.state()->used.load() == warm);
+        CHECK(payload.state()->used.load() == 0);
+    }
+
+    CHECK(catalog.input->used.load() == inputBytes);
+}
+
+TEST_CASE("native STREAM queued payload is retryable occupancy while an intrinsically oversized frame is rejected" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    auto local = schema();
+    auto source = session(local, largeLiveLimits(1024));
+    const auto catalog = nativeStreamCatalog(local);
+    const std::vector<Input> rows(64, {0, u"ALPHA", 1, 10});
+    auto first = admit(source, data(std::span<const Input>(rows)));
+    auto second = admit(source, data(std::span<const Input>(rows)));
+    auto visits = std::numeric_limits<std::size_t>::max();
+    const auto onePayload = s::detail::nativeFramePayloadBytes(first, visits);
+    c::detail::RecordByteBudget index(NATIVE_STREAM_ROOM), resident(NATIVE_STREAM_ROOM), payload(onePayload);
+    const auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+    auto stream = nativeStream(catalog, domains);
+    requestNativeStream(stream, local);
+    auto work = turn();
+    REQUIRE(stream.stage(std::move(first), work));
+    CHECK(payload.state()->used.load() == onePayload);
+    c::detail::RecordBlockError pressure = c::detail::RecordBlockError::INVALID_RANGE;
+    const auto blocked = s::detail::StreamReplaceAccess::stage(stream, std::move(second), work, &pressure);
+    REQUIRE_FALSE(blocked);
+    CHECK(blocked.error() == Error::RESOURCE_LIMIT);
+    CHECK(pressure == c::detail::RecordBlockError::WOULD_BLOCK);
+    CHECK(second.records().size() == rows.size());
+    CHECK_FALSE(stream.diagnostic().error);
+    CHECK(drain(stream) == std::vector<std::int32_t>(rows.size(), 10));
+    CHECK(payload.state()->used.load() == 0);
+    REQUIRE(s::detail::StreamReplaceAccess::stage(stream, std::move(second), work, &pressure));
+    CHECK(drain(stream) == std::vector<std::int32_t>(rows.size(), 10));
+    c::detail::RecordByteBudget shortIndex(NATIVE_STREAM_ROOM), shortResident(NATIVE_STREAM_ROOM),
+        shortPayload(onePayload - 1);
+    const auto shortDomains =
+        s::detail::makeNativeCollectorDomains(shortIndex.state(), shortResident.state(), shortPayload.state());
+    auto shortStream = nativeStream(catalog, shortDomains);
+    requestNativeStream(shortStream, local);
+    auto oversized = admit(source, data(std::span<const Input>(rows)));
+    const auto rejected = s::detail::StreamReplaceAccess::stage(shortStream, std::move(oversized), work, &pressure);
+    REQUIRE_FALSE(rejected);
+    CHECK(pressure == c::detail::RecordBlockError::CAPACITY_EXCEEDED);
+    CHECK(oversized.records().size() == rows.size());
+    CHECK(shortStream.queuedRecords() == 0);
+    CHECK_FALSE(shortStream.diagnostic().error);
+}
+
+TEST_CASE(
+    "native STREAM failed growth preserves the input and the current offer through work allocation and foreign debt" *
+    doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    auto local = schema();
+    auto source = session(local);
+    const auto catalog = nativeStreamCatalog(local);
+    c::detail::RecordByteBudget index(NATIVE_STREAM_ROOM), resident(NATIVE_STREAM_ROOM), payload(NATIVE_STREAM_ROOM);
+    const auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+    auto stream = nativeStream(catalog, domains);
+    requestNativeStream(stream, local);
+    const std::array<Input, 2> firstRows{{{0, u"ALPHA", 1, 11}, {0, u"ALPHA", 2, 12}}};
+    auto first = admit(source, data(std::span<const Input>(firstRows)));
+    auto work = turn();
+    REQUIRE(stream.stage(std::move(first), work));
+    auto offered = stream.front(work);
+    REQUIRE(offered);
+    REQUIRE(*offered);
+    const std::array<Input, 1> nextRows{{{0, u"ALPHA", 3, 13}}};
+    auto incoming = admit(source, data(std::span<const Input>(nextRows)));
+    auto insufficient = turn();
+    insufficient.visits = 0;
+    CHECK(stream.stage(std::move(incoming), insufficient).error() == Error::WORK_LIMIT);
+    const auto before = resident.state()->used.load();
+    const auto failed = [&] {
+        AllocationFault fault(0);
+
+        return stream.stage(std::move(incoming), work);
+    }();
+    REQUIRE_FALSE(failed);
+    CHECK(failed.error() == Error::ALLOCATION_FAILURE);
+    CHECK(resident.state()->used.load() == before);
+    CHECK(incoming.records().size() == 1);
+    c::detail::RecordBlockError pressure = c::detail::RecordBlockError::INVALID_RANGE;
+    {
+        c::detail::RecordByteReservation foreign(resident.state(), resident.state()->capacity - before);
+        const auto blocked = s::detail::StreamReplaceAccess::stage(stream, std::move(incoming), work, &pressure);
+        REQUIRE_FALSE(blocked);
+        CHECK(pressure == c::detail::RecordBlockError::WOULD_BLOCK);
+        CHECK(incoming.records().size() == 1);
+    }
+
+    // All three refused attempts leave the successful front offer usable without preparing it again.
+    REQUIRE(stream.pop(work));
+    REQUIRE(s::detail::StreamReplaceAccess::stage(stream, std::move(incoming), work, &pressure));
+    CHECK(drain(stream) == std::vector<std::int32_t>{12, 13});
+}
+
+TEST_CASE("native STREAM catalog credits survive desired-index factory unwind and physical release" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    auto local = schema();
+    const auto catalog = nativeStreamCatalog(local);
+    bool completed = false;
+    bool observed = false;
+
+    for (std::size_t ordinal = 0; ordinal < 64 && !completed; ++ordinal) {
+        c::detail::RecordByteBudget index(NATIVE_STREAM_ROOM), resident(NATIVE_STREAM_ROOM),
+            payload(NATIVE_STREAM_ROOM);
+        const auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+        const auto base = resident.state()->used.load();
+        NativeFactoryRetirementProbe probe{index.state().get(), resident.state().get(), base + 1};
+        factoryRetirement = &probe;
+        auto work = turn();
+        auto result = [&] {
+            AllocationFault fault(ordinal);
+
+            return s::detail::StreamReplaceAccess::createBytes(catalog, domains,
+                                                               c::SubscriptionSelectorPolicy::EXACT_ONLY, work);
+        }();
+
+        if (result) {
+            completed = true;
+            result = std::unexpected(Error::INVALID_STATE);
+        }
+
+        factoryRetirement = nullptr;
+        observed |= probe.observed;
+        INFO("allocation ordinal=", ordinal);
+        CHECK_FALSE(probe.earlyRefund);
+        CHECK(index.state()->used.load() == 0);
+        CHECK(resident.state()->used.load() == base);
+        CHECK(payload.state()->used.load() == 0);
+    }
+
+    CHECK(completed);
+    CHECK(observed);
+}
+
+TEST_CASE("native STREAM keeps its complete empty catalog charge through desired-index destruction" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    auto local = schema();
+    const auto catalog = nativeStreamCatalog(local);
+    c::detail::RecordByteBudget index(NATIVE_STREAM_ROOM), resident(NATIVE_STREAM_ROOM), payload(NATIVE_STREAM_ROOM);
+    const auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+    std::optional<s::StreamCollector> owner(nativeStream(catalog, domains));
+    NativeFactoryRetirementProbe probe{index.state().get(), resident.state().get(), resident.state()->used.load()};
+    factoryRetirement = &probe;
+    owner.reset();
+    factoryRetirement = nullptr;
+    CHECK(probe.observed);
+    CHECK_FALSE(probe.earlyRefund);
+    CHECK(index.state()->used.load() == 0);
+}
+
+TEST_CASE("native STREAM reuses persistent funds after explicit source-epoch reset" *
+          doctest::skip(!c::detail::qualifiedRecordControlBytes<int>().has_value())) {
+    auto local = schema();
+    const auto catalog = nativeStreamCatalog(local);
+    c::detail::RecordByteBudget index(NATIVE_STREAM_ROOM), resident(NATIVE_STREAM_ROOM), payload(NATIVE_STREAM_ROOM);
+    const auto domains = s::detail::makeNativeCollectorDomains(index.state(), resident.state(), payload.state());
+    auto stream = nativeStream(catalog, domains);
+    requestNativeStream(stream, local);
+    const auto empty = resident.state()->used.load();
+
+    for (std::int32_t epoch = 0; epoch < 8; ++epoch) {
+        auto source = session(local);
+        const std::array<Input, 1> rows{{{0, u"ALPHA", epoch, epoch}}};
+        auto event = admit(source, data(std::span<const Input>(rows)));
+        auto work = turn();
+        REQUIRE(stream.stage(std::move(event), work));
+        CHECK(drain(stream) == std::vector<std::int32_t>{epoch});
+        REQUIRE(stream.resetSource(work));
+        CHECK(stream.capacity().metadataBackingBytes == 0);
+        CHECK(resident.state()->used.load() == empty);
+        CHECK(payload.state()->used.load() == 0);
+    }
+}
+#endif

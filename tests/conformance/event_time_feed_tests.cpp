@@ -178,7 +178,6 @@ void check(const std::map<std::string, f::Scenario> &corpus, bool ticker, bool m
     require(bool(registry), "Actual generated Quote/Profile registry refused");
     q::api::RuntimeOptions runtimeOptions;
     runtimeOptions.maximumSubscriptionsPerEndpoint = 1;
-    runtimeOptions.maximumSymbolsPerSubscription = 5;
     runtimeOptions.dnsServers.push_back({{127, 0, 0, 1}});
     q::api::ApiRuntime runtime(runtimeOptions);
     q::api::EndpointOptions options;
@@ -312,7 +311,6 @@ void checkCompositeBoundary(const std::map<std::string, f::Scenario> &corpus, co
     require(bool(registry), "Composite boundary registry refused");
     q::api::RuntimeOptions runtimeOptions;
     runtimeOptions.maximumSubscriptionsPerEndpoint = 1;
-    runtimeOptions.maximumSymbolsPerSubscription = logical.size();
     runtimeOptions.dnsServers.push_back({{127, 0, 0, 1}});
     q::api::ApiRuntime runtime(runtimeOptions);
     q::api::EndpointOptions options;

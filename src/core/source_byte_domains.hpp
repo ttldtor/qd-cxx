@@ -18,6 +18,11 @@ class SourceByteDomains {
         output_.state()->reserve(metadata);
     }
 
+    SourceByteDomains(const RecordByteBudget &input, std::size_t outputBytes, std::size_t metadata)
+        : input_(input), output_(outputBytes) {
+        output_.state()->reserve(metadata);
+    }
+
     public:
     /** Validate both fixed control requests before allocating either counter.
      * @param inputBytes Total simultaneous input capacity, including the input counter.
@@ -36,6 +41,34 @@ class SourceByteDomains {
 
         try {
             return SourceByteDomains(inputBytes, outputBytes, *metadata);
+        } catch (const std::bad_alloc &) {
+            return std::unexpected(RecordBlockError::ALLOCATION_FAILURE);
+        }
+    }
+
+    /** Attach a fresh OUTPUT to the same already-paid INPUT without changing its capacity or debt.
+     * @param input Existing counter whose own control has already been charged; copies preserve its identity.
+     * @param outputBytes Independent OUTPUT capacity including its counter control.
+     * @return Both domains, or refusal without changing the supplied INPUT or exposing a partial OUTPUT.
+     */
+    [[nodiscard]] static std::expected<SourceByteDomains, RecordBlockError> adoptInput(const RecordByteBudget &input,
+                                                                                       std::size_t outputBytes) {
+        const auto metadata = qualifiedRecordControlBytes<RecordByteState>();
+
+        if (!metadata)
+            return std::unexpected(RecordBlockError::WRONG_CONTEXT);
+
+        if (!input.state())
+            return std::unexpected(RecordBlockError::INVALID_RANGE);
+
+        if (input.state()->capacity < *metadata || outputBytes < *metadata)
+            return std::unexpected(RecordBlockError::CAPACITY_EXCEEDED);
+
+        if (input.usedBytes() < *metadata)
+            return std::unexpected(RecordBlockError::INVALID_RANGE);
+
+        try {
+            return SourceByteDomains(input, outputBytes, *metadata);
         } catch (const std::bad_alloc &) {
             return std::unexpected(RecordBlockError::ALLOCATION_FAILURE);
         }

@@ -212,6 +212,9 @@ reserveCallbackPacket(const std::shared_ptr<core::detail::RecordByteState> &gran
 void refuseRegistrationBytes(ReceivingResourceDomain domain, core::detail::RecordBlockError error) {
     using enum core::detail::RecordBlockError;
     const auto stage = domain == ReceivingResourceDomain::CALLBACK_DELIVERY ? "receiving-byte-callback-grant"
+                       : domain == ReceivingResourceDomain::INPUT           ? "receiving-byte-input"
+                       : domain == ReceivingResourceDomain::CONSUMER_QUEUE  ? "receiving-byte-consumer-queue"
+                       : domain == ReceivingResourceDomain::OUTPUT          ? "receiving-byte-output"
                                                                             : "receiving-byte-retained-grant";
 
     if (error == ALLOCATION_FAILURE)

@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: BSL-1.0
 // Internal CTest runner: explicit immutable ordinary fixtures and finite owned loopback peers only.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "../../../src/protocol/live_authorization.hpp"
+#include "../../../src/protocol/source_writer_layouts.hpp"
+#include "../../../src/transport/tls_runtime_factory.hpp"
 #include "tls_dns_peer.hpp"
 #include "tls_framing_peer.hpp"
 #include "tls_test_support.hpp"
@@ -11,7 +14,19 @@
 #include <openssl/sslerr.h>
 
 #include <array>
+#include <optional>
 #include <thread>
+
+namespace {
+namespace source_core = org::ttldtor::qdcxx::core::detail;
+namespace source_protocol = org::ttldtor::qdcxx::protocol::detail;
+namespace source_transport = org::ttldtor::qdcxx::transport::detail;
+
+struct SourceTlsPeak {
+    std::size_t input;
+    std::size_t output;
+};
+} // namespace
 
 namespace {
 namespace x = org::ttldtor::qdcxx::test::tls;
@@ -1193,4 +1208,163 @@ TEST_CASE("TLS ordinary ServerHello length-only header respects the exact SDK bo
         CHECK(value.terminal()->acceptedPlaintextBytes == 0);
         CHECK_FALSE(value.terminal()->orderly);
     }
+}
+
+namespace {
+/** Prepare a funded source without activation; entry is observed at actual native SDK construction. */
+SourceTlsPeak fundedSourcePreparation(SourceTlsPeak capacity, bool foreignInput = false, bool foreignOutput = false,
+                                      bool intrinsic = false, bool sdkFailure = false, bool credentials = false,
+                                      std::optional<std::size_t> residentLimit = {}) {
+    auto domains = source_core::SourceByteDomains::create(capacity.input, capacity.output);
+    REQUIRE(domains);
+    auto bootstrap = t::RuntimeBootstrap::create();
+    REQUIRE(bootstrap);
+    auto lease = source_transport::BootstrapLease::acquire(*bootstrap);
+    REQUIRE(lease);
+    auto origin = std::make_shared<org::ttldtor::qdcxx::core::LocalSchema>(x::schema());
+    auto provider = credentials ? std::make_shared<UnavailableProvider>() : nullptr;
+    auto settings = x::settings(1, provider);
+
+    if (sdkFailure)
+        settings.tls->trustPem = "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n";
+
+    auto endpoint = x::d::EndpointOptions::create(*origin, settings);
+    REQUIRE(endpoint);
+    auto writerWork = settings.budgets.writerPreparation;
+    auto schema = source_core::copyFundedSchema(origin, settings.budgets.schema, domains->output(),
+                                                domains->outputBudget().usedBytes());
+    REQUIRE(schema);
+    auto layouts = source_protocol::SourceWriterLayouts::fromSchema(*origin, domains->output(),
+                                                                    domains->outputBudget().usedBytes(), writerWork);
+    REQUIRE(layouts);
+    source_protocol::SourceWriterInputs inputs{{origin},
+                                               std::move(schema->backing),
+                                               std::move(layouts->backing),
+                                               std::move(schema->schema),
+                                               std::move(layouts->records),
+                                               domains->output()};
+    auto writer =
+        source_protocol::SourceWriter::create(inputs, settings.budgets.layout, settings.budgets.writer, writerWork,
+                                              org::ttldtor::qdcxx::core::SubscriptionSelectorPolicy{});
+    REQUIRE(writer);
+    source_protocol::SourceSession source{*domains, *writer, 65536, 65536, domains->inputBudget().usedBytes()};
+    std::size_t minimumOutput = 0;
+
+    if (provider) {
+        const auto authorization = source_protocol::LiveAuthorization::sourceMaximumBytes(
+            *settings.tls->tokenUnits, settings.budgets.session, source.outputFrameBytes);
+        REQUIRE(authorization);
+        minimumOutput = *source_core::qualifiedRecordControlBytes<source_core::RecordByteState>() +
+                        writer->epochBytes() + *settings.tls->tokenUnits * sizeof(char16_t) + *authorization;
+    }
+
+    auto in = source_core::RecordByteReservation(domains->input(), foreignInput ? 1 : 0);
+    auto out = source_core::RecordByteReservation(domains->output(), foreignOutput ? 1 : 0);
+    const auto inputBefore = domains->inputBudget().usedBytes();
+    const auto outputBefore = domains->outputBudget().usedBytes();
+    auto options = x::options();
+    const auto wholeRunBytes = capacity.input + capacity.output + options.sdkSharedBytes;
+    options.residentBytes = residentLimit.value_or(wholeRunBytes);
+    auto requirements = t::tlsRequirements(options.limits, options.host);
+    REQUIRE(requirements);
+    auto sdkWork = x::tlsTurn(*requirements);
+    auto sessionWork = x::sessionTurn();
+    auto pressure = source_core::RecordBlockError::INVALID_RANGE;
+    unsigned entries = 0;
+    auto runtime = source_transport::TlsRuntimeFactory::createForSource(
+        *lease, *endpoint, source, options, sdkWork, sessionWork, &pressure, {&entries, [](void *value) noexcept {
+                                                                                  ++*static_cast<unsigned *>(value);
+
+                                                                                  return true;
+                                                                              }});
+
+    if (options.residentBytes < wholeRunBytes) {
+        REQUIRE_FALSE(runtime);
+        CHECK(runtime.error().error == t::TlsError::RESOURCE_LIMIT);
+        CHECK(runtime.error().stage == "tls-resident-allowance");
+        CHECK(entries == 0);
+        CHECK(domains->inputBudget().usedBytes() == inputBefore);
+        CHECK(domains->outputBudget().usedBytes() == outputBefore);
+
+        return {domains->input()->peak.load(), domains->output()->peak.load()};
+    }
+
+    if (sdkFailure) {
+        REQUIRE_FALSE(runtime);
+        CHECK(entries == 1);
+        CHECK(domains->inputBudget().usedBytes() == inputBefore);
+
+        return {domains->input()->peak.load(), domains->output()->peak.load()};
+    }
+
+    if (intrinsic || foreignInput || foreignOutput) {
+        REQUIRE_FALSE(runtime);
+        CHECK(entries == 0);
+        CHECK(pressure == (intrinsic ? source_core::RecordBlockError::CAPACITY_EXCEEDED
+                                     : source_core::RecordBlockError::WOULD_BLOCK));
+        CHECK(domains->inputBudget().usedBytes() == inputBefore);
+
+        return {domains->input()->peak.load(), domains->output()->peak.load()};
+    }
+
+    REQUIRE(runtime);
+    CHECK(runtime->resources().totalBytes == wholeRunBytes);
+
+    if (provider)
+        CHECK(provider->calls == 0);
+
+    CHECK(entries == 1);
+    const SourceTlsPeak peak{domains->input()->peak.load(), (std::max)(minimumOutput, domains->output()->peak.load())};
+    auto weak = source_transport::TlsRuntimeFactory::weakControl(*runtime);
+    runtime = std::unexpected(t::TlsDiagnostic{});
+    CHECK(weak.expired());
+    CHECK(domains->inputBudget().usedBytes() > inputBefore);
+    weak.reset();
+    CHECK(domains->inputBudget().usedBytes() == inputBefore);
+
+    return peak;
+}
+} // namespace
+
+TEST_CASE("funded TLS source admits both domains before native SDK entry and retains its weak control fee") {
+    if (!source_core::qualifiedRecordControlBytes<int>())
+        return;
+
+    constexpr std::size_t AMPLE = 1024 * 1024 * 1024;
+    const auto peak = fundedSourcePreparation({AMPLE, AMPLE});
+    CAPTURE(peak.input);
+    CAPTURE(peak.output);
+    fundedSourcePreparation(peak);
+    fundedSourcePreparation({peak.input - 1, peak.output}, false, false, true);
+    fundedSourcePreparation({peak.input, peak.output - 1}, false, false, true);
+    fundedSourcePreparation(peak, true);
+    fundedSourcePreparation(peak, false, true);
+    fundedSourcePreparation({AMPLE, AMPLE}, false, false, false, true);
+}
+
+TEST_CASE("funded TLS declared maximum authorization has an intrinsic OUTPUT floor before SDK entry") {
+    if (!source_core::qualifiedRecordControlBytes<int>())
+        return;
+
+    constexpr std::size_t AMPLE = 1024 * 1024 * 1024;
+    const auto minimum = fundedSourcePreparation({AMPLE, AMPLE}, false, false, false, false, true);
+    fundedSourcePreparation(minimum, false, false, false, false, true);
+    fundedSourcePreparation({minimum.input, minimum.output - 1}, false, false, true, false, true);
+    fundedSourcePreparation(minimum, true, false, false, false, true);
+    fundedSourcePreparation(minimum, false, true, false, false, true);
+}
+
+TEST_CASE("funded TLS whole-run ceiling counts both domains and shared SDK exactly once") {
+    if (!source_core::qualifiedRecordControlBytes<int>())
+        return;
+
+    constexpr std::size_t GIBIBYTE = 1024 * 1024 * 1024;
+    const SourceTlsPeak capacity{GIBIBYTE, GIBIBYTE};
+    const auto wholeRunBytes = capacity.input + capacity.output + x::options().sdkSharedBytes;
+    const auto prepare = [&](std::size_t allowance) {
+        return fundedSourcePreparation(capacity, false, false, false, false, false, allowance);
+    };
+
+    prepare(wholeRunBytes);
+    prepare(wholeRunBytes - 1);
 }

@@ -174,7 +174,6 @@ void check(const f::Scenario &scenario, bool metadata) {
     auto physical = physicalSchema(scenario);
     q::api::RuntimeOptions limits;
     limits.maximumSubscriptionsPerEndpoint = 4;
-    limits.maximumSymbolsPerSubscription = 4;
     limits.dnsServers.push_back({{127, 0, 0, 1}});
     q::api::ApiRuntime runtime(limits);
     q::api::EndpointOptions options;
@@ -556,7 +555,6 @@ void checkDefaultRegistry(const f::Scenario &scenario) {
 void checkNegativeSources(const f::Scenario &scenario) {
     auto physical = physicalSchema(scenario);
     q::api::RuntimeOptions limits;
-    limits.maximumSymbolsPerSubscription = 4;
     limits.dnsServers.push_back({{127, 0, 0, 1}});
     q::api::ApiRuntime runtime(limits);
     q::api::EndpointOptions options;

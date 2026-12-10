@@ -43,14 +43,18 @@ ReceivingByteProfile::create(std::size_t inputBytes, std::optional<std::size_t> 
 
             RecordBlockAllocator<ReceivingByteProfile> allocator{domains->input()};
 
-            return std::allocate_shared<ReceivingByteProfile>(allocator, Construction{}, std::move(*domains), fixed);
+            const auto input = domains->inputBudget();
+
+            return std::allocate_shared<ReceivingByteProfile>(allocator, Construction{}, input, std::move(*domains),
+                                                              fixed);
         }
 
         RecordByteBudget input(inputBytes);
         input.state()->reserve(*counter);
         RecordBlockAllocator<ReceivingByteProfile> allocator{input.state()};
 
-        return std::allocate_shared<ReceivingByteProfile>(allocator, Construction{}, std::move(input), fixed);
+        return std::allocate_shared<ReceivingByteProfile>(allocator, Construction{}, std::move(input), std::nullopt,
+                                                          fixed);
     } catch (RecordBlockError error) {
         return std::unexpected(domainFailure(error));
     } catch (const std::bad_alloc &) {
@@ -58,15 +62,37 @@ ReceivingByteProfile::create(std::size_t inputBytes, std::optional<std::size_t> 
     }
 }
 
-const RecordByteBudget &ReceivingByteProfile::inputBudget() const noexcept {
-    if (const auto *domains = networkDomains())
-        return domains->inputBudget();
+CatalogResult<void> ReceivingByteProfile::attachNetworkOutput(std::size_t outputBytes) {
+    if (const auto *published = networkDomains()) {
+        if (published->output()->capacity != outputBytes)
+            return std::unexpected(
+                ByteCatalogFailure{ByteCatalogError::INVALID_INPUT, {}, ReceivingResourceDomain::OUTPUT});
 
-    return std::get<RecordByteBudget>(domains_);
+        return {};
+    }
+
+    auto candidate = SourceByteDomains::adoptInput(input_, outputBytes);
+
+    if (!candidate) {
+        auto failed = domainFailure(candidate.error());
+        failed.domain = ReceivingResourceDomain::OUTPUT;
+
+        return std::unexpected(failed);
+    }
+
+    static_assert(std::is_nothrow_move_constructible_v<SourceByteDomains>);
+    network_.emplace(std::move(*candidate));
+    networkView_.store(&*network_, std::memory_order_release);
+
+    return {};
+}
+
+const RecordByteBudget &ReceivingByteProfile::inputBudget() const noexcept {
+    return input_;
 }
 
 const SourceByteDomains *ReceivingByteProfile::networkDomains() const noexcept {
-    return std::get_if<SourceByteDomains>(&domains_);
+    return networkView_.load(std::memory_order_acquire);
 }
 
 ReceivingCatalogOwner ReceivingByteProfile::catalog(DeliveryContract family) const noexcept {
@@ -79,7 +105,8 @@ ReceivingCatalogOwner ReceivingByteProfile::catalog(DeliveryContract family) con
 }
 
 CatalogResult<void> ReceivingByteProfile::prepare(DeliveryContract contract, const EventRegistry *external,
-                                                  ByteReceivingLimits limits) {
+                                                  ByteReceivingLimits limits,
+                                                  std::size_t additionalPermanentInputBytes) {
     const auto family = std::ranges::find(FAMILIES, contract);
     const bool mixed = contract == DeliveryContract::MIXED;
 
@@ -91,25 +118,31 @@ CatalogResult<void> ReceivingByteProfile::prepare(DeliveryContract contract, con
 
     const auto &input = inputBudget().state();
 
+    if (additionalPermanentInputBytes > input->capacity ||
+        permanentInputBytes_ > input->capacity - additionalPermanentInputBytes)
+        return std::unexpected(ByteCatalogFailure{ByteCatalogError::OVERSIZED});
+
+    const auto permanent = permanentInputBytes_ + additionalPermanentInputBytes;
+
     if (external) {
-        auto lane = prepareExternalReceivingByteCatalog(*external, input, contract, limits, permanentInputBytes_);
+        auto lane = prepareExternalReceivingByteCatalog(*external, input, contract, limits, permanent);
 
         if (!lane)
             return std::unexpected(lane.error());
 
-        permanentInputBytes_ += (*lane)->source->ownerBytes + (*lane)->ownBytes;
+        permanentInputBytes_ = permanent + (*lane)->source->ownerBytes + (*lane)->ownBytes;
         catalogs_[static_cast<std::size_t>(family - FAMILIES.begin())] = std::move(*lane);
 
         return {};
     }
 
-    auto registries = prepareDefaultReceivingRegistries(contract, input, permanentInputBytes_);
+    auto registries = prepareDefaultReceivingRegistries(contract, input, permanent);
 
     if (!registries)
         return std::unexpected(registries.error());
 
     // Both sides of each sum have already been admitted on the same bounded input domain.
-    auto fixed = permanentInputBytes_ + registries->retainedBytes;
+    auto fixed = permanent + registries->retainedBytes;
     decltype(catalogs_) candidate{};
 
     for (std::size_t i = 0; i < candidate.size(); ++i) {

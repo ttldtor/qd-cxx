@@ -67,6 +67,30 @@ detail::TcpRuntimeFactory::create(RuntimeBootstrap::State *bootstrap, core::Loca
     return TcpRuntime(std::move(*impl));
 }
 
+std::expected<TcpRuntime, TcpDiagnostic>
+detail::TcpRuntimeFactory::createForSource(const BootstrapLease &lease, protocol::detail::SourceSession &source,
+                                           protocol::LiveLimits limits, TcpOptions options, protocol::LiveWork &work,
+                                           core::detail::RecordBlockError *pressure, void *context,
+                                           bool (*tryEnter)(void *) noexcept) {
+    auto core =
+        RuntimeCore::createForSource(lease.state(), source, limits, options, work, pressure, {context, tryEnter});
+
+    if (!core)
+        return std::unexpected(core.error());
+
+    return TcpRuntime(std::move(*core));
+}
+
+protocol::detail::SourceOutputQuota *detail::TcpRuntimeFactory::sourceOutput(TcpRuntime &owner) noexcept {
+    return owner.impl_ && owner.impl_->session ? protocol::detail::SourceSession::outputQuota(*owner.impl_->session)
+                                               : nullptr;
+}
+
+std::size_t detail::TcpRuntimeFactory::sourceFixedInputBytes(const TcpRuntime &owner) noexcept {
+    return owner.impl_ && owner.impl_->session ? protocol::detail::SourceSession::fixedInputBytes(*owner.impl_->session)
+                                               : 0;
+}
+
 std::expected<protocol::LiveWork, TcpDiagnostic>
 TcpRuntime::dnsPreparationWorkRequirement(std::size_t serverCount) noexcept {
     return detail::RuntimeCore::dnsPreparationWorkRequirement(serverCount);

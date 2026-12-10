@@ -105,7 +105,10 @@ void check(const std::map<std::string, f::Scenario> &corpus, const std::string &
     require(bool(registry), "Complete default finite Trade registry refused");
     q::api::RuntimeOptions runtimeOptions;
     runtimeOptions.maximumSubscriptionsPerEndpoint = 10;
-    runtimeOptions.maximumSymbolsPerSubscription = 2;
+    // Each live subscription reserves the default 4 MiB callback grant; leave one more grant for all controls.
+    constexpr std::size_t DEFAULT_CALLBACK_GRANT_BYTES = 4 * 1024 * 1024;
+    runtimeOptions.maximumCallbackBytes =
+        (runtimeOptions.maximumSubscriptionsPerEndpoint + 1) * DEFAULT_CALLBACK_GRANT_BYTES;
     runtimeOptions.dnsServers.push_back({{127, 0, 0, 1}});
     q::api::ApiRuntime runtime(runtimeOptions);
     q::api::EndpointOptions options;

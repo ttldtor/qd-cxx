@@ -4,6 +4,7 @@
 
 #include "qd/transport/recovery.hpp"
 #include "recovery_state.hpp"
+#include "source_recovery_profile.hpp"
 
 #include <expected>
 #include <memory>
@@ -12,6 +13,8 @@
 #include <vector>
 
 namespace org::ttldtor::qdcxx::transport::detail {
+
+struct SourceRecoveryState;
 
 /** One fixed requested-capacity replay bank; entry text points only into its own stable slab. */
 struct RecoveryReplayBank {
@@ -40,6 +43,26 @@ struct RecoveryConfiguration {
     RecoveryConfig scheduler;  ///< Original finite retry scalars and selected liveness intervals.
     RecoveryWork disposal;     ///< New-owner disposal work prepaid at preparation, never a borrowed caller reference.
     bool adopted = false;      ///< Input ownership was transferred exactly once after every fallible allocation.
+
+    SourceRecoveryState *source{}; ///< Points to the first base of this stable funded recovery owner.
+    /** Validate source-owned inputs without copying schemas, opening native state or adopting queues.
+     * @param profile Immutable configuration and physical domains retained by the source owner.
+     * @param queues Compatible family owners, preserved by this pure preparation.
+     * @param options Explicit recovery policy, excluding superseded count-based source limits.
+     * @param security Required transport security of the selected backend.
+     * @param work Actual validation credits; successful charges are retained on refusal.
+     * @return Prepared configuration or exact validation/work refusal before SDK entry.
+     */
+    [[nodiscard]] static std::expected<RecoveryConfiguration, RecoveryDiagnostic>
+    prepareSource(const SourceRecoveryProfile &profile, RecoveryQueues &queues, const RecoveryOptions &options,
+                  client::EndpointSecurity security, RecoveryPreparationWork &work);
+    /** @return Outgoing declarations borrowed from this owner's persistent blueprint. */
+    [[nodiscard]] std::span<const protocol::OutgoingRecord> descriptions() const noexcept;
+    /** Inspect the last prepared desired revision without borrowing queue spans.
+     * @param family In-range TICKER0, STREAM1 or HISTORY2 position.
+     * @return Revision held by the selected legacy or byte-funded replay map.
+     */
+    [[nodiscard]] std::uint64_t capturedRevision(std::size_t family) const noexcept;
 
     /** Prepare all allocations before adopting either input owner.
      * @param endpoint Immutable original snapshot; remains unchanged and is not retained merely for retry policy.

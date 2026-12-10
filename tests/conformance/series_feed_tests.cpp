@@ -176,7 +176,6 @@ void run() {
 
     a::RuntimeOptions runtimeOptions;
     runtimeOptions.maximumSubscriptionsPerEndpoint = 4;
-    runtimeOptions.maximumSymbolsPerSubscription = 4;
     runtimeOptions.dnsServers.push_back({{127, 0, 0, 1}});
     a::ApiRuntime runtime(runtimeOptions);
     a::EndpointOptions options;

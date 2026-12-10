@@ -287,7 +287,7 @@ void runGraph(Mode mode, AllocationProbe *probe = nullptr) {
     if (mode == Mode::INVALID_TAIL)
         bindings.front().valueLimits.symbolUnits = firstSymbol.size();
 
-    auto fixed = detail::typedRegistrationBytes(selection, false, false);
+    auto fixed = detail::typedReceiverBytes(selection, false, false);
 
     for (const auto &binding : std::span(bindings).first(plan.bindingCount))
         fixed += qd::client::detail::registrationRouteBytes(profile.schema, binding);
@@ -983,7 +983,7 @@ void runFundedRow(api::EventType type, bool combined = false, bool stale = false
         std::array<qd::client::PreparedSubscriptionBinding, detail::MAXIMUM_RECEIVING_BINDINGS> bindings{};
         REQUIRE(detail::copyReceivingBindings(profile, plan, bindings, receiverWork));
         const auto chosen = std::span(bindings).first(plan.bindingCount);
-        auto fixed = detail::typedRegistrationBytes(selection, false, false);
+        auto fixed = detail::typedReceiverBytes(selection, false, false);
 
         for (const auto &binding : chosen)
             fixed += qd::client::detail::registrationRouteBytes(profile.schema, binding);
@@ -1279,7 +1279,7 @@ TEST_CASE("adopted TCP RecoveryCore installs the paid typed preparer and deliver
     auto rw = plan.work;
     REQUIRE(detail::copyReceivingBindings(profile, plan, bindings, rw));
     const auto selected = std::span(bindings).first(plan.bindingCount);
-    auto fixed = detail::typedRegistrationBytes(detail::EventSelection::QUOTE, false, false);
+    auto fixed = detail::typedReceiverBytes(detail::EventSelection::QUOTE, false, false);
 
     for (const auto &route : selected)
         fixed += qd::client::detail::registrationRouteBytes(profile.schema, route);

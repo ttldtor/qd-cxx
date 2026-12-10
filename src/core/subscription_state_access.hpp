@@ -65,13 +65,15 @@ struct SubscriptionStateAccess {
      * @param requests Borrowed inputs, copied as needed before return.
      * @param work Remaining turn credits, including disposal work for either outcome.
      * @param pressure Optional byte rejection for a funded index. Other failures leave the value untouched.
+     * @param intrinsicSiblingBytes Already retained backing of a sibling owner on the same INDEX that must
+     * survive this transaction. Exclude this owner's backing and independently releasable foreign occupancy.
      * @return One owning candidate, or typed rejection with the current state preserved. Mutations on the same
      * owner report INVALID_STATE while the candidate is outstanding. Reads remain available.
      */
     [[nodiscard]] static std::expected<PreparedReplace, SubscriptionError>
     prepareReplace(SubscriptionState &owner, std::span<const SubscriptionRequest> requests, SubscriptionWork &work,
-                   RecordBlockError *pressure = nullptr) {
-        return owner.prepare(SubscriptionState::Command::REPLACE, requests, {}, work, pressure);
+                   RecordBlockError *pressure = nullptr, std::size_t intrinsicSiblingBytes = 0) {
+        return owner.prepare(SubscriptionState::Command::REPLACE, requests, {}, work, pressure, intrinsicSiblingBytes);
     }
 
     /** Borrow staged entries for private collector planning until the next owner move or candidate consumption.

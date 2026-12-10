@@ -52,6 +52,22 @@ class RawByteOwner {
     /** Drain native callbacks before byte backing, engine configuration or outer lease retirement. */
     ~RawByteOwner();
     static void operator delete(RawByteOwner *owner, std::destroying_delete_t) noexcept;
+    /** Validate complete cold source/native demands without reserving bytes or constructing SDK state.
+     * @param bootstrap Stable counted process borrow used only during this call.
+     * @param source Existing domains and mandatory source floors, excluding these raw/native owners.
+     * @param options Explicit validated-route preferences; no ambient settings are consulted.
+     * @param limits Whole raw input/output windows.
+     * @param work Actual validation/pricing credits, without refunds.
+     * @param pressure Optional synchronous physical refusal discriminator; never retained.
+     * @return Success or typed configuration, work or intrinsic admission refusal; occupancy is not observed.
+     */
+    [[nodiscard]] static std::expected<void, TcpDiagnostic>
+    preflightForSource(const BootstrapLease &bootstrap, const SourceRawAdmission &source, TcpOptions options,
+                       RawByteLimits limits, protocol::LiveWork &work,
+                       core::detail::RecordBlockError *pressure = nullptr);
+
+    /** @return This funded raw/native owner's mandatory INPUT, excluding caller floors, rows and DNS startup. */
+    [[nodiscard]] std::size_t fixedInputBytes() const noexcept;
     /** Prepare a plain raw source under the existing endpoint domains. The admission is borrowed only by this call. */
     [[nodiscard]] static std::expected<std::unique_ptr<RawByteOwner>, TcpDiagnostic>
     createForSource(const BootstrapLease &bootstrap, const SourceRawAdmission &source, TcpOptions options,
