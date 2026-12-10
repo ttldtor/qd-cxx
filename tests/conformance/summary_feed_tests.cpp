@@ -155,7 +155,8 @@ void check(const std::map<std::string, f::Scenario> &corpus, const trade_fixture
     q::api::EndpointOptions options;
     options.contract = ticker ? q::api::DeliveryContract::TICKER : q::api::DeliveryContract::STREAM;
     options.maximumAttempts = reconnect ? 2 : 1;
-    options.readTimeout = 5000ms;
+    // Budget transport inactivity across the two five-second causal delivery waits.
+    options.readTimeout = 10s;
     options.drainTimeout = 1000ms;
     options.eventRegistry = *registry;
     auto endpoint = runtime.createEndpoint(options);
